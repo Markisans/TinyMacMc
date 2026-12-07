@@ -1,0 +1,414 @@
+package com.tinymacgz.gui;
+
+import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.macro.MacroData;
+import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.macro.MacroStorage;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+import java.util.ArrayList;
+import java.util.List;
+
+public class TinyMacGzScreen extends Screen {
+    private static final int PAGE_SIZE = 6;
+
+    private final Screen parent;
+    private List<MacroStorage.MacroEntry> macroFiles = new ArrayList<>();
+    private String selectedFileName = null;
+    private int currentPage = 0;
+
+    private EditBox fileNameBox;
+    private EditBox loopCountBox;
+    private EditBox loopDelayBox;
+    private EditBox jitterMsBox;
+    private EditBox pixelJitterBox;
+
+    private String feedbackText = "";
+    private int feedbackColor = 0xFFCCCCCC;
+
+    private int panelLeft;
+    private int panelTop;
+    private int panelWidth;
+    private int panelHeight;
+
+    public TinyMacGzScreen(Screen parent) {
+        super(Component.literal("TinyMacGz — Universal Macro Studio"));
+        this.parent = parent;
+    }
+
+    @Override
+    protected void init() {
+        this.macroFiles = MacroStorage.listMacros();
+
+        ModConfig cfg = ModConfig.get();
+        MacroManager mgr = MacroManager.getInstance();
+
+        if (selectedFileName == null && !macroFiles.isEmpty()) {
+            selectedFileName = macroFiles.stream()
+                    .map(MacroStorage.MacroEntry::name)
+                    .filter(n -> n.equals(cfg.lastMacroName))
+                    .findFirst()
+                    .orElse(macroFiles.get(0).name());
+        }
+
+        this.panelWidth = Math.min(440, this.width - 20);
+        this.panelHeight = Math.min(250, this.height - 20);
+        this.panelLeft = (this.width - this.panelWidth) / 2;
+        this.panelTop = (this.height - this.panelHeight) / 2;
+
+        int leftColX = panelLeft + 10;
+        int leftColW = (panelWidth / 2) - 16;
+        int rightColX = panelLeft + (panelWidth / 2) + 6;
+        int rightColW = (panelWidth / 2) - 16;
+
+        // ================= KOLOM KIRI: KONTROL & PENGATURAN =================
+        int y = panelTop + 26;
+
+        // Tombol Record & Play & Stop
+        int btnW3 = (leftColW - 6) / 3;
+        this.addRenderableWidget(Button.builder(
+                Component.literal(mgr.isRecording() ? "■ StopRec" : "● Rec(F6)"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    this.onClose();
+                    mgr.toggleRecording();
+                }
+        ).bounds(leftColX, y, btnW3, 20).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal(mgr.isPlaying() ? "■ Stop(F8)" : "▶ Play(F7)"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    this.onClose();
+                    mgr.togglePlayback();
+                }
+        ).bounds(leftColX + btnW3 + 3, y, btnW3, 20).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Stop All"),
+                b -> {
+                    mgr.emergencyStop(true);
+                    setFeedback("Stopped.", 0xFFFFCC44);
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX + (btnW3 + 3) * 2, y, btnW3, 20).build());
+
+        y += 26;
+
+        // Toggle Infinity vs Custom Count
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Mode: " + (cfg.infiniteLoop ? "∞ Infinity" : "Custom Count")),
+                b -> {
+                    applyTextFieldsToConfig();
+                    cfg.infiniteLoop = !cfg.infiniteLoop;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX, y, leftColW - 62, 20).build());
+
+        this.loopCountBox = new EditBox(this.font, leftColX + leftColW - 58, y + 1, 58, 18, Component.literal("Loops"));
+        this.loopCountBox.setValue(String.valueOf(cfg.loopCount));
+        this.loopCountBox.setMaxLength(7);
+        this.loopCountBox.setEditable(!cfg.infiniteLoop);
+        this.addRenderableWidget(this.loopCountBox);
+
+        y += 25;
+
+        // Loop Delay (ms) & Speed
+        this.loopDelayBox = new EditBox(this.font, leftColX + 74, y + 1, 56, 18, Component.literal("Delay ms"));
+        this.loopDelayBox.setValue(String.valueOf(cfg.loopDelayMs));
+        this.loopDelayBox.setMaxLength(7);
+        this.addRenderableWidget(this.loopDelayBox);
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Spd:" + cfg.playbackSpeed + "x"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    if (cfg.playbackSpeed < 0.75) cfg.playbackSpeed = 1.0;
+                    else if (cfg.playbackSpeed < 1.25) cfg.playbackSpeed = 1.5;
+                    else if (cfg.playbackSpeed < 1.75) cfg.playbackSpeed = 2.0;
+                    else cfg.playbackSpeed = 0.5;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX + 134, y, leftColW - 134, 20).build());
+
+        y += 25;
+
+        // Anti-Bot Humanizer Toggle
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Humanizer (Anti-Bot): " + (cfg.humanize ? "ON" : "OFF")),
+                b -> {
+                    applyTextFieldsToConfig();
+                    cfg.humanize = !cfg.humanize;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX, y, leftColW, 20).build());
+
+        y += 25;
+
+        // Timing Jitter (ms) & Pixel Jitter (px)
+        this.jitterMsBox = new EditBox(this.font, leftColX + 58, y + 1, 42, 18, Component.literal("Jitter ms"));
+        this.jitterMsBox.setValue(String.valueOf(cfg.timingJitterMs));
+        this.jitterMsBox.setMaxLength(4);
+        this.addRenderableWidget(this.jitterMsBox);
+
+        this.pixelJitterBox = new EditBox(this.font, leftColX + leftColW - 36, y + 1, 36, 18, Component.literal("Px"));
+        this.pixelJitterBox.setValue(String.valueOf(cfg.pixelJitterPx));
+        this.pixelJitterBox.setMaxLength(2);
+        this.addRenderableWidget(this.pixelJitterBox);
+
+        y += 25;
+
+        // Record Options: Mouse Move & Keyboard
+        int halfLeft = (leftColW - 4) / 2;
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Move: " + (cfg.recordMouseMove ? "ON" : "OFF")),
+                b -> {
+                    applyTextFieldsToConfig();
+                    cfg.recordMouseMove = !cfg.recordMouseMove;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX, y, halfLeft, 20).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Keys: " + (cfg.recordKeyboard ? "ON" : "OFF")),
+                b -> {
+                    applyTextFieldsToConfig();
+                    cfg.recordKeyboard = !cfg.recordKeyboard;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX + halfLeft + 4, y, halfLeft, 20).build());
+
+        y += 25;
+
+        // HUD Toggle & Save Settings
+        this.addRenderableWidget(Button.builder(
+                Component.literal("HUD: " + (cfg.showHud ? "ON" : "OFF")),
+                b -> {
+                    applyTextFieldsToConfig();
+                    cfg.showHud = !cfg.showHud;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftColX, y, halfLeft, 20).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Apply Config"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    setFeedback("Pengaturan tersimpan!", 0xFF55FF77);
+                }
+        ).bounds(leftColX + halfLeft + 4, y, halfLeft, 20).build());
+
+        // ================= KOLOM KANAN: MACRO FILE BROWSER (LITEMATICA STYLE) =================
+        int ry = panelTop + 26;
+
+        // Input nama file + tombol Save
+        this.fileNameBox = new EditBox(this.font, rightColX, ry + 1, rightColW - 50, 18, Component.literal("Macro Name"));
+        this.fileNameBox.setValue(selectedFileName != null ? selectedFileName : cfg.lastMacroName);
+        this.fileNameBox.setMaxLength(32);
+        this.addRenderableWidget(this.fileNameBox);
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Save"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    String name = MacroStorage.sanitizeFileName(fileNameBox.getValue());
+                    if (MacroStorage.saveMacro(mgr.getCurrentMacro(), name)) {
+                        selectedFileName = name;
+                        cfg.lastMacroName = name;
+                        ModConfig.save();
+                        setFeedback("Tersimpan: " + name + ".json", 0xFF55FF77);
+                        this.rebuildWidgets();
+                    } else {
+                        setFeedback("Gagal simpan (rekaman masih kosong!)", 0xFFFF5555);
+                    }
+                }
+        ).bounds(rightColX + rightColW - 46, ry, 46, 20).build());
+
+        ry += 25;
+
+        // Daftar file makro (pagination)
+        int maxPages = Math.max(1, (int) Math.ceil(macroFiles.size() / (double) PAGE_SIZE));
+        if (currentPage >= maxPages) currentPage = maxPages - 1;
+        if (currentPage < 0) currentPage = 0;
+
+        int startIdx = currentPage * PAGE_SIZE;
+        int endIdx = Math.min(macroFiles.size(), startIdx + PAGE_SIZE);
+
+        for (int i = startIdx; i < endIdx; i++) {
+            MacroStorage.MacroEntry entry = macroFiles.get(i);
+            boolean isSelected = entry.name().equals(selectedFileName);
+            String label = (isSelected ? "» " : "  ") + entry.name() + " (" + entry.clickCount() + "clk, "
+                    + String.format("%.1fs", entry.durationMs() / 1000.0) + ")";
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal(label),
+                    b -> {
+                        selectedFileName = entry.name();
+                        fileNameBox.setValue(entry.name());
+                        MacroData loaded = MacroStorage.loadMacro(entry.name());
+                        if (loaded != null) {
+                            mgr.setCurrentMacro(loaded);
+                            cfg.lastMacroName = entry.name();
+                            ModConfig.save();
+                            setFeedback("Dimuat: " + entry.name() + " (" + loaded.events.size() + " ev)", 0xFF55DDFF);
+                        }
+                        this.rebuildWidgets();
+                    }
+            ).bounds(rightColX, ry, rightColW, 18).build());
+            ry += 20;
+        }
+
+        // Tombol navigasi halaman & aksi file di bagian bawah kolom kanan
+        int bottomRightY = panelTop + panelHeight - 48;
+        int navW = (rightColW - 6) / 3;
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("< Prev"),
+                b -> {
+                    if (currentPage > 0) {
+                        currentPage--;
+                        this.rebuildWidgets();
+                    }
+                }
+        ).bounds(rightColX, bottomRightY, navW, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Refresh"),
+                b -> {
+                    setFeedback("Folder dimuat ulang.", 0xFFCCCCCC);
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightColX + navW + 3, bottomRightY, navW, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Next >"),
+                b -> {
+                    if ((currentPage + 1) * PAGE_SIZE < macroFiles.size()) {
+                        currentPage++;
+                        this.rebuildWidgets();
+                    }
+                }
+        ).bounds(rightColX + (navW + 3) * 2, bottomRightY, navW, 18).build());
+
+        int actionY = panelTop + panelHeight - 26;
+        int actW = (rightColW - 6) / 3;
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Load"),
+                b -> {
+                    if (selectedFileName != null) {
+                        MacroData loaded = MacroStorage.loadMacro(selectedFileName);
+                        if (loaded != null) {
+                            mgr.setCurrentMacro(loaded);
+                            cfg.lastMacroName = selectedFileName;
+                            ModConfig.save();
+                            setFeedback("Loaded: " + selectedFileName, 0xFF55FF77);
+                        }
+                    }
+                }
+        ).bounds(rightColX, actionY, actW, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Delete"),
+                b -> {
+                    if (selectedFileName != null && MacroStorage.deleteMacro(selectedFileName)) {
+                        setFeedback("Dihapus: " + selectedFileName, 0xFFFF6666);
+                        selectedFileName = null;
+                        this.rebuildWidgets();
+                    }
+                }
+        ).bounds(rightColX + actW + 3, actionY, actW, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Close"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    this.onClose();
+                }
+        ).bounds(rightColX + (actW + 3) * 2, actionY, actW, 18).build());
+    }
+
+    private void applyTextFieldsToConfig() {
+        ModConfig cfg = ModConfig.get();
+        cfg.loopCount = parseIntSafe(loopCountBox != null ? loopCountBox.getValue() : "", cfg.loopCount);
+        cfg.loopDelayMs = parseIntSafe(loopDelayBox != null ? loopDelayBox.getValue() : "", cfg.loopDelayMs);
+        cfg.timingJitterMs = parseIntSafe(jitterMsBox != null ? jitterMsBox.getValue() : "", cfg.timingJitterMs);
+        cfg.pixelJitterPx = parseIntSafe(pixelJitterBox != null ? pixelJitterBox.getValue() : "", cfg.pixelJitterPx);
+        ModConfig.save();
+    }
+
+    private int parseIntSafe(String text, int fallback) {
+        try {
+            return Integer.parseInt(text.trim());
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    private void setFeedback(String msg, int color) {
+        this.feedbackText = msg;
+        this.feedbackColor = color;
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
+        // Latar belakang panel utama
+        graphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + panelHeight, 0xE6141722);
+        graphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + 20, 0xFF1E2436);
+        graphics.fill(panelLeft + panelWidth / 2, panelTop + 22, panelLeft + panelWidth / 2 + 1, panelTop + panelHeight - 6, 0x66FFFFFF);
+
+        super.extractRenderState(graphics, mouseX, mouseY, delta);
+
+        graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
+
+        int leftColX = panelLeft + 10;
+        int leftColW = (panelWidth / 2) - 16;
+
+        // Label teks untuk input angka di kolom kiri
+        graphics.text(this.font, Component.literal("Loop Delay:"), leftColX, panelTop + 82, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 132, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 132, 0xFFDDDDDD);
+
+        // Info makro aktif di bagian bawah kolom kiri
+        MacroData active = MacroManager.getInstance().getCurrentMacro();
+        int infoY = panelTop + panelHeight - 44;
+        graphics.text(this.font, Component.literal("Active: " + active.name + " (" + active.clickCount + " clicks)"), leftColX, infoY, 0xFF99EEFF);
+        graphics.text(this.font, Component.literal("Folder: config/tinymacgz/macros"), leftColX, infoY + 12, 0xFF8899AA);
+
+        if (!feedbackText.isEmpty()) {
+            graphics.text(this.font, Component.literal(feedbackText), leftColX, infoY + 24, feedbackColor);
+        } else {
+            graphics.text(this.font, Component.literal("F6=Rec  F7=Play  F8=Stop"), leftColX, infoY + 24, 0xFFAAAAAA);
+        }
+
+        // Jika folder makro masih kosong
+        if (macroFiles.isEmpty()) {
+            int rightColX = panelLeft + (panelWidth / 2) + 12;
+            graphics.text(this.font, Component.literal("Belum ada makro tersimpan."), rightColX, panelTop + 66, 0xFF888899);
+            graphics.text(this.font, Component.literal("Tekan F6 untuk mulai rekam."), rightColX, panelTop + 78, 0xFF888899);
+        }
+    }
+
+    @Override
+    public boolean isPauseScreen() {
+        return false;
+    }
+
+    @Override
+    public void onClose() {
+        applyTextFieldsToConfig();
+        if (this.minecraft != null) {
+            this.minecraft.setScreen(this.parent);
+        }
+    }
+}

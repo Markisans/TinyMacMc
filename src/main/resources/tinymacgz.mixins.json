@@ -1,0 +1,15 @@
+{
+  "required": true,
+  "package": "com.tinymacgz.mixin",
+  "compatibilityLevel": "JAVA_25",
+  "client": [
+    "MouseHandlerInvoker",
+    "MouseHandlerMixin",
+    "KeyboardHandlerInvoker",
+    "KeyboardHandlerMixin",
+    "ScreenOverlayMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}

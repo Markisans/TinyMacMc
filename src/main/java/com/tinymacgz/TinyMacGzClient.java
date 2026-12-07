@@ -1,0 +1,84 @@
+package com.tinymacgz;
+
+import com.mojang.blaze3d.platform.InputConstants;
+import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.gui.StatusHudOverlay;
+import com.tinymacgz.gui.TinyMacGzScreen;
+import com.tinymacgz.macro.MacroManager;
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
+import net.minecraft.client.KeyMapping;
+import net.minecraft.resources.Identifier;
+
+public class TinyMacGzClient implements ClientModInitializer {
+    public static final String MOD_ID = "tinymacgz";
+
+    public static final KeyMapping.Category KEY_CATEGORY = KeyMapping.Category.register(
+            Identifier.fromNamespaceAndPath(MOD_ID, "main")
+    );
+
+    public static KeyMapping OPEN_GUI_KEY;
+    public static KeyMapping RECORD_KEY;
+    public static KeyMapping PLAY_KEY;
+    public static KeyMapping STOP_KEY;
+
+    @Override
+    public void onInitializeClient() {
+        ModConfig.load();
+        MacroManager.getInstance().init();
+
+        OPEN_GUI_KEY = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.tinymacgz.open_gui",
+                InputConstants.Type.KEYSYM,
+                InputConstants.KEY_G,
+                KEY_CATEGORY
+        ));
+
+        RECORD_KEY = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.tinymacgz.record",
+                InputConstants.Type.KEYSYM,
+                InputConstants.KEY_F6,
+                KEY_CATEGORY
+        ));
+
+        PLAY_KEY = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.tinymacgz.play",
+                InputConstants.Type.KEYSYM,
+                InputConstants.KEY_F7,
+                KEY_CATEGORY
+        ));
+
+        STOP_KEY = KeyMappingHelper.registerKeyMapping(new KeyMapping(
+                "key.tinymacgz.stop",
+                InputConstants.Type.KEYSYM,
+                InputConstants.KEY_F8,
+                KEY_CATEGORY
+        ));
+
+        HudElementRegistry.addLast(
+                Identifier.fromNamespaceAndPath(MOD_ID, "status_hud"),
+                (graphics, deltaTracker) -> {
+                    MacroManager.getInstance().updatePlayback();
+                    StatusHudOverlay.render(graphics);
+                }
+        );
+
+        ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            if (client.player == null) {
+                MacroManager.getInstance().emergencyStop(false);
+                return;
+            }
+
+            while (OPEN_GUI_KEY.consumeClick()) {
+                if (client.screen == null) {
+                    client.setScreen(new TinyMacGzScreen(null));
+                }
+            }
+
+            // Fallback tick jika HUD disembunyikan (F1)
+            MacroManager.getInstance().updatePlayback();
+        });
+    }
+}

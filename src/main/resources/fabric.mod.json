@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "tinymacgz",
+  "version": "${version}",
+  "name": "TinyMacGz",
+  "description": "Universal client-side macro recorder & humanized player for Minecraft 26.1.2.",
+  "authors": [
+    "TinyMacGz"
+  ],
+  "contact": {},
+  "license": "MIT",
+  "environment": "client",
+  "entrypoints": {
+    "client": [
+      "com.tinymacgz.TinyMacGzClient"
+    ]
+  },
+  "mixins": [
+    "tinymacgz.mixins.json"
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.4",
+    "minecraft": "~26.1",
+    "java": ">=25",
+    "fabric-api": "*"
+  }
+}
