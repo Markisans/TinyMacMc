@@ -467,7 +467,7 @@ public class MacroManager {
     private void sendClientNote(String message) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player != null) {
-            mc.player.displayClientMessage(Component.literal(message), true);
+            mc.player.sendOverlayMessage(Component.literal(message));
         }
     }
 }
