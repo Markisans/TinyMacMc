@@ -3,16 +3,20 @@
   "id": "tinymacgz",
   "version": "${version}",
   "name": "TinyMacGz",
-  "description": "Universal client-side macro recorder, humanized player & auto-login for Minecraft 26.1.2.",
+  "description": "Universal client-side macro recorder, natural timing player & auto-login for Minecraft 26.1.2.",
   "authors": [
     "TinyMacGz"
   ],
   "contact": {},
   "license": "MIT",
+  "icon": "assets/tinymacgz/icon.png",
   "environment": "client",
   "entrypoints": {
     "client": [
       "com.tinymacgz.TinyMacGzClient"
+    ],
+    "modmenu": [
+      "com.tinymacgz.compat.ModMenuIntegration"
     ]
   },
   "mixins": [

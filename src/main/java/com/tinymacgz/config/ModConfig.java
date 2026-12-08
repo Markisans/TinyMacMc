@@ -31,7 +31,6 @@ public class ModConfig {
     public boolean autoLoginEnabled = false;
     public String autoLoginPassword = "";
     public int autoLoginDelayMs = 600;
-    public String autoLoginButtonText = "Log In";
 
     public static ModConfig get() {
         return INSTANCE;
@@ -89,6 +88,5 @@ public class ModConfig {
         if (autoLoginPassword == null) autoLoginPassword = "";
         if (autoLoginDelayMs < 100) autoLoginDelayMs = 100;
         if (autoLoginDelayMs > 10000) autoLoginDelayMs = 10000;
-        if (autoLoginButtonText == null || autoLoginButtonText.isBlank()) autoLoginButtonText = "Log In";
     }
 }

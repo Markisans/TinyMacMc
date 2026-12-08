@@ -71,7 +71,6 @@ public class TinyMacGzClient implements ClientModInitializer {
             AutoLoginManager.getInstance().tick(client);
 
             if (client.player == null || client.level == null) {
-                // Simpan state makro jika sedang berjalan agar otomatis lanjut setelah login kembali
                 MacroManager.getInstance().onClientDisconnected();
                 return;
             }
@@ -85,7 +84,7 @@ public class TinyMacGzClient implements ClientModInitializer {
                 }
             }
 
-            // Fallback tick jika HUD disembunyikan (F1)
+            // Tetap update playback per-tick (penting saat layar di-minimize atau F1)
             MacroManager.getInstance().updatePlayback();
         });
     }

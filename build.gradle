@@ -41,7 +41,13 @@ java {
 }
 
 jar {
+    // Hapus class stub Mod Menu dari JAR final agar tidak bentrok dengan Mod Menu asli saat runtime
+    exclude 'com/terraformersmc/**'
     from("LICENSE") {
         rename { "${it}_${project.base.archivesName.get()}" }
     }
+}
+
+tasks.named('sourcesJar') {
+    exclude 'com/terraformersmc/**'
 }

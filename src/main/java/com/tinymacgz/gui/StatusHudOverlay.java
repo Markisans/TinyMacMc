@@ -24,20 +24,21 @@ public class StatusHudOverlay {
         int accentColor;
 
         if (mgr.isRecording()) {
-            double sec = mgr.getRecordingElapsedMs() / 1000.0;
+            long sec = mgr.getRecordingElapsedMs() / 1000L;
             int count = mgr.getCurrentMacro().events.size();
-            text = String.format("● REC  %.1fs | %d events  [F6 Stop]", sec, count);
+            text = String.format("● REC  %d s | %d events", sec, count);
             accentColor = 0xFFFF4444;
         } else if (mgr.isPlaying()) {
             MacroData macro = mgr.getCurrentMacro();
             String maxLoop = ModConfig.get().infiniteLoop ? "∞" : String.valueOf(ModConfig.get().loopCount);
             int curLoop = mgr.getCompletedLoops() + 1;
-            text = String.format("▶ PLAY '%s'  Loop %d/%s | %d/%d  [F8 Stop]",
-                    macro.name, curLoop, maxLoop, mgr.getEventIndex(), macro.events.size());
+            long remainingSec = (mgr.getRemainingDelayMs() + 999L) / 1000L;
+            text = String.format("▶ PLAY '%s'  Loop %d/%s | %d/%d | %d s",
+                    macro.name, curLoop, maxLoop, mgr.getEventIndex(), macro.events.size(), remainingSec);
             accentColor = 0xFF44FF66;
         } else {
-            double sec = mgr.getAutoResumeCountdownMs() / 1000.0;
-            text = String.format("⏳ AUTO-RESUME '%s' in %.1fs  [F8 Cancel]",
+            long sec = (mgr.getAutoResumeCountdownMs() + 999L) / 1000L;
+            text = String.format("⏳ AUTO-RESUME '%s'  %d s",
                     mgr.getCurrentMacro().name, sec);
             accentColor = 0xFFFFCC44;
         }
