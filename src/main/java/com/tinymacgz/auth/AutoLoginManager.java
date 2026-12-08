@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.Window;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
+import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.components.AbstractButton;
@@ -11,6 +12,7 @@ import net.minecraft.client.gui.components.EditBox;
 import net.minecraft.client.gui.components.events.ContainerEventHandler;
 import net.minecraft.client.gui.components.events.GuiEventListener;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import org.lwjgl.glfw.GLFW;
 
@@ -26,8 +28,11 @@ public class AutoLoginManager {
     private enum Stage {
         IDLE,
         WAIT_BEFORE_FILL,
+        WAIT_BUTTON_READY,
         WAIT_BEFORE_CLICK,
-        RELEASE_CLICK
+        RELEASE_CLICK,
+        VERIFY_OR_FALLBACK,
+        RELEASE_FALLBACK_KEY
     }
 
     private Stage stage = Stage.IDLE;
@@ -35,6 +40,7 @@ public class AutoLoginManager {
     private Screen lastCompletedScreen = null;
     private long stageTargetTimeMs = 0L;
     private long lastAttemptTimeMs = 0L;
+    private long waitButtonStartMs = 0L;
 
     public static AutoLoginManager getInstance() {
         return INSTANCE;
@@ -43,15 +49,14 @@ public class AutoLoginManager {
     public void tick(Minecraft mc) {
         ModConfig cfg = ModConfig.get();
         if (!cfg.autoLoginEnabled || cfg.autoLoginPassword == null || cfg.autoLoginPassword.isEmpty()) {
+            cleanupActiveInputs(mc);
             reset();
             return;
         }
 
         Screen screen = mc.screen;
         if (screen == null || screen instanceof TinyMacGzScreen || screen instanceof AutoLoginScreen) {
-            if (stage == Stage.RELEASE_CLICK) {
-                releaseLeftClick(mc);
-            }
+            cleanupActiveInputs(mc);
             reset();
             if (screen == null) {
                 lastCompletedScreen = null;
@@ -59,11 +64,9 @@ public class AutoLoginManager {
             return;
         }
 
-        // Jika layar berubah, reset state yang sedang berjalan
+        // Jika layar berubah (misalnya sudah berhasil masuk), hentikan proses dengan rapi
         if (trackedScreen != null && trackedScreen != screen) {
-            if (stage == Stage.RELEASE_CLICK) {
-                releaseLeftClick(mc);
-            }
+            cleanupActiveInputs(mc);
             reset();
         }
 
@@ -106,11 +109,43 @@ public class AutoLoginManager {
 
                 // Isi password ke kotak input pertama yang aktif
                 EditBox passwordBox = boxes.get(0);
+                screen.setFocused(passwordBox);
                 passwordBox.setFocused(true);
                 passwordBox.setValue(cfg.autoLoginPassword);
 
-                int clickPause = cfg.humanize ? (220 + random.nextInt(180)) : 120;
-                stageTargetTimeMs = now + clickPause;
+                waitButtonStartMs = now;
+                int pause = cfg.humanize ? (220 + random.nextInt(160)) : 120;
+                stageTargetTimeMs = now + pause;
+                stage = Stage.WAIT_BUTTON_READY;
+            }
+            case WAIT_BUTTON_READY -> {
+                List<EditBox> boxes = new ArrayList<>();
+                List<AbstractButton> buttons = new ArrayList<>();
+                collectWidgets(screen, boxes, buttons);
+
+                AbstractButton loginBtn = findLoginButton(buttons, cfg.autoLoginButtonText);
+                if (loginBtn == null || !loginBtn.visible) {
+                    lastCompletedScreen = screen;
+                    lastAttemptTimeMs = now;
+                    reset();
+                    return;
+                }
+
+                // Jika tombol masih terkunci oleh cooldown bawaan DialogScreen, tunggu sampai aktif (maks 4 detik)
+                if (!loginBtn.active) {
+                    if (now - waitButtonStartMs > 4000L) {
+                        lastCompletedScreen = screen;
+                        lastAttemptTimeMs = now;
+                        reset();
+                    } else {
+                        stageTargetTimeMs = now + 150L;
+                    }
+                    return;
+                }
+
+                // Pindahkan kursor ke tombol dulu sebelum klik agar hover state terbaca penuh
+                moveCursorToButton(mc, loginBtn, cfg.humanize);
+                stageTargetTimeMs = now + (cfg.humanize ? (110L + random.nextInt(70)) : 80L);
                 stage = Stage.WAIT_BEFORE_CLICK;
             }
             case WAIT_BEFORE_CLICK -> {
@@ -126,18 +161,60 @@ public class AutoLoginManager {
                     return;
                 }
 
-                // Klik tombol Log In lewat pipeline MouseHandler asli Minecraft
-                pressButtonCenter(mc, loginBtn, cfg.humanize);
-                stageTargetTimeMs = now + 55L;
+                // Lepas fokus dari EditBox dan fokuskan tombol Log In sebelum menekan klik
+                for (EditBox box : boxes) {
+                    box.setFocused(false);
+                }
+                screen.setFocused(loginBtn);
+
+                moveCursorToButton(mc, loginBtn, cfg.humanize);
+                pressLeftClick(mc);
+
+                stageTargetTimeMs = now + 60L;
                 stage = Stage.RELEASE_CLICK;
             }
             case RELEASE_CLICK -> {
                 releaseLeftClick(mc);
+                // Tunggu 450ms untuk memastikan layar dialog benar-benar tertutup
+                stageTargetTimeMs = now + 450L;
+                stage = Stage.VERIFY_OR_FALLBACK;
+            }
+            case VERIFY_OR_FALLBACK -> {
+                // Jika masih di layar yang sama (klik mouse tertahan layout/DPI), tekan Enter pada tombol Log In
+                List<EditBox> boxes = new ArrayList<>();
+                List<AbstractButton> buttons = new ArrayList<>();
+                collectWidgets(screen, boxes, buttons);
+
+                AbstractButton loginBtn = findLoginButton(buttons, cfg.autoLoginButtonText);
+                if (loginBtn != null && loginBtn.active && loginBtn.visible) {
+                    for (EditBox box : boxes) {
+                        box.setFocused(false);
+                    }
+                    screen.setFocused(loginBtn);
+                    pressKey(mc, GLFW.GLFW_KEY_ENTER, GLFW.GLFW_PRESS);
+                    stageTargetTimeMs = now + 60L;
+                    stage = Stage.RELEASE_FALLBACK_KEY;
+                } else {
+                    lastCompletedScreen = screen;
+                    lastAttemptTimeMs = now;
+                    reset();
+                }
+            }
+            case RELEASE_FALLBACK_KEY -> {
+                pressKey(mc, GLFW.GLFW_KEY_ENTER, GLFW.GLFW_RELEASE);
                 lastCompletedScreen = screen;
                 lastAttemptTimeMs = now;
                 reset();
             }
             default -> reset();
+        }
+    }
+
+    private void cleanupActiveInputs(Minecraft mc) {
+        if (stage == Stage.RELEASE_CLICK) {
+            releaseLeftClick(mc);
+        } else if (stage == Stage.RELEASE_FALLBACK_KEY) {
+            pressKey(mc, GLFW.GLFW_KEY_ENTER, GLFW.GLFW_RELEASE);
         }
     }
 
@@ -160,7 +237,6 @@ public class AutoLoginManager {
             return true;
         }
 
-        // Cek juga jika ada tombol "Logout" / "Keluar" bersama tombol "Log In" + EditBox
         for (AbstractButton b : buttons) {
             String msg = b.getMessage().getString().toLowerCase(Locale.ROOT);
             if (msg.contains("logout") || msg.contains("log out")) {
@@ -200,7 +276,7 @@ public class AutoLoginManager {
         }
     }
 
-    private void pressButtonCenter(Minecraft mc, AbstractButton btn, boolean humanize) {
+    private void moveCursorToButton(Minecraft mc, AbstractButton btn, boolean humanize) {
         Window window = mc.getWindow();
         long handle = window.handle();
 
@@ -216,6 +292,12 @@ public class AutoLoginManager {
         MouseHandlerInvoker invoker = (MouseHandlerInvoker) mc.mouseHandler;
         GLFW.glfwSetCursorPos(handle, scrX, scrY);
         invoker.tinymacgz$invokeOnMove(handle, scrX, scrY);
+    }
+
+    private void pressLeftClick(Minecraft mc) {
+        if (mc == null || mc.getWindow() == null) return;
+        long handle = mc.getWindow().handle();
+        MouseHandlerInvoker invoker = (MouseHandlerInvoker) mc.mouseHandler;
         invoker.tinymacgz$invokeOnButton(handle, new MouseButtonInfo(0, 0), GLFW.GLFW_PRESS);
     }
 
@@ -226,9 +308,17 @@ public class AutoLoginManager {
         invoker.tinymacgz$invokeOnButton(handle, new MouseButtonInfo(0, 0), GLFW.GLFW_RELEASE);
     }
 
+    private void pressKey(Minecraft mc, int keyCode, int action) {
+        if (mc == null || mc.getWindow() == null) return;
+        long handle = mc.getWindow().handle();
+        KeyboardHandlerInvoker invoker = (KeyboardHandlerInvoker) mc.keyboardHandler;
+        invoker.tinymacgz$invokeKeyPress(handle, action, new KeyEvent(keyCode, 0, 0));
+    }
+
     private void reset() {
         stage = Stage.IDLE;
         trackedScreen = null;
         stageTargetTimeMs = 0L;
+        waitButtonStartMs = 0L;
     }
 }
