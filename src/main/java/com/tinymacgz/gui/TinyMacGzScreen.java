@@ -68,7 +68,6 @@ public class TinyMacGzScreen extends Screen {
         // ================= KOLOM KIRI: KONTROL & PENGATURAN =================
         int y = panelTop + 26;
 
-        // Tombol Record & Play & Stop
         int btnW3 = (leftColW - 6) / 3;
         this.addRenderableWidget(Button.builder(
                 Component.literal(mgr.isRecording() ? "■ StopRec" : "● Rec(F6)"),
@@ -99,7 +98,6 @@ public class TinyMacGzScreen extends Screen {
 
         y += 26;
 
-        // Toggle Infinity vs Custom Count
         this.addRenderableWidget(Button.builder(
                 Component.literal("Mode: " + (cfg.infiniteLoop ? "∞ Infinity" : "Custom Count")),
                 b -> {
@@ -118,7 +116,6 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
-        // Loop Delay (ms) & Speed
         this.loopDelayBox = new EditBox(this.font, leftColX + 74, y + 1, 56, 18, Component.literal("Delay ms"));
         this.loopDelayBox.setValue(String.valueOf(cfg.loopDelayMs));
         this.loopDelayBox.setMaxLength(7);
@@ -139,7 +136,6 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
-        // Anti-Bot Humanizer Toggle
         this.addRenderableWidget(Button.builder(
                 Component.literal("Humanizer (Anti-Bot): " + (cfg.humanize ? "ON" : "OFF")),
                 b -> {
@@ -152,7 +148,6 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
-        // Timing Jitter (ms) & Pixel Jitter (px)
         this.jitterMsBox = new EditBox(this.font, leftColX + 58, y + 1, 42, 18, Component.literal("Jitter ms"));
         this.jitterMsBox.setValue(String.valueOf(cfg.timingJitterMs));
         this.jitterMsBox.setMaxLength(4);
@@ -165,7 +160,6 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
-        // Record Options: Mouse Move & Keyboard
         int halfLeft = (leftColW - 4) / 2;
         this.addRenderableWidget(Button.builder(
                 Component.literal("Move: " + (cfg.recordMouseMove ? "ON" : "OFF")),
@@ -189,7 +183,7 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
-        // HUD Toggle & Save Settings
+        // HUD Toggle & Tombol Pengaturan Auto-Login
         this.addRenderableWidget(Button.builder(
                 Component.literal("HUD: " + (cfg.showHud ? "ON" : "OFF")),
                 b -> {
@@ -201,17 +195,18 @@ public class TinyMacGzScreen extends Screen {
         ).bounds(leftColX, y, halfLeft, 20).build());
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Apply Config"),
+                Component.literal("AutoLogin:" + (cfg.autoLoginEnabled ? "ON" : "OFF")),
                 b -> {
                     applyTextFieldsToConfig();
-                    setFeedback("Pengaturan tersimpan!", 0xFF55FF77);
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(new AutoLoginScreen(this));
+                    }
                 }
         ).bounds(leftColX + halfLeft + 4, y, halfLeft, 20).build());
 
-        // ================= KOLOM KANAN: MACRO FILE BROWSER (LITEMATICA STYLE) =================
+        // ================= KOLOM KANAN: MACRO FILE BROWSER =================
         int ry = panelTop + 26;
 
-        // Input nama file + tombol Save
         this.fileNameBox = new EditBox(this.font, rightColX, ry + 1, rightColW - 50, 18, Component.literal("Macro Name"));
         this.fileNameBox.setValue(selectedFileName != null ? selectedFileName : cfg.lastMacroName);
         this.fileNameBox.setMaxLength(32);
@@ -236,7 +231,6 @@ public class TinyMacGzScreen extends Screen {
 
         ry += 25;
 
-        // Daftar file makro (pagination)
         int maxPages = Math.max(1, (int) Math.ceil(macroFiles.size() / (double) PAGE_SIZE));
         if (currentPage >= maxPages) currentPage = maxPages - 1;
         if (currentPage < 0) currentPage = 0;
@@ -268,7 +262,6 @@ public class TinyMacGzScreen extends Screen {
             ry += 20;
         }
 
-        // Tombol navigasi halaman & aksi file di bagian bawah kolom kanan
         int bottomRightY = panelTop + panelHeight - 48;
         int navW = (rightColW - 6) / 3;
 
@@ -362,7 +355,6 @@ public class TinyMacGzScreen extends Screen {
 
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
-        // Latar belakang panel utama
         graphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + panelHeight, 0xE6141722);
         graphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + 20, 0xFF1E2436);
         graphics.fill(panelLeft + panelWidth / 2, panelTop + 22, panelLeft + panelWidth / 2 + 1, panelTop + panelHeight - 6, 0x66FFFFFF);
@@ -374,12 +366,10 @@ public class TinyMacGzScreen extends Screen {
         int leftColX = panelLeft + 10;
         int leftColW = (panelWidth / 2) - 16;
 
-        // Label teks untuk input angka di kolom kiri
         graphics.text(this.font, Component.literal("Loop Delay:"), leftColX, panelTop + 82, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 132, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 132, 0xFFDDDDDD);
 
-        // Info makro aktif di bagian bawah kolom kiri
         MacroData active = MacroManager.getInstance().getCurrentMacro();
         int infoY = panelTop + panelHeight - 44;
         graphics.text(this.font, Component.literal("Active: " + active.name + " (" + active.clickCount + " clicks)"), leftColX, infoY, 0xFF99EEFF);
@@ -391,7 +381,6 @@ public class TinyMacGzScreen extends Screen {
             graphics.text(this.font, Component.literal("F6=Rec  F7=Play  F8=Stop"), leftColX, infoY + 24, 0xFFAAAAAA);
         }
 
-        // Jika folder makro masih kosong
         if (macroFiles.isEmpty()) {
             int rightColX = panelLeft + (panelWidth / 2) + 12;
             graphics.text(this.font, Component.literal("Belum ada makro tersimpan."), rightColX, panelTop + 66, 0xFF888899);

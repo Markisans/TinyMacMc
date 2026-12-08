@@ -1,6 +1,7 @@
 package com.tinymacgz;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.tinymacgz.auth.AutoLoginManager;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.StatusHudOverlay;
 import com.tinymacgz.gui.TinyMacGzScreen;
@@ -66,6 +67,9 @@ public class TinyMacGzClient implements ClientModInitializer {
         );
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
+            // Auto-Login tetap berjalan meskipun client.player == null (Configuration Phase / Dialog Login)
+            AutoLoginManager.getInstance().tick(client);
+
             if (client.player == null) {
                 MacroManager.getInstance().emergencyStop(false);
                 return;
