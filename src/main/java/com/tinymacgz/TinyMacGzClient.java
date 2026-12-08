@@ -70,10 +70,14 @@ public class TinyMacGzClient implements ClientModInitializer {
             // Auto-Login tetap berjalan meskipun client.player == null (Configuration Phase / Dialog Login)
             AutoLoginManager.getInstance().tick(client);
 
-            if (client.player == null) {
-                MacroManager.getInstance().emergencyStop(false);
+            if (client.player == null || client.level == null) {
+                // Simpan state makro jika sedang berjalan agar otomatis lanjut setelah login kembali
+                MacroManager.getInstance().onClientDisconnected();
                 return;
             }
+
+            // Cek apakah ada makro tertunda yang perlu dilanjutkan otomatis setelah masuk world
+            MacroManager.getInstance().tickAutoResume(client);
 
             while (OPEN_GUI_KEY.consumeClick()) {
                 if (client.screen == null) {

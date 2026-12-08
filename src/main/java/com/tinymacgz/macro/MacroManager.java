@@ -20,6 +20,7 @@ import java.util.Set;
 
 public class MacroManager {
     private static final MacroManager INSTANCE = new MacroManager();
+    private static final long AUTO_RESUME_STABILIZE_MS = 2500L;
     private final Random random = new Random();
 
     private boolean recording = false;
@@ -38,6 +39,14 @@ public class MacroManager {
     private int completedLoops = 0;
     private long nextEventExecuteMs = 0L;
     private boolean waitingLoopDelay = false;
+
+    // Auto-Resume state (selalu aktif secara default di latar belakang)
+    private boolean pendingAutoResume = false;
+    private int savedEventIndex = 0;
+    private int savedCompletedLoops = 0;
+    private boolean savedWaitingLoopDelay = false;
+    private long savedRemainingDelayMs = 0L;
+    private long worldReadySinceMs = 0L;
 
     private final Set<Integer> activeMouseButtons = new HashSet<>();
     private final Map<Integer, Integer> activeKeys = new HashMap<>();
@@ -66,6 +75,18 @@ public class MacroManager {
 
     public boolean isReplayingInput() {
         return replayingInput;
+    }
+
+    public boolean hasPendingAutoResume() {
+        return pendingAutoResume;
+    }
+
+    public long getAutoResumeCountdownMs() {
+        if (!pendingAutoResume || worldReadySinceMs == 0L) {
+            return AUTO_RESUME_STABILIZE_MS;
+        }
+        long elapsed = System.currentTimeMillis() - worldReadySinceMs;
+        return Math.max(0L, AUTO_RESUME_STABILIZE_MS - elapsed);
     }
 
     public MacroData getCurrentMacro() {
@@ -109,6 +130,7 @@ public class MacroManager {
     }
 
     public void startRecording() {
+        clearPendingAutoResume();
         if (playing) {
             emergencyStop(false);
         }
@@ -136,7 +158,7 @@ public class MacroManager {
     }
 
     public void togglePlayback() {
-        if (playing) {
+        if (playing || pendingAutoResume) {
             emergencyStop(true);
         } else {
             startPlayback();
@@ -144,6 +166,7 @@ public class MacroManager {
     }
 
     public void startPlayback() {
+        clearPendingAutoResume();
         if (recording) {
             stopRecording();
         }
@@ -174,10 +197,11 @@ public class MacroManager {
     }
 
     public void emergencyStop(boolean notify) {
-        boolean wasActive = recording || playing;
+        boolean wasActive = recording || playing || pendingAutoResume;
         recording = false;
         playing = false;
         waitingLoopDelay = false;
+        clearPendingAutoResume();
         releaseHeldInputs();
         if (wasActive) {
             statusBanner = "Stopped";
@@ -186,6 +210,88 @@ public class MacroManager {
             }
         }
     }
+
+    // ====================== AUTO-RESUME ENGINE ======================
+
+    public void onClientDisconnected() {
+        if (recording) {
+            recording = false;
+            currentMacro.recalculateStats();
+        }
+
+        if (playing && currentMacro != null && !currentMacro.events.isEmpty()) {
+            long now = System.currentTimeMillis();
+            this.savedEventIndex = this.eventIndex;
+            this.savedCompletedLoops = this.completedLoops;
+            this.savedWaitingLoopDelay = this.waitingLoopDelay;
+            this.savedRemainingDelayMs = Math.max(0L, this.nextEventExecuteMs - now);
+            this.pendingAutoResume = true;
+            this.worldReadySinceMs = 0L;
+
+            this.playing = false;
+            this.waitingLoopDelay = false;
+            releaseHeldInputs();
+            this.statusBanner = "Paused (Disconnected)";
+        } else if (pendingAutoResume) {
+            // Masih terputus / sedang di layar login — pertahankan state tersimpan
+            this.worldReadySinceMs = 0L;
+        }
+    }
+
+    public void tickAutoResume(Minecraft mc) {
+        if (!pendingAutoResume || playing || recording) {
+            return;
+        }
+
+        if (currentMacro == null || currentMacro.events.isEmpty()) {
+            clearPendingAutoResume();
+            return;
+        }
+
+        // Tunggu hingga benar-benar masuk world dan tidak sedang di layar dialog login / pause / menu
+        if (mc.player == null || mc.level == null || mc.screen != null) {
+            worldReadySinceMs = 0L;
+            return;
+        }
+
+        long now = System.currentTimeMillis();
+        if (worldReadySinceMs == 0L) {
+            worldReadySinceMs = now;
+            return;
+        }
+
+        if (now - worldReadySinceMs < AUTO_RESUME_STABILIZE_MS) {
+            return;
+        }
+
+        // Lanjutkan tepat dari titik event, jumlah loop, dan sisa delay sebelumnya
+        this.playing = true;
+        this.eventIndex = Math.min(this.savedEventIndex, this.currentMacro.events.size());
+        this.completedLoops = this.savedCompletedLoops;
+        this.waitingLoopDelay = this.savedWaitingLoopDelay;
+        this.nextEventExecuteMs = now + this.savedRemainingDelayMs;
+        this.statusBanner = "Playing: " + currentMacro.name;
+
+        long resumeDelay = this.savedRemainingDelayMs;
+        clearPendingAutoResume();
+
+        String loopStr = ModConfig.get().infiniteLoop ? "∞" : String.valueOf(ModConfig.get().loopCount);
+        sendClientNote(String.format(
+                "§a▶ TinyMacGz: Auto-Resume '%s' (Loop %d/%s, sisa delay %.1fd).",
+                currentMacro.name, completedLoops + 1, loopStr, resumeDelay / 1000.0
+        ));
+    }
+
+    private void clearPendingAutoResume() {
+        this.pendingAutoResume = false;
+        this.savedEventIndex = 0;
+        this.savedCompletedLoops = 0;
+        this.savedWaitingLoopDelay = false;
+        this.savedRemainingDelayMs = 0L;
+        this.worldReadySinceMs = 0L;
+    }
+
+    // ====================== RECORDING HOOKS ======================
 
     public void onRecordMouseMove(double xpos, double ypos) {
         if (!recording || replayingInput) return;
@@ -257,10 +363,16 @@ public class MacroManager {
         currentMacro.events.add(MacroEvent.key(elapsedMs, key, scancode, action, modifiers, inGui));
     }
 
+    // ====================== PLAYBACK ENGINE ======================
+
     public void updatePlayback() {
         if (!playing || replayingInput) return;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null || currentMacro == null || currentMacro.events.isEmpty()) {
+        if (mc.player == null || mc.level == null) {
+            onClientDisconnected();
+            return;
+        }
+        if (currentMacro == null || currentMacro.events.isEmpty()) {
             emergencyStop(false);
             return;
         }
