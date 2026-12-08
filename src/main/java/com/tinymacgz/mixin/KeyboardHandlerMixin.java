@@ -26,7 +26,7 @@ public class KeyboardHandlerMixin {
         // Tangkap hotkey F6/F7/F8 bahkan saat berada di dalam Chest / Spawner GUI
         if (!mgr.isReplayingInput() && mc.player != null && !inOwnScreen) {
             if (TinyMacGzClient.STOP_KEY != null && TinyMacGzClient.STOP_KEY.matches(keyEvent)) {
-                if (action == GLFW.GLFW_PRESS && (mgr.isRecording() || mgr.isPlaying())) {
+                if (action == GLFW.GLFW_PRESS && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume())) {
                     mgr.emergencyStop(true);
                     ci.cancel();
                 }
