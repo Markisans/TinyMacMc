@@ -2,6 +2,7 @@ package com.tinymacgz.mixin;
 
 import com.tinymacgz.TinyMacGzClient;
 import com.tinymacgz.gui.AutoLoginScreen;
+import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.macro.MacroManager;
 import net.minecraft.client.KeyboardHandler;
@@ -21,9 +22,10 @@ public class KeyboardHandlerMixin {
         MacroManager mgr = MacroManager.getInstance();
         Minecraft mc = Minecraft.getInstance();
 
-        boolean inOwnScreen = mc.screen instanceof TinyMacGzScreen || mc.screen instanceof AutoLoginScreen;
+        boolean inOwnScreen = mc.screen instanceof TinyMacGzScreen
+                || mc.screen instanceof AutoLoginScreen
+                || mc.screen instanceof ConfirmDeleteScreen;
 
-        // Tangkap hotkey F6/F7/F8 bahkan saat berada di dalam Chest / Spawner GUI
         if (!mgr.isReplayingInput() && mc.player != null && !inOwnScreen) {
             if (TinyMacGzClient.STOP_KEY != null && TinyMacGzClient.STOP_KEY.matches(keyEvent)) {
                 if (action == GLFW.GLFW_PRESS && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume())) {
@@ -48,7 +50,6 @@ public class KeyboardHandlerMixin {
             }
         }
 
-        // Rekam semua input keyboard lainnya
         mgr.onRecordKey(keyEvent.key(), keyEvent.scancode(), action, keyEvent.modifiers());
     }
 }

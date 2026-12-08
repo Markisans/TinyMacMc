@@ -11,7 +11,7 @@ public class AutoLoginScreen extends Screen {
     private final Screen parent;
     private EditBox passwordBox;
     private EditBox delayBox;
-    private EditBox buttonTextBox;
+    private boolean showPassword = false;
 
     private int panelLeft;
     private int panelTop;
@@ -29,8 +29,8 @@ public class AutoLoginScreen extends Screen {
     protected void init() {
         ModConfig cfg = ModConfig.get();
 
-        this.panelWidth = Math.min(300, this.width - 20);
-        this.panelHeight = 205;
+        this.panelWidth = Math.min(290, this.width - 20);
+        this.panelHeight = 172;
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
@@ -51,34 +51,39 @@ public class AutoLoginScreen extends Screen {
 
         y += 34;
 
-        // Input Password
-        this.passwordBox = new EditBox(this.font, x, y, w, 18, Component.literal("Password"));
+        // Input Password + tombol Show/Hide
+        int toggleW = 46;
+        this.passwordBox = new EditBox(this.font, x, y, w - toggleW - 4, 18, Component.literal("Password"));
         this.passwordBox.setMaxLength(128);
         this.passwordBox.setValue(cfg.autoLoginPassword);
         this.addRenderableWidget(this.passwordBox);
 
+        this.addRenderableWidget(Button.builder(
+                Component.literal(showPassword ? "Hide" : "Show"),
+                b -> {
+                    saveFields();
+                    showPassword = !showPassword;
+                    this.rebuildWidgets();
+                }
+        ).bounds(x + w - toggleW, y - 1, toggleW, 20).build());
+
         y += 34;
 
-        // Delay (ms) & Button Label
-        int halfW = (w - 8) / 2;
-        this.delayBox = new EditBox(this.font, x, y, halfW, 18, Component.literal("Delay ms"));
+        // Delay (ms)
+        this.delayBox = new EditBox(this.font, x, y, w, 18, Component.literal("Delay ms"));
         this.delayBox.setMaxLength(5);
         this.delayBox.setValue(String.valueOf(cfg.autoLoginDelayMs));
         this.addRenderableWidget(this.delayBox);
 
-        this.buttonTextBox = new EditBox(this.font, x + halfW + 8, y, halfW, 18, Component.literal("Button Text"));
-        this.buttonTextBox.setMaxLength(32);
-        this.buttonTextBox.setValue(cfg.autoLoginButtonText);
-        this.addRenderableWidget(this.buttonTextBox);
-
-        y += 34;
+        y += 30;
 
         // Tombol Save & Back
+        int halfW = (w - 8) / 2;
         this.addRenderableWidget(Button.builder(
                 Component.literal("Save"),
                 b -> {
                     saveFields();
-                    feedback = "Tersimpan! Akan otomatis login saat layar Password muncul.";
+                    feedback = "Tersimpan!";
                 }
         ).bounds(x, y, halfW, 20).build());
 
@@ -99,9 +104,6 @@ public class AutoLoginScreen extends Screen {
             } catch (Exception ignored) {
             }
         }
-        if (buttonTextBox != null && !buttonTextBox.getValue().isBlank()) {
-            cfg.autoLoginButtonText = buttonTextBox.getValue().trim();
-        }
         ModConfig.save();
     }
 
@@ -112,23 +114,32 @@ public class AutoLoginScreen extends Screen {
 
         super.extractRenderState(graphics, mouseX, mouseY, delta);
 
+        // Masking password (••••••••) saat Show = OFF
+        if (!showPassword && passwordBox != null) {
+            int bx = passwordBox.getX();
+            int by = passwordBox.getY();
+            int bw = passwordBox.getWidth();
+            int bh = passwordBox.getHeight();
+
+            graphics.fill(bx + 1, by + 1, bx + bw - 1, by + bh - 1, 0xFF000000);
+
+            String raw = passwordBox.getValue();
+            int maxDots = Math.max(1, (bw - 12) / Math.max(1, this.font.width("•")));
+            String dots = "•".repeat(Math.min(raw.length(), maxDots));
+            boolean blink = passwordBox.isFocused() && ((System.currentTimeMillis() / 450L) % 2L == 0L);
+            String display = blink ? (dots + "_") : dots;
+            graphics.text(this.font, Component.literal(display), bx + 4, by + 5, 0xFFE0E0E0);
+        }
+
         graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
 
         int x = panelLeft + 14;
-        int w = panelWidth - 28;
-        int halfW = (w - 8) / 2;
-
         graphics.text(this.font, Component.literal("Server Password:"), x, panelTop + 52, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Delay (ms):"), x, panelTop + 86, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("Nama Tombol:"), x + halfW + 8, panelTop + 86, 0xFFDDDDDD);
 
         if (!feedback.isEmpty()) {
-            graphics.text(this.font, Component.literal(feedback), x, panelTop + 158, 0xFF55FF77);
-        } else {
-            graphics.text(this.font, Component.literal("Mendukung layar dialog 'Enter your Password'"), x, panelTop + 158, 0xFF99AABB);
+            graphics.centeredText(this.font, Component.literal(feedback), this.width / 2, panelTop + 152, 0xFF55FF77);
         }
-        graphics.text(this.font, Component.literal("Simpan lokal di: config/tinymacgz/settings.json"), x, panelTop + 172, 0xFF778899);
-        graphics.text(this.font, Component.literal("(Jangan bagikan file settings.json ke orang lain)"), x, panelTop + 184, 0xFFFFAA66);
     }
 
     @Override

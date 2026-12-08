@@ -3,6 +3,7 @@ package com.tinymacgz.macro;
 import com.mojang.blaze3d.platform.Window;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AutoLoginScreen;
+import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -81,6 +82,18 @@ public class MacroManager {
         return pendingAutoResume;
     }
 
+    public boolean isWaitingLoopDelay() {
+        return waitingLoopDelay;
+    }
+
+    /**
+     * Sisa waktu hitung mundur delay (ms) untuk ditampilkan di HUD dengan format "xxx s".
+     */
+    public long getRemainingDelayMs() {
+        if (!playing) return 0L;
+        return Math.max(0L, nextEventExecuteMs - System.currentTimeMillis());
+    }
+
     public long getAutoResumeCountdownMs() {
         if (!pendingAutoResume || worldReadySinceMs == 0L) {
             return AUTO_RESUME_STABILIZE_MS;
@@ -118,7 +131,9 @@ public class MacroManager {
     }
 
     private boolean isOwnScreen(Minecraft mc) {
-        return mc.screen instanceof TinyMacGzScreen || mc.screen instanceof AutoLoginScreen;
+        return mc.screen instanceof TinyMacGzScreen
+                || mc.screen instanceof AutoLoginScreen
+                || mc.screen instanceof ConfirmDeleteScreen;
     }
 
     public void toggleRecording() {
@@ -145,7 +160,7 @@ public class MacroManager {
         this.lastMouseY = mc.mouseHandler.ypos();
         this.recording = true;
         this.statusBanner = "Recording...";
-        sendClientNote("§c● TinyMacGz: Rekaman dimulai! Tekan F6 lagi untuk selesai.");
+        sendClientNote("§c● TinyMacGz: Rekaman dimulai.");
     }
 
     public void stopRecording() {
@@ -154,7 +169,7 @@ public class MacroManager {
         this.currentMacro.recalculateStats();
         this.statusBanner = "Recorded " + currentMacro.events.size() + " events";
         sendClientNote("§a■ TinyMacGz: Rekaman selesai (" + currentMacro.clickCount + " klik, " +
-                String.format("%.2f", currentMacro.durationMs / 1000.0) + "d). Buka menu (G) untuk simpan/putar.");
+                String.format("%.2f", currentMacro.durationMs / 1000.0) + "s).");
     }
 
     public void togglePlayback() {
@@ -174,7 +189,7 @@ public class MacroManager {
         if (mc.player == null) return;
 
         if (currentMacro == null || currentMacro.events.isEmpty()) {
-            sendClientNote("§e[TinyMacGz] Belum ada rekaman! Tekan F6 untuk merekam atau muat makro dari GUI (G).");
+            sendClientNote("§e[TinyMacGz] Belum ada rekaman yang dimuat.");
             return;
         }
 
@@ -193,7 +208,7 @@ public class MacroManager {
         this.statusBanner = "Playing: " + currentMacro.name;
 
         String loopStr = ModConfig.get().infiniteLoop ? "∞" : String.valueOf(ModConfig.get().loopCount);
-        sendClientNote("§a▶ TinyMacGz: Memutar '" + currentMacro.name + "' (Loop: " + loopStr + "). Tekan F8 untuk stop.");
+        sendClientNote("§a▶ TinyMacGz: Memutar '" + currentMacro.name + "' (Loop: " + loopStr + ").");
     }
 
     public void emergencyStop(boolean notify) {
@@ -233,7 +248,6 @@ public class MacroManager {
             releaseHeldInputs();
             this.statusBanner = "Paused (Disconnected)";
         } else if (pendingAutoResume) {
-            // Masih terputus / sedang di layar login — pertahankan state tersimpan
             this.worldReadySinceMs = 0L;
         }
     }
@@ -248,7 +262,6 @@ public class MacroManager {
             return;
         }
 
-        // Tunggu hingga benar-benar masuk world dan tidak sedang di layar dialog login / pause / menu
         if (mc.player == null || mc.level == null || mc.screen != null) {
             worldReadySinceMs = 0L;
             return;
@@ -264,7 +277,6 @@ public class MacroManager {
             return;
         }
 
-        // Lanjutkan tepat dari titik event, jumlah loop, dan sisa delay sebelumnya
         this.playing = true;
         this.eventIndex = Math.min(this.savedEventIndex, this.currentMacro.events.size());
         this.completedLoops = this.savedCompletedLoops;
@@ -277,8 +289,8 @@ public class MacroManager {
 
         String loopStr = ModConfig.get().infiniteLoop ? "∞" : String.valueOf(ModConfig.get().loopCount);
         sendClientNote(String.format(
-                "§a▶ TinyMacGz: Auto-Resume '%s' (Loop %d/%s, sisa delay %.1fd).",
-                currentMacro.name, completedLoops + 1, loopStr, resumeDelay / 1000.0
+                "§a▶ TinyMacGz: Auto-Resume '%s' (Loop %d/%s, %d s).",
+                currentMacro.name, completedLoops + 1, loopStr, (resumeDelay + 999L) / 1000L
         ));
     }
 
@@ -440,13 +452,20 @@ public class MacroManager {
         MouseHandlerInvoker mouseInvoker = (MouseHandlerInvoker) mc.mouseHandler;
         KeyboardHandlerInvoker keyInvoker = (KeyboardHandlerInvoker) mc.keyboardHandler;
 
+        // Jangan geser kursor OS Windows saat Minecraft tidak aktif / di-minimize
+        boolean moveOsCursor = mc.isWindowActive()
+                && window.getScreenWidth() > 0
+                && window.getScreenHeight() > 0;
+
         replayingInput = true;
         try {
             switch (event.type) {
                 case MOUSE_MOVE_GUI -> {
                     if (mc.screen != null && !mc.mouseHandler.isMouseGrabbed()) {
                         double[] screenPos = fromRelativeGuiPos(window, event.x, event.y, false);
-                        GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
+                        if (moveOsCursor) {
+                            GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
+                        }
                         mouseInvoker.tinymacgz$invokeOnMove(handle, screenPos[0], screenPos[1]);
                     }
                 }
@@ -460,7 +479,9 @@ public class MacroManager {
                 case MOUSE_BUTTON -> {
                     if (event.inGui && mc.screen != null && !mc.mouseHandler.isMouseGrabbed()) {
                         double[] screenPos = fromRelativeGuiPos(window, event.x, event.y, event.action == GLFW.GLFW_PRESS);
-                        GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
+                        if (moveOsCursor) {
+                            GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
+                        }
                         mouseInvoker.tinymacgz$invokeOnMove(handle, screenPos[0], screenPos[1]);
                     }
 
@@ -534,8 +555,8 @@ public class MacroManager {
     }
 
     private double[] toRelativeGuiPos(Window window, double screenX, double screenY) {
-        double guiW = window.getGuiScaledWidth();
-        double guiH = window.getGuiScaledHeight();
+        double guiW = Math.max(1.0, window.getGuiScaledWidth());
+        double guiH = Math.max(1.0, window.getGuiScaledHeight());
         double scrW = Math.max(1.0, window.getScreenWidth());
         double scrH = Math.max(1.0, window.getScreenHeight());
 
@@ -553,13 +574,17 @@ public class MacroManager {
             jitterY = (random.nextDouble() * 2.0 - 1.0) * cfg.pixelJitterPx;
         }
 
-        double guiW = window.getGuiScaledWidth();
-        double guiH = window.getGuiScaledHeight();
+        double guiW = Math.max(1.0, window.getGuiScaledWidth());
+        double guiH = Math.max(1.0, window.getGuiScaledHeight());
         double scrW = Math.max(1.0, window.getScreenWidth());
         double scrH = Math.max(1.0, window.getScreenHeight());
 
-        double targetGuiX = (guiW / 2.0) + relGuiX + jitterX;
-        double targetGuiY = (guiH / 2.0) + relGuiY + jitterY;
+        Minecraft mc = Minecraft.getInstance();
+        double centerGuiX = (mc.screen != null) ? (mc.screen.width / 2.0) : (guiW / 2.0);
+        double centerGuiY = (mc.screen != null) ? (mc.screen.height / 2.0) : (guiH / 2.0);
+
+        double targetGuiX = centerGuiX + relGuiX + jitterX;
+        double targetGuiY = centerGuiY + relGuiY + jitterY;
 
         double targetScreenX = targetGuiX * scrW / guiW;
         double targetScreenY = targetGuiY * scrH / guiH;

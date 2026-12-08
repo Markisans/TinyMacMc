@@ -1,20 +1,15 @@
 # TinyMacGz (Minecraft Java 26.1.2 - Fabric Client)
 
-Mod client-side universal untuk merekam dan memutar ulang input mouse & keyboard secara presisi, dilengkapi GUI in-game (file browser makro seperti Litematica), Humanizer, dan fitur **Auto-Login** untuk layar dialog password server.
+Mod client-side universal untuk merekam dan memutar ulang input mouse & keyboard secara presisi, dilengkapi GUI in-game & Mod Menu, Background/Minimize Mode, Natural Timing, Auto-Login, dan Auto-Resume.
 
 ## Fitur Utama
-- **Universal Input Recorder:** Merekam gerakan mouse (GUI & kamera 3D), klik kiri/kanan/tengah (press & release), scroll, dan input keyboard.
-- **Presisi Koordinat GUI:** Posisi klik disimpan relatif terhadap titik tengah GUI sehingga tetap akurat meskipun ukuran jendela berubah.
-- **Humanizer:** Timing jitter (distribusi Gaussian) dan micro pixel jitter agar pola klik lebih natural melalui pipeline input native Minecraft.
-- **Mode Pengulangan Fleksibel:** Sekali (1x), Custom Count (angka bebas), atau Infinity (`∞`) dengan pengaturan Loop Delay (ms) dan Speed Multiplier.
-- **File Browser In-Game:** Simpan, muat, hapus, dan pilih file `.json` langsung di GUI tanpa keluar Minecraft (`.minecraft/config/tinymacgz/macros/`).
-- **Auto-Login Dialog:** Otomatis mengisi kolom Password dan mengklik tombol `Log In` pada layar dialog login server (bekerja baik di tahap Configuration Phase maupun in-game).
-
-## Hotkey Default
-- `G` — Buka GUI TinyMacGz
-- `F6` — Mulai / Stop Rekam (bisa dipakai langsung di dalam Chest/Spawner GUI)
-- `F7` — Mulai / Stop Putar Makro
-- `F8` — Emergency Stop
+- **Universal Input Recorder:** Merekam gerakan mouse (GUI & kamera 3D), klik kiri/kanan/tengah, scroll, dan input keyboard.
+- **Background & Minimize Mode:** Makro GUI tetap berjalan mulus saat Minecraft di-minimize tanpa menggerakkan kursor Windows dan tanpa mengubah pengaturan Pause on Lost Focus pemain.
+- **Natural Timing:** Variasi jeda Gaussian dan micro pixel jitter agar pola klik tetap natural.
+- **Mode Pengulangan Fleksibel:** Sekali (1x), Custom Count, atau Infinity (`∞`) dengan Loop Delay (ms), Speed Multiplier, dan hitung mundur delay (`xxx s`) di HUD.
+- **File Browser In-Game + Konfirmasi Hapus:** Simpan, muat, dan hapus file `.json` langsung di GUI dengan popup konfirmasi hapus.
+- **Auto-Login & Auto-Resume:** Otomatis mengisi password (tersensor di GUI dengan tombol Show/Hide), mendeteksi tombol login server secara otomatis, dan melanjutkan makro dari titik terakhir setelah reconnect.
+- **Mod Menu Support:** Dilengkapi ikon pixel-art dan menu konfigurasi langsung dari Mod Menu sebelum masuk game.
 
 ## Cara Build di GitHub Actions
 1. Push seluruh isi folder `TinyMacGz` ke repository GitHub.

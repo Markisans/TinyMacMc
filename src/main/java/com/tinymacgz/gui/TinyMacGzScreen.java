@@ -27,7 +27,14 @@ public class TinyMacGzScreen extends Screen {
     private EditBox jitterMsBox;
     private EditBox pixelJitterBox;
 
+    private Button autoLoginButton;
+    private int checkRowY;
+    private int moveBoxX;
+    private int keysBoxX;
+    private int hudBoxX;
+
     private String feedbackText = "";
+    private String feedbackSubText = "";
     private int feedbackColor = 0xFFCCCCCC;
 
     private int panelLeft;
@@ -46,6 +53,7 @@ public class TinyMacGzScreen extends Screen {
 
         ModConfig cfg = ModConfig.get();
         MacroManager mgr = MacroManager.getInstance();
+        boolean inWorld = this.minecraft != null && this.minecraft.player != null;
 
         if (selectedFileName == null && !macroFiles.isEmpty()) {
             selectedFileName = macroFiles.stream()
@@ -68,36 +76,44 @@ public class TinyMacGzScreen extends Screen {
         // ================= KOLOM KIRI: KONTROL & PENGATURAN =================
         int y = panelTop + 26;
 
+        // Tombol Rec, Play, Stop (tanpa label shortcut keybind)
         int btnW3 = (leftColW - 6) / 3;
-        this.addRenderableWidget(Button.builder(
-                Component.literal(mgr.isRecording() ? "■ StopRec" : "● Rec(F6)"),
+        Button recBtn = Button.builder(
+                Component.literal(mgr.isRecording() ? "■ Stop" : "● Rec"),
                 b -> {
                     applyTextFieldsToConfig();
                     this.onClose();
                     mgr.toggleRecording();
                 }
-        ).bounds(leftColX, y, btnW3, 20).build());
+        ).bounds(leftColX, y, btnW3, 20).build();
+        recBtn.active = inWorld;
+        this.addRenderableWidget(recBtn);
 
-        this.addRenderableWidget(Button.builder(
-                Component.literal(mgr.isPlaying() ? "■ Stop(F8)" : "▶ Play(F7)"),
+        Button playBtn = Button.builder(
+                Component.literal(mgr.isPlaying() ? "■ Stop" : "▶ Play"),
                 b -> {
                     applyTextFieldsToConfig();
                     this.onClose();
                     mgr.togglePlayback();
                 }
-        ).bounds(leftColX + btnW3 + 3, y, btnW3, 20).build());
+        ).bounds(leftColX + btnW3 + 3, y, btnW3, 20).build();
+        playBtn.active = inWorld;
+        this.addRenderableWidget(playBtn);
 
-        this.addRenderableWidget(Button.builder(
+        Button stopBtn = Button.builder(
                 Component.literal("Stop All"),
                 b -> {
                     mgr.emergencyStop(true);
-                    setFeedback("Stopped.", 0xFFFFCC44);
+                    setFeedback("Dihentikan.", "", 0xFFFFCC44);
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX + (btnW3 + 3) * 2, y, btnW3, 20).build());
+        ).bounds(leftColX + (btnW3 + 3) * 2, y, btnW3, 20).build();
+        stopBtn.active = inWorld;
+        this.addRenderableWidget(stopBtn);
 
         y += 26;
 
+        // Mode Infinity / Custom Count
         this.addRenderableWidget(Button.builder(
                 Component.literal("Mode: " + (cfg.infiniteLoop ? "∞ Infinity" : "Custom Count")),
                 b -> {
@@ -116,6 +132,7 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
+        // Loop Delay (ms) & Speed
         this.loopDelayBox = new EditBox(this.font, leftColX + 74, y + 1, 56, 18, Component.literal("Delay ms"));
         this.loopDelayBox.setValue(String.valueOf(cfg.loopDelayMs));
         this.loopDelayBox.setMaxLength(7);
@@ -136,8 +153,9 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
+        // Natural Timing Toggle
         this.addRenderableWidget(Button.builder(
-                Component.literal("Humanizer (Anti-Bot): " + (cfg.humanize ? "ON" : "OFF")),
+                Component.literal("Natural Timing: " + (cfg.humanize ? "ON" : "OFF")),
                 b -> {
                     applyTextFieldsToConfig();
                     cfg.humanize = !cfg.humanize;
@@ -148,6 +166,7 @@ public class TinyMacGzScreen extends Screen {
 
         y += 25;
 
+        // Timing Jitter (ms) & Pixel Jitter (px)
         this.jitterMsBox = new EditBox(this.font, leftColX + 58, y + 1, 42, 18, Component.literal("Jitter ms"));
         this.jitterMsBox.setValue(String.valueOf(cfg.timingJitterMs));
         this.jitterMsBox.setMaxLength(4);
@@ -158,51 +177,58 @@ public class TinyMacGzScreen extends Screen {
         this.pixelJitterBox.setMaxLength(2);
         this.addRenderableWidget(this.pixelJitterBox);
 
-        y += 25;
+        y += 26;
 
-        int halfLeft = (leftColW - 4) / 2;
+        // Baris Kotak Centang Sebaris ala Litematica: Move | Keys | HUD
+        this.checkRowY = y;
+        int colStep = leftColW / 3;
+        this.moveBoxX = leftColX;
+        this.keysBoxX = leftColX + colStep;
+        this.hudBoxX = leftColX + colStep * 2;
+
         this.addRenderableWidget(Button.builder(
-                Component.literal("Move: " + (cfg.recordMouseMove ? "ON" : "OFF")),
+                Component.literal(cfg.recordMouseMove ? "✓" : ""),
                 b -> {
                     applyTextFieldsToConfig();
                     cfg.recordMouseMove = !cfg.recordMouseMove;
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX, y, halfLeft, 20).build());
+        ).bounds(this.moveBoxX, y, 16, 16).build());
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Keys: " + (cfg.recordKeyboard ? "ON" : "OFF")),
+                Component.literal(cfg.recordKeyboard ? "✓" : ""),
                 b -> {
                     applyTextFieldsToConfig();
                     cfg.recordKeyboard = !cfg.recordKeyboard;
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX + halfLeft + 4, y, halfLeft, 20).build());
+        ).bounds(this.keysBoxX, y, 16, 16).build());
 
-        y += 25;
-
-        // HUD Toggle & Tombol Pengaturan Auto-Login
         this.addRenderableWidget(Button.builder(
-                Component.literal("HUD: " + (cfg.showHud ? "ON" : "OFF")),
+                Component.literal(cfg.showHud ? "✓" : ""),
                 b -> {
                     applyTextFieldsToConfig();
                     cfg.showHud = !cfg.showHud;
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX, y, halfLeft, 20).build());
+        ).bounds(this.hudBoxX, y, 16, 16).build());
 
-        this.addRenderableWidget(Button.builder(
-                Component.literal("AutoLogin:" + (cfg.autoLoginEnabled ? "ON" : "OFF")),
+        y += 22;
+
+        // Tombol AutoLogin (tulisan polos "AutoLogin", indikator titik hijau/merah digambar di dalam GUI)
+        this.autoLoginButton = Button.builder(
+                Component.literal("AutoLogin"),
                 b -> {
                     applyTextFieldsToConfig();
                     if (this.minecraft != null) {
                         this.minecraft.setScreen(new AutoLoginScreen(this));
                     }
                 }
-        ).bounds(leftColX + halfLeft + 4, y, halfLeft, 20).build());
+        ).bounds(leftColX, y, leftColW, 20).build();
+        this.addRenderableWidget(this.autoLoginButton);
 
         // ================= KOLOM KANAN: MACRO FILE BROWSER =================
         int ry = panelTop + 26;
@@ -221,10 +247,14 @@ public class TinyMacGzScreen extends Screen {
                         selectedFileName = name;
                         cfg.lastMacroName = name;
                         ModConfig.save();
-                        setFeedback("Tersimpan: " + name + ".json", 0xFF55FF77);
+                        setFeedback(
+                                "Tersimpan: " + name + ".json",
+                                "Folder: config/tinymacgz/macros",
+                                0xFF55FF77
+                        );
                         this.rebuildWidgets();
                     } else {
-                        setFeedback("Gagal simpan (rekaman masih kosong!)", 0xFFFF5555);
+                        setFeedback("Gagal simpan (rekaman kosong!)", "", 0xFFFF5555);
                     }
                 }
         ).bounds(rightColX + rightColW - 46, ry, 46, 20).build());
@@ -254,7 +284,7 @@ public class TinyMacGzScreen extends Screen {
                             mgr.setCurrentMacro(loaded);
                             cfg.lastMacroName = entry.name();
                             ModConfig.save();
-                            setFeedback("Dimuat: " + entry.name() + " (" + loaded.events.size() + " ev)", 0xFF55DDFF);
+                            setFeedback("Dimuat: " + entry.name() + " (" + loaded.events.size() + " ev)", "", 0xFF55DDFF);
                         }
                         this.rebuildWidgets();
                     }
@@ -278,7 +308,7 @@ public class TinyMacGzScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                 Component.literal("Refresh"),
                 b -> {
-                    setFeedback("Folder dimuat ulang.", 0xFFCCCCCC);
+                    setFeedback("Daftar makro dimuat ulang.", "", 0xFFCCCCCC);
                     this.rebuildWidgets();
                 }
         ).bounds(rightColX + navW + 3, bottomRightY, navW, 18).build());
@@ -305,19 +335,24 @@ public class TinyMacGzScreen extends Screen {
                             mgr.setCurrentMacro(loaded);
                             cfg.lastMacroName = selectedFileName;
                             ModConfig.save();
-                            setFeedback("Loaded: " + selectedFileName, 0xFF55FF77);
+                            setFeedback("Dimuat: " + selectedFileName, "", 0xFF55FF77);
                         }
                     }
                 }
         ).bounds(rightColX, actionY, actW, 18).build());
 
+        // Tombol Delete dengan Popup Konfirmasi
         this.addRenderableWidget(Button.builder(
                 Component.literal("Delete"),
                 b -> {
-                    if (selectedFileName != null && MacroStorage.deleteMacro(selectedFileName)) {
-                        setFeedback("Dihapus: " + selectedFileName, 0xFFFF6666);
-                        selectedFileName = null;
-                        this.rebuildWidgets();
+                    if (selectedFileName != null && this.minecraft != null) {
+                        String target = selectedFileName;
+                        this.minecraft.setScreen(new ConfirmDeleteScreen(this, target, () -> {
+                            if (MacroStorage.deleteMacro(target)) {
+                                setFeedback("Dihapus: " + target, "", 0xFFFF6666);
+                                selectedFileName = null;
+                            }
+                        }));
                     }
                 }
         ).bounds(rightColX + actW + 3, actionY, actW, 18).build());
@@ -348,8 +383,9 @@ public class TinyMacGzScreen extends Screen {
         }
     }
 
-    private void setFeedback(String msg, int color) {
+    private void setFeedback(String msg, String subMsg, int color) {
         this.feedbackText = msg;
+        this.feedbackSubText = subMsg;
         this.feedbackColor = color;
     }
 
@@ -366,25 +402,41 @@ public class TinyMacGzScreen extends Screen {
         int leftColX = panelLeft + 10;
         int leftColW = (panelWidth / 2) - 16;
 
+        // Label teks untuk input angka
         graphics.text(this.font, Component.literal("Loop Delay:"), leftColX, panelTop + 82, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 132, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 132, 0xFFDDDDDD);
 
+        // Label di samping kotak centang sebaris (Move | Keys | HUD)
+        graphics.text(this.font, Component.literal("Move"), moveBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Keys"), keysBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("HUD"), hudBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
+
+        // Indikator status kecil (hijau = ON, merah = OFF) di dalam tombol AutoLogin
+        if (autoLoginButton != null) {
+            int dotColor = ModConfig.get().autoLoginEnabled ? 0xFF44FF66 : 0xFFFF4444;
+            int dotX = autoLoginButton.getX() + autoLoginButton.getWidth() - 14;
+            int dotY = autoLoginButton.getY() + 7;
+            graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
+            graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
+        }
+
+        // Info makro aktif & notifikasi (folder hanya tampil saat user menyimpan makro baru)
         MacroData active = MacroManager.getInstance().getCurrentMacro();
         int infoY = panelTop + panelHeight - 44;
         graphics.text(this.font, Component.literal("Active: " + active.name + " (" + active.clickCount + " clicks)"), leftColX, infoY, 0xFF99EEFF);
-        graphics.text(this.font, Component.literal("Folder: config/tinymacgz/macros"), leftColX, infoY + 12, 0xFF8899AA);
 
         if (!feedbackText.isEmpty()) {
-            graphics.text(this.font, Component.literal(feedbackText), leftColX, infoY + 24, feedbackColor);
-        } else {
-            graphics.text(this.font, Component.literal("F6=Rec  F7=Play  F8=Stop"), leftColX, infoY + 24, 0xFFAAAAAA);
+            graphics.text(this.font, Component.literal(feedbackText), leftColX, infoY + 12, feedbackColor);
+            if (!feedbackSubText.isEmpty()) {
+                graphics.text(this.font, Component.literal(feedbackSubText), leftColX, infoY + 24, 0xFF8899AA);
+            }
         }
 
         if (macroFiles.isEmpty()) {
             int rightColX = panelLeft + (panelWidth / 2) + 12;
             graphics.text(this.font, Component.literal("Belum ada makro tersimpan."), rightColX, panelTop + 66, 0xFF888899);
-            graphics.text(this.font, Component.literal("Tekan F6 untuk mulai rekam."), rightColX, panelTop + 78, 0xFF888899);
+            graphics.text(this.font, Component.literal("Klik Rec untuk mulai merekam."), rightColX, panelTop + 78, 0xFF888899);
         }
     }
 
