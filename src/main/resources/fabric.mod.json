@@ -3,7 +3,7 @@
   "id": "tinymacgz",
   "version": "${version}",
   "name": "TinyMacGz",
-  "description": "Universal client-side macro recorder & humanized player for Minecraft 26.1.2.",
+  "description": "Universal client-side macro recorder, humanized player & auto-login for Minecraft 26.1.2.",
   "authors": [
     "TinyMacGz"
   ],

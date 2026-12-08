@@ -12,26 +12,13 @@ public class MacroEvent {
     public Type type;
     public long timeMs;
 
-    // Untuk GUI: koordinat relatif terhadap titik tengah layar GUI (guiX - guiWidth/2)
-    // Untuk 3D: delta pergerakan mouse (dx, dy)
-    // Untuk SCROLL: xoffset, yoffset
     public double x;
     public double y;
 
-    // Untuk MOUSE_BUTTON: button (0=kiri, 1=kanan, 2=tengah)
-    // Untuk KEY: GLFW key code
     public int code;
-
-    // Untuk KEY: scancode
     public int scancode;
-
-    // GLFW action: 0=RELEASE, 1=PRESS, 2=REPEAT
     public int action;
-
-    // GLFW modifiers (Shift, Ctrl, Alt)
     public int modifiers;
-
-    // Apakah saat event ini direkam, posisi berada di dalam Screen/GUI
     public boolean inGui;
 
     public MacroEvent() {

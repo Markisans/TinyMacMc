@@ -14,7 +14,6 @@ public class ScreenOverlayMixin {
 
     @Inject(method = "extractRenderState", at = @At("TAIL"))
     private void tinymacgz$onScreenExtract(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta, CallbackInfo ci) {
-        // Jalankan engine playback per-frame bahkan saat sedang membuka Inventory/Spawner GUI
         MacroManager.getInstance().updatePlayback();
         StatusHudOverlay.render(graphics);
     }

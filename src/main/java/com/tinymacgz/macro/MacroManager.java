@@ -2,6 +2,7 @@ package com.tinymacgz.macro;
 
 import com.mojang.blaze3d.platform.Window;
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -27,20 +28,17 @@ public class MacroManager {
 
     private MacroData currentMacro = new MacroData("unsaved");
 
-    // Recording state
     private long recordStartNs = 0L;
     private long lastMoveRecordMs = -100L;
     private boolean hasLastMousePos = false;
     private double lastMouseX = 0.0;
     private double lastMouseY = 0.0;
 
-    // Playback state
     private int eventIndex = 0;
     private int completedLoops = 0;
     private long nextEventExecuteMs = 0L;
     private boolean waitingLoopDelay = false;
 
-    // Track tombol yang sedang ditekan agar bisa dilepas rapi saat Stop
     private final Set<Integer> activeMouseButtons = new HashSet<>();
     private final Map<Integer, Integer> activeKeys = new HashMap<>();
 
@@ -98,6 +96,10 @@ public class MacroManager {
         return statusBanner;
     }
 
+    private boolean isOwnScreen(Minecraft mc) {
+        return mc.screen instanceof TinyMacGzScreen || mc.screen instanceof AutoLoginScreen;
+    }
+
     public void toggleRecording() {
         if (recording) {
             stopRecording();
@@ -153,8 +155,7 @@ public class MacroManager {
             return;
         }
 
-        // Tutup GUI TinyMacGz sendiri jika masih terbuka
-        if (mc.screen instanceof TinyMacGzScreen) {
+        if (isOwnScreen(mc)) {
             mc.setScreen(null);
         }
 
@@ -186,12 +187,10 @@ public class MacroManager {
         }
     }
 
-    // ====================== RECORDING HOOKS ======================
-
     public void onRecordMouseMove(double xpos, double ypos) {
         if (!recording || replayingInput) return;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.screen instanceof TinyMacGzScreen) return;
+        if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
         boolean inGui = mc.screen != null && !mc.mouseHandler.isMouseGrabbed();
@@ -212,7 +211,6 @@ public class MacroManager {
             return;
         }
 
-        // Sampling cerdas ~16ms agar file makro tetap ringan namun gerakan kursor halus
         if (elapsedMs - lastMoveRecordMs < 16L) {
             return;
         }
@@ -229,7 +227,7 @@ public class MacroManager {
     public void onRecordMouseButton(int button, int action, int modifiers) {
         if (!recording || replayingInput) return;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.screen instanceof TinyMacGzScreen) return;
+        if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
         boolean inGui = mc.screen != null && !mc.mouseHandler.isMouseGrabbed();
@@ -241,7 +239,7 @@ public class MacroManager {
     public void onRecordMouseScroll(double xOff, double yOff) {
         if (!recording || replayingInput) return;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.screen instanceof TinyMacGzScreen) return;
+        if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
         boolean inGui = mc.screen != null && !mc.mouseHandler.isMouseGrabbed();
@@ -252,14 +250,12 @@ public class MacroManager {
         if (!recording || replayingInput) return;
         if (!ModConfig.get().recordKeyboard) return;
         Minecraft mc = Minecraft.getInstance();
-        if (mc.screen instanceof TinyMacGzScreen) return;
+        if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
         boolean inGui = mc.screen != null;
         currentMacro.events.add(MacroEvent.key(elapsedMs, key, scancode, action, modifiers, inGui));
     }
-
-    // ====================== PLAYBACK ENGINE ======================
 
     public void updatePlayback() {
         if (!playing || replayingInput) return;
@@ -269,14 +265,12 @@ public class MacroManager {
             return;
         }
 
-        // Jangan jalankan makro di dalam menu pengaturan TinyMacGz
-        if (mc.screen instanceof TinyMacGzScreen) {
+        if (isOwnScreen(mc)) {
             return;
         }
 
         long now = System.currentTimeMillis();
 
-        // Eksekusi semua event yang sudah jatuh tempo pada frame ini (dibatasi 8 per frame agar tidak lag)
         int processed = 0;
         while (playing && now >= nextEventExecuteMs && processed < 8) {
             processed++;
@@ -301,7 +295,6 @@ public class MacroManager {
                     return;
                 }
 
-                // Tunggu loop delay + variasi humanizer sebelum mengulang
                 long loopPause = cfg.loopDelayMs;
                 if (cfg.humanize && cfg.timingJitterMs > 0) {
                     int extraJitter = Math.max(cfg.timingJitterMs, (int) Math.min(800, loopPause * 0.06));
@@ -324,7 +317,6 @@ public class MacroManager {
                         && currentMacro.events.get(eventIndex).type != MacroEvent.Type.MOUSE_MOVE_3D;
                 nextEventExecuteMs = now + scaledDelay(rawDelta, applyJitter);
             } else {
-                // Akan memicu pengecekan loop di iterasi berikutnya
                 nextEventExecuteMs = now;
             }
         }
@@ -354,7 +346,6 @@ public class MacroManager {
                     }
                 }
                 case MOUSE_BUTTON -> {
-                    // Pastikan kursor tepat di titik target sebelum klik GUI (plus micro pixel jitter jika Humanizer ON)
                     if (event.inGui && mc.screen != null && !mc.mouseHandler.isMouseGrabbed()) {
                         double[] screenPos = fromRelativeGuiPos(window, event.x, event.y, event.action == GLFW.GLFW_PRESS);
                         GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
@@ -417,7 +408,6 @@ public class MacroManager {
         ModConfig cfg = ModConfig.get();
         double scaled = rawMs / Math.max(0.1, cfg.playbackSpeed);
         if (allowHumanJitter && cfg.humanize && cfg.timingJitterMs > 0) {
-            // Distribusi Gaussian (lebih natural seperti manusia dibanding uniform random)
             double gaussian = random.nextGaussian() * (cfg.timingJitterMs * 0.45);
             double clamped = Math.max(-cfg.timingJitterMs, Math.min(cfg.timingJitterMs, gaussian));
             scaled += clamped;
