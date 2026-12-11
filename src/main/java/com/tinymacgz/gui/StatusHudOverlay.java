@@ -12,15 +12,16 @@ public class StatusHudOverlay {
 
     public static void render(GuiGraphicsExtractor graphics) {
         Minecraft mc = Minecraft.getInstance();
-        if (mc.player == null || mc.options.hideGui || !ModConfig.get().showHud) {
+        if (mc.player == null || mc.options.hideGui) {
             return;
         }
 
+        ModConfig cfg = ModConfig.get();
         MacroManager mgr = MacroManager.getInstance();
         PresetMacroManager presetMgr = PresetMacroManager.getInstance();
 
-        boolean showMacroBar = mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume();
-        boolean showPresetBar = presetMgr.hasActivePresets();
+        boolean showMacroBar = cfg.showHud && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume());
+        boolean showPresetBar = cfg.presetShowHud && presetMgr.hasActivePresets();
 
         if (!showMacroBar && !showPresetBar) {
             return;
@@ -42,7 +43,7 @@ public class StatusHudOverlay {
                 accentColor = 0xFFFF4444;
             } else if (mgr.isPlaying()) {
                 MacroData macro = mgr.getCurrentMacro();
-                String maxLoop = ModConfig.get().infiniteLoop ? "∞" : String.valueOf(ModConfig.get().loopCount);
+                String maxLoop = cfg.infiniteLoop ? "∞" : String.valueOf(cfg.loopCount);
                 int curLoop = mgr.getCompletedLoops() + 1;
                 long remainingMs = mgr.getRemainingDelayMs();
                 long remainingSec = (remainingMs <= 0L) ? 0L : ((remainingMs + 999L) / 1000L);

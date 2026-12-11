@@ -9,7 +9,8 @@
     "KeyboardHandlerMixin",
     "ScreenOverlayMixin",
     "MinecraftFocusMixin",
-    "WindowMixin"
+    "WindowMixin",
+    "MerchantMenuMixin"
   ],
   "injectors": {
     "defaultRequire": 1

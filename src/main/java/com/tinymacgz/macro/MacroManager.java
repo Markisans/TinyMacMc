@@ -5,6 +5,8 @@ import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.PresetMacroScreen;
+import com.tinymacgz.gui.AutoTradeConfigScreen;
+import com.tinymacgz.gui.AddTradePickerScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -143,7 +145,9 @@ public class MacroManager {
         return mc.screen instanceof TinyMacGzScreen
                 || mc.screen instanceof AutoLoginScreen
                 || mc.screen instanceof ConfirmDeleteScreen
-                || mc.screen instanceof PresetMacroScreen;
+                || mc.screen instanceof PresetMacroScreen
+                || mc.screen instanceof AutoTradeConfigScreen
+                || mc.screen instanceof AddTradePickerScreen;
     }
 
     public void toggleRecording() {

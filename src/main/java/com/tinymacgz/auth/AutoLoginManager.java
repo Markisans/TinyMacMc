@@ -5,6 +5,8 @@ import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.PresetMacroScreen;
+import com.tinymacgz.gui.AutoTradeConfigScreen;
+import com.tinymacgz.gui.AddTradePickerScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -75,7 +77,9 @@ public class AutoLoginManager {
                 || screen instanceof TinyMacGzScreen
                 || screen instanceof AutoLoginScreen
                 || screen instanceof ConfirmDeleteScreen
-                || screen instanceof PresetMacroScreen) {
+                || screen instanceof PresetMacroScreen
+                || screen instanceof AutoTradeConfigScreen
+                || screen instanceof AddTradePickerScreen) {
             cleanupActiveInputs(mc);
             reset();
             if (screen == null) {

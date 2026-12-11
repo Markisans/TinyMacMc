@@ -7,6 +7,8 @@ import net.fabricmc.loader.api.FabricLoader;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
 
 public class ModConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -33,6 +35,8 @@ public class ModConfig {
     public int autoLoginDelayMs = 600;
 
     // ====================== PRESET MACRO CONFIG ======================
+    public boolean presetShowHud = true;
+
     // 1. Auto Sell Inventory
     public boolean presetAutoSellEnabled = false;
     public String presetAutoSellCommand = "/sellall inventory";
@@ -49,7 +53,7 @@ public class ModConfig {
     public int presetAutoRepairKey = -1;
     public int presetAutoRepairMods = 0;
 
-    // 3. Auto Eat (mode: "FOOD" atau "COMMAND")
+    // 3. Auto Eat (mode: "FOOD" atau "COMMAND", minHunger 2..20 genap sesuai 10 ikon hunger bar)
     public boolean presetAutoEatEnabled = false;
     public String presetAutoEatMode = "FOOD";
     public int presetAutoEatMinHunger = 14;
@@ -70,6 +74,22 @@ public class ModConfig {
     public int presetAutoCmdIntervalSec = 60;
     public int presetAutoCmdKey = -1;
     public int presetAutoCmdMods = 0;
+
+    // 6. Auto Trade Villager Vanilla
+    public boolean presetAutoTradeEnabled = false;
+    // Mode: "AUTO", "QUICK", "BOTH"
+    public String presetAutoTradeMode = "BOTH";
+    // false = Single Profesi, true = Multi Profesi
+    public boolean presetAutoTradeMultiProf = true;
+    public String presetAutoTradeSingleProf = "fletcher";
+    public boolean presetAutoTradeAutoClose = true;
+    // Natural Timing terpisah khusus Auto Trade
+    public boolean presetAutoTradeNaturalTiming = true;
+    public int presetAutoTradeDelayMs = 120;
+    public int presetAutoTradeJitterMs = 45;
+    public List<String> presetAutoTradeRules = new ArrayList<>();
+    public int presetAutoTradeKey = -1;
+    public int presetAutoTradeMods = 0;
 
     public static ModConfig get() {
         return INSTANCE;
@@ -128,7 +148,6 @@ public class ModConfig {
         if (autoLoginDelayMs < 100) autoLoginDelayMs = 100;
         if (autoLoginDelayMs > 10000) autoLoginDelayMs = 10000;
 
-        // Sanitize Preset Macro fields (aman untuk upgrade dari settings.json lama)
         if (presetAutoSellCommand == null || presetAutoSellCommand.isBlank()) presetAutoSellCommand = "/sellall inventory";
         if (presetAutoSellFreeSlots < 0) presetAutoSellFreeSlots = 0;
         if (presetAutoSellFreeSlots > 35) presetAutoSellFreeSlots = 35;
@@ -146,8 +165,8 @@ public class ModConfig {
         if (presetAutoEatMode == null || (!presetAutoEatMode.equals("FOOD") && !presetAutoEatMode.equals("COMMAND"))) {
             presetAutoEatMode = "FOOD";
         }
-        if (presetAutoEatMinHunger < 1) presetAutoEatMinHunger = 1;
-        if (presetAutoEatMinHunger > 19) presetAutoEatMinHunger = 19;
+        if (presetAutoEatMinHunger < 2) presetAutoEatMinHunger = 2;
+        if (presetAutoEatMinHunger > 20) presetAutoEatMinHunger = 20;
         if (presetAutoEatCommand == null || presetAutoEatCommand.isBlank()) presetAutoEatCommand = "/feed";
         if (presetAutoEatCooldownSec < 1) presetAutoEatCooldownSec = 1;
         if (presetAutoEatCooldownSec > 3600) presetAutoEatCooldownSec = 3600;
@@ -162,6 +181,22 @@ public class ModConfig {
         if (presetAutoCmdIntervalSec < 1) presetAutoCmdIntervalSec = 1;
         if (presetAutoCmdIntervalSec > 86400) presetAutoCmdIntervalSec = 86400;
         if (presetAutoCmdKey == 0) presetAutoCmdKey = -1;
+
+        if (presetAutoTradeMode == null
+                || (!presetAutoTradeMode.equals("AUTO") && !presetAutoTradeMode.equals("QUICK") && !presetAutoTradeMode.equals("BOTH"))) {
+            presetAutoTradeMode = "BOTH";
+        }
+        if (presetAutoTradeSingleProf == null || presetAutoTradeSingleProf.isBlank()) {
+            presetAutoTradeSingleProf = "fletcher";
+        }
+        if (presetAutoTradeDelayMs < 20) presetAutoTradeDelayMs = 20;
+        if (presetAutoTradeDelayMs > 3000) presetAutoTradeDelayMs = 3000;
+        if (presetAutoTradeJitterMs < 0) presetAutoTradeJitterMs = 0;
+        if (presetAutoTradeJitterMs > 1000) presetAutoTradeJitterMs = 1000;
+        if (presetAutoTradeRules == null) {
+            presetAutoTradeRules = new ArrayList<>();
+        }
+        if (presetAutoTradeKey == 0) presetAutoTradeKey = -1;
     }
 
     public boolean hasAnyPresetEnabled() {
@@ -169,6 +204,7 @@ public class ModConfig {
                 || presetAutoRepairEnabled
                 || presetAutoEatEnabled
                 || presetAutoHoldEnabled
-                || presetAutoCmdEnabled;
+                || presetAutoCmdEnabled
+                || presetAutoTradeEnabled;
     }
 }

@@ -16,20 +16,26 @@ public class PresetMacroScreen extends Screen {
     private static final int PRESET_EAT = 2;
     private static final int PRESET_HOLD = 3;
     private static final int PRESET_CMD = 4;
+    private static final int PRESET_TRADE = 5;
 
     private static final String[] PRESET_NAMES = {
             "Auto Sell",
             "Auto Repair",
             "Auto Eat",
             "Auto Hold Click",
-            "Auto Command"
+            "Auto Command",
+            "Auto Trade"
     };
 
     private final Screen parent;
     private int selectedPreset = PRESET_SELL;
     private boolean listeningForKeybind = false;
 
-    private Button[] presetButtons = new Button[5];
+    private final Button[] presetButtons = new Button[6];
+    private final Button[] hungerButtons = new Button[10];
+    private int presetHudBoxX;
+    private int presetHudBoxY;
+
     private EditBox commandBox;
     private EditBox param1Box;
     private EditBox param2Box;
@@ -84,9 +90,12 @@ public class PresetMacroScreen extends Screen {
         this.commandBox = null;
         this.param1Box = null;
         this.param2Box = null;
+        for (int i = 0; i < 10; i++) {
+            this.hungerButtons[i] = null;
+        }
 
-        this.panelWidth = Math.min(440, this.width - 20);
-        this.panelHeight = Math.min(248, this.height - 16);
+        this.panelWidth = Math.min(448, this.width - 16);
+        this.panelHeight = Math.min(258, this.height - 14);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
@@ -95,9 +104,9 @@ public class PresetMacroScreen extends Screen {
         int rightX = leftX + leftW + 14;
         int rightW = panelLeft + panelWidth - rightX - 10;
 
-        // ================= KOLOM KIRI: DAFTAR 5 PRESET =================
-        int ly = panelTop + 28;
-        for (int i = 0; i < 5; i++) {
+        // ================= KOLOM KIRI: DAFTAR 6 PRESET =================
+        int ly = panelTop + 26;
+        for (int i = 0; i < 6; i++) {
             final int idx = i;
             String label = (selectedPreset == idx ? "» " : "  ") + PRESET_NAMES[idx];
             this.presetButtons[i] = Button.builder(
@@ -109,10 +118,23 @@ public class PresetMacroScreen extends Screen {
                         feedbackText = "";
                         this.rebuildWidgets();
                     }
-            ).bounds(leftX, ly, leftW, 20).build();
+            ).bounds(leftX, ly, leftW, 19).build();
             this.addRenderableWidget(this.presetButtons[i]);
-            ly += 24;
+            ly += 21;
         }
+
+        // Checkbox terpisah: Show/Hide Preset HUD
+        this.presetHudBoxX = leftX;
+        this.presetHudBoxY = panelTop + panelHeight - 52;
+        this.addRenderableWidget(Button.builder(
+                Component.literal(cfg.presetShowHud ? "✓" : ""),
+                b -> {
+                    saveCurrentFields();
+                    cfg.presetShowHud = !cfg.presetShowHud;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(this.presetHudBoxX, this.presetHudBoxY, 16, 16).build());
 
         // Tombol All OFF & Back di kiri bawah
         int bottomY = panelTop + panelHeight - 28;
@@ -134,7 +156,7 @@ public class PresetMacroScreen extends Screen {
         ).bounds(leftX + halfLeftW + 4, bottomY, halfLeftW, 20).build());
 
         // ================= KOLOM KANAN: PENGATURAN PRESET TERPILIH =================
-        int ry = panelTop + 28;
+        int ry = panelTop + 26;
 
         // Toggle Status ON/OFF
         boolean enabled = isSelectedEnabled(cfg);
@@ -149,9 +171,9 @@ public class PresetMacroScreen extends Screen {
                 }
         ).bounds(rightX, ry, rightW, 20).build());
 
-        ry += 25;
+        ry += 24;
 
-        // Baris Keybind (Kombinasi Ctrl/Alt/Shift + Tombol, default Not Bound)
+        // Baris Keybind (Kombinasi Ctrl/Alt/Shift + Tombol)
         int keyBtnX = rightX + 54;
         int clearBtnW = 20;
         int keyBtnW = rightW - 54 - clearBtnW - 3;
@@ -180,7 +202,7 @@ public class PresetMacroScreen extends Screen {
                 }
         ).bounds(keyBtnX + keyBtnW + 3, ry, clearBtnW, 20).build());
 
-        ry += 28;
+        ry += 26;
 
         // Pengaturan khusus masing-masing preset
         switch (selectedPreset) {
@@ -237,14 +259,30 @@ public class PresetMacroScreen extends Screen {
                         }
                 ).bounds(rightX, ry, rightW, 20).build());
 
-                ry += 25;
+                ry += 33;
 
-                this.param1Box = new EditBox(this.font, rightX + 94, ry, 42, 18, Component.literal("Hunger"));
-                this.param1Box.setMaxLength(2);
-                this.param1Box.setValue(String.valueOf(cfg.presetAutoEatMinHunger));
-                this.addRenderableWidget(this.param1Box);
+                // 10 tombol ikon Hunger Bar (klik icon 1..10 dari kiri ke kanan)
+                int iconSize = 14;
+                int iconGap = 2;
+                int totalBarW = 10 * iconSize + 9 * iconGap;
+                int barStartX = rightX + Math.max(0, (rightW - totalBarW) / 2);
 
-                ry += 24;
+                for (int i = 0; i < 10; i++) {
+                    final int idx = i;
+                    int hx = barStartX + i * (iconSize + iconGap);
+                    this.hungerButtons[i] = Button.builder(
+                            Component.empty(),
+                            b -> {
+                                saveCurrentFields();
+                                // Icon ke-1 (idx=0) = 10/10 (20), Icon ke-2 (idx=1) = 9/10 (18), ..., Icon ke-10 (idx=9) = 1/10 (2)
+                                cfg.presetAutoEatMinHunger = (10 - idx) * 2;
+                                ModConfig.save();
+                            }
+                    ).bounds(hx, ry, iconSize, iconSize).build();
+                    this.addRenderableWidget(this.hungerButtons[i]);
+                }
+
+                ry += 30;
 
                 if (isCmdMode) {
                     this.commandBox = new EditBox(this.font, rightX, ry + 10, rightW - 72, 18, Component.literal("Command"));
@@ -283,6 +321,83 @@ public class PresetMacroScreen extends Screen {
                 this.param1Box.setMaxLength(5);
                 this.param1Box.setValue(String.valueOf(cfg.presetAutoCmdIntervalSec));
                 this.addRenderableWidget(this.param1Box);
+            }
+            case PRESET_TRADE -> {
+                int halfR = (rightW - 4) / 2;
+
+                // Mode: Otomatis / Cepat / Keduanya
+                String modeLabel = switch (cfg.presetAutoTradeMode) {
+                    case "AUTO" -> "Mode: Otomatis";
+                    case "QUICK" -> "Mode: Cepat";
+                    default -> "Mode: Keduanya";
+                };
+                this.addRenderableWidget(Button.builder(
+                        Component.literal(modeLabel),
+                        b -> {
+                            saveCurrentFields();
+                            listeningForKeybind = false;
+                            cfg.presetAutoTradeMode = switch (cfg.presetAutoTradeMode) {
+                                case "AUTO" -> "QUICK";
+                                case "QUICK" -> "BOTH";
+                                default -> "AUTO";
+                            };
+                            ModConfig.save();
+                            this.rebuildWidgets();
+                        }
+                ).bounds(rightX, ry, halfR, 20).build());
+
+                // Auto Close GUI Villager
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("AutoClose: " + (cfg.presetAutoTradeAutoClose ? "ON" : "OFF")),
+                        b -> {
+                            saveCurrentFields();
+                            listeningForKeybind = false;
+                            cfg.presetAutoTradeAutoClose = !cfg.presetAutoTradeAutoClose;
+                            ModConfig.save();
+                            this.rebuildWidgets();
+                        }
+                ).bounds(rightX + halfR + 4, ry, halfR, 20).build());
+
+                ry += 24;
+
+                // Natural Timing terpisah khusus Auto Trade
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Trade Natural Timing: " + (cfg.presetAutoTradeNaturalTiming ? "ON" : "OFF")),
+                        b -> {
+                            saveCurrentFields();
+                            listeningForKeybind = false;
+                            cfg.presetAutoTradeNaturalTiming = !cfg.presetAutoTradeNaturalTiming;
+                            ModConfig.save();
+                            this.rebuildWidgets();
+                        }
+                ).bounds(rightX, ry, rightW, 20).build());
+
+                ry += 24;
+
+                // Delay (ms) & Jitter (ms) khusus Auto Trade
+                this.param1Box = new EditBox(this.font, rightX + 42, ry, 46, 18, Component.literal("Delay ms"));
+                this.param1Box.setMaxLength(4);
+                this.param1Box.setValue(String.valueOf(cfg.presetAutoTradeDelayMs));
+                this.addRenderableWidget(this.param1Box);
+
+                this.param2Box = new EditBox(this.font, rightX + rightW - 58, ry, 42, 18, Component.literal("Jitter ms"));
+                this.param2Box.setMaxLength(4);
+                this.param2Box.setValue(String.valueOf(cfg.presetAutoTradeJitterMs));
+                this.addRenderableWidget(this.param2Box);
+
+                ry += 24;
+
+                // Tombol buka layar pemilihan Villager & Item Trade
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Atur Villager & Item (" + cfg.presetAutoTradeRules.size() + ") ›"),
+                        b -> {
+                            saveCurrentFields();
+                            listeningForKeybind = false;
+                            if (this.minecraft != null) {
+                                this.minecraft.setScreen(new AutoTradeConfigScreen(this));
+                            }
+                        }
+                ).bounds(rightX, ry, rightW, 20).build());
             }
         }
 
@@ -329,9 +444,6 @@ public class PresetMacroScreen extends Screen {
                 }
             }
             case PRESET_EAT -> {
-                if (param1Box != null) {
-                    cfg.presetAutoEatMinHunger = parseIntSafe(param1Box.getValue(), cfg.presetAutoEatMinHunger);
-                }
                 if ("COMMAND".equals(cfg.presetAutoEatMode)) {
                     if (commandBox != null && !commandBox.getValue().isBlank()) {
                         cfg.presetAutoEatCommand = commandBox.getValue().trim();
@@ -347,6 +459,14 @@ public class PresetMacroScreen extends Screen {
                 }
                 if (param1Box != null) {
                     cfg.presetAutoCmdIntervalSec = parseIntSafe(param1Box.getValue(), cfg.presetAutoCmdIntervalSec);
+                }
+            }
+            case PRESET_TRADE -> {
+                if (param1Box != null) {
+                    cfg.presetAutoTradeDelayMs = parseIntSafe(param1Box.getValue(), cfg.presetAutoTradeDelayMs);
+                }
+                if (param2Box != null) {
+                    cfg.presetAutoTradeJitterMs = parseIntSafe(param2Box.getValue(), cfg.presetAutoTradeJitterMs);
                 }
             }
         }
@@ -378,6 +498,7 @@ public class PresetMacroScreen extends Screen {
             case PRESET_EAT -> cfg.presetAutoEatEnabled;
             case PRESET_HOLD -> cfg.presetAutoHoldEnabled;
             case PRESET_CMD -> cfg.presetAutoCmdEnabled;
+            case PRESET_TRADE -> cfg.presetAutoTradeEnabled;
             default -> false;
         };
     }
@@ -393,6 +514,7 @@ public class PresetMacroScreen extends Screen {
             case PRESET_EAT -> cfg.presetAutoEatEnabled = val;
             case PRESET_HOLD -> cfg.presetAutoHoldEnabled = val;
             case PRESET_CMD -> cfg.presetAutoCmdEnabled = val;
+            case PRESET_TRADE -> cfg.presetAutoTradeEnabled = val;
         }
     }
 
@@ -403,6 +525,7 @@ public class PresetMacroScreen extends Screen {
             case PRESET_EAT -> cfg.presetAutoEatKey;
             case PRESET_HOLD -> cfg.presetAutoHoldKey;
             case PRESET_CMD -> cfg.presetAutoCmdKey;
+            case PRESET_TRADE -> cfg.presetAutoTradeKey;
             default -> -1;
         };
     }
@@ -414,6 +537,7 @@ public class PresetMacroScreen extends Screen {
             case PRESET_EAT -> cfg.presetAutoEatMods;
             case PRESET_HOLD -> cfg.presetAutoHoldMods;
             case PRESET_CMD -> cfg.presetAutoCmdMods;
+            case PRESET_TRADE -> cfg.presetAutoTradeMods;
             default -> 0;
         };
     }
@@ -441,6 +565,10 @@ public class PresetMacroScreen extends Screen {
                 cfg.presetAutoCmdKey = key;
                 cfg.presetAutoCmdMods = mods;
             }
+            case PRESET_TRADE -> {
+                cfg.presetAutoTradeKey = key;
+                cfg.presetAutoTradeMods = mods;
+            }
         }
     }
 
@@ -463,27 +591,26 @@ public class PresetMacroScreen extends Screen {
         graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
 
         // Titik indikator hijau (ON) / merah (OFF) di setiap tombol preset di kolom kiri
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 6; i++) {
             Button btn = presetButtons[i];
             if (btn != null) {
                 int dotColor = isPresetEnabled(cfg, i) ? 0xFF44FF66 : 0xFFFF4444;
                 int dotX = btn.getX() + btn.getWidth() - 12;
-                int dotY = btn.getY() + 7;
+                int dotY = btn.getY() + 6;
                 graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
                 graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
             }
         }
 
-        // Info multi-preset di kiri bawah di atas tombol Back
-        graphics.text(this.font, Component.literal("Multi-Preset: Aktif"), leftX, panelTop + 156, 0xFF88CCDD);
-        graphics.text(this.font, Component.literal("Bisa nyala bersamaan"), leftX, panelTop + 168, 0xFF8899AA);
+        // Label checkbox Preset HUD di kiri bawah
+        graphics.text(this.font, Component.literal("Preset HUD"), presetHudBoxX + 20, presetHudBoxY + 4, 0xFFDDDDDD);
 
         // Label Keybind di kolom kanan
-        int ry = panelTop + 53;
+        int ry = panelTop + 50;
         graphics.text(this.font, Component.literal("Keybind:"), rightX, ry + 6, 0xFFDDDDDD);
 
         // Label pengaturan per preset
-        int cfgY = panelTop + 81;
+        int cfgY = panelTop + 76;
         switch (selectedPreset) {
             case PRESET_SELL -> {
                 graphics.text(this.font, Component.literal("Command:"), rightX, cfgY, 0xFFDDDDDD);
@@ -500,14 +627,31 @@ public class PresetMacroScreen extends Screen {
                 graphics.text(this.font, Component.literal("s"), rightX + 150, cfgY + 65, 0xFFBBBBBB);
             }
             case PRESET_EAT -> {
-                graphics.text(this.font, Component.literal("Lapar <= (1-19):"), rightX, cfgY + 30, 0xFFDDDDDD);
+                int fullIcons = Math.max(1, Math.min(10, (cfg.presetAutoEatMinHunger + 1) / 2));
+                int selectedIdx = 10 - fullIcons; // 0 = 10/10 (selalu), 1 = 9/10, ..., 9 = 1/10
+
+                String triggerText = (selectedIdx == 0)
+                        ? "Trigger: Selalu (10/10 penuh)"
+                        : "Trigger: saat kenyang <= " + fullIcons + "/10";
+                graphics.text(this.font, Component.literal(triggerText), rightX, cfgY + 23, 0xFF99EEFF);
+
+                // Gambar 10 ikon Hunger Bar (kosong dari kiri ke kanan sampai selectedIdx - 1)
+                for (int i = 0; i < 10; i++) {
+                    Button hb = hungerButtons[i];
+                    if (hb != null) {
+                        boolean isFull = (i >= selectedIdx);
+                        boolean isSelected = (i == selectedIdx);
+                        GuiIconHelper.drawHungerDrumstick(graphics, hb.getX(), hb.getY(), isFull, isSelected);
+                    }
+                }
+
                 if ("COMMAND".equals(cfg.presetAutoEatMode)) {
-                    graphics.text(this.font, Component.literal("Command:"), rightX, cfgY + 50, 0xFFDDDDDD);
-                    graphics.text(this.font, Component.literal("CD:"), rightX + rightW - 66, cfgY + 50, 0xFFDDDDDD);
-                    graphics.text(this.font, Component.literal("s"), rightX + rightW - 14, cfgY + 64, 0xFFBBBBBB);
+                    graphics.text(this.font, Component.literal("Command:"), rightX, cfgY + 63, 0xFFDDDDDD);
+                    graphics.text(this.font, Component.literal("CD:"), rightX + rightW - 66, cfgY + 63, 0xFFDDDDDD);
+                    graphics.text(this.font, Component.literal("s"), rightX + rightW - 14, cfgY + 77, 0xFFBBBBBB);
                 } else {
-                    graphics.text(this.font, Component.literal("Otomatis pilih makanan di hotbar,"), rightX, cfgY + 56, 0xFF99AABB);
-                    graphics.text(this.font, Component.literal("makan penuh lalu balik ke slot awal."), rightX, cfgY + 68, 0xFF99AABB);
+                    graphics.text(this.font, Component.literal("Klik ikon lapar di atas untuk atur trigger."), rightX, cfgY + 66, 0xFF99AABB);
+                    graphics.text(this.font, Component.literal("Otomatis makan dari hotbar & balik slot."), rightX, cfgY + 78, 0xFF99AABB);
                 }
             }
             case PRESET_HOLD -> {
@@ -518,6 +662,13 @@ public class PresetMacroScreen extends Screen {
                 graphics.text(this.font, Component.literal("Command:"), rightX, cfgY, 0xFFDDDDDD);
                 graphics.text(this.font, Component.literal("Interval:"), rightX, cfgY + 41, 0xFFDDDDDD);
                 graphics.text(this.font, Component.literal("s"), rightX + 156, cfgY + 41, 0xFFBBBBBB);
+            }
+            case PRESET_TRADE -> {
+                int delayY = cfgY + 53;
+                graphics.text(this.font, Component.literal("Delay:"), rightX, delayY, 0xFFDDDDDD);
+                graphics.text(this.font, Component.literal("ms"), rightX + 91, delayY, 0xFFBBBBBB);
+                graphics.text(this.font, Component.literal("Jitter:"), rightX + rightW - 96, delayY, 0xFFDDDDDD);
+                graphics.text(this.font, Component.literal("ms"), rightX + rightW - 13, delayY, 0xFFBBBBBB);
             }
         }
 

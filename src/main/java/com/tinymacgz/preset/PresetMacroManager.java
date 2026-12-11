@@ -46,7 +46,7 @@ public class PresetMacroManager {
         ModConfig cfg = ModConfig.get();
         long now = System.currentTimeMillis();
 
-        // 1. Auto Sell Inventory (berjalan paralel, tidak menutup/mengganggu aksi player)
+        // 1. Auto Sell Inventory
         if (cfg.presetAutoSellEnabled) {
             tickAutoSell(mc, cfg, now);
         }
@@ -63,7 +63,7 @@ public class PresetMacroManager {
             stopEatingFood(mc);
         }
 
-        // 4. Auto Hold Click (otomatis jeda sejenak saat sedang makan mode FOOD agar tidak bentrok)
+        // 4. Auto Hold Click
         if (cfg.presetAutoHoldEnabled && !eatingFood) {
             tickAutoHold(mc, cfg);
         } else {
@@ -74,6 +74,9 @@ public class PresetMacroManager {
         if (cfg.presetAutoCmdEnabled) {
             tickAutoCommand(mc, cfg, now);
         }
+
+        // 6. Auto Trade Villager Vanilla
+        AutoTradeManager.getInstance().tick(mc);
     }
 
     private void tickAutoSell(Minecraft mc, ModConfig cfg, long now) {
@@ -152,12 +155,11 @@ public class PresetMacroManager {
             boolean timedOut = (now - eatStartMs) > 4500L;
             boolean foodGone = current.isEmpty() || !current.has(DataComponents.FOOD);
 
-            if (foodLevel >= 20 || foodGone || timedOut) {
+            if ((cfg.presetAutoEatMinHunger < 20 && foodLevel >= 20) || foodGone || timedOut) {
                 stopEatingFood(mc);
                 return;
             }
 
-            // Pastikan tetap di slot makanan dan tahan klik kanan
             if (mc.player.getInventory().getSelectedSlot() != eatFoodSlot) {
                 mc.player.getInventory().setSelectedSlot(eatFoodSlot);
             }
@@ -168,7 +170,6 @@ public class PresetMacroManager {
         if (foodLevel <= cfg.presetAutoEatMinHunger && now - lastEatAttemptMs >= 1500L) {
             int foodSlot = findFoodInHotbar(mc.player.getInventory());
             if (foodSlot >= 0) {
-                // Lepas hold click sementara agar tidak bentrok
                 releaseHoldButtons(mc);
                 eatPreviousSlot = mc.player.getInventory().getSelectedSlot();
                 eatFoodSlot = foodSlot;
@@ -280,6 +281,7 @@ public class PresetMacroManager {
             stopEatingFood(mc);
         }
         releaseHoldButtons(mc);
+        AutoTradeManager.getInstance().onDisconnected();
         lastAutoCmdMs = 0L;
     }
 
@@ -290,17 +292,15 @@ public class PresetMacroManager {
         cfg.presetAutoEatEnabled = false;
         cfg.presetAutoHoldEnabled = false;
         cfg.presetAutoCmdEnabled = false;
+        cfg.presetAutoTradeEnabled = false;
         ModConfig.save();
         if (eatingFood) {
             stopEatingFood(mc);
         }
         releaseHoldButtons(mc);
+        AutoTradeManager.getInstance().onDisconnected();
     }
 
-    /**
-     * Tangani keybind kombinasi (Ctrl/Alt/Shift + tombol) untuk menyalakan/mematikan preset.
-     * Mengembalikan true jika ada keybind preset yang cocok dan dieksekusi.
-     */
     public boolean handleKeybindPress(Minecraft mc, KeyEvent keyEvent) {
         if (mc == null || mc.player == null || mc.screen != null) {
             return false;
@@ -347,6 +347,11 @@ public class PresetMacroManager {
             notifyToggle(mc, "Auto Command", cfg.presetAutoCmdEnabled);
             matched = true;
         }
+        if (matchesBind(key, mods, cfg.presetAutoTradeKey, cfg.presetAutoTradeMods)) {
+            cfg.presetAutoTradeEnabled = !cfg.presetAutoTradeEnabled;
+            notifyToggle(mc, "Auto Trade", cfg.presetAutoTradeEnabled);
+            matched = true;
+        }
 
         if (matched) {
             ModConfig.save();
@@ -378,6 +383,7 @@ public class PresetMacroManager {
         if (cfg.presetAutoEatEnabled) active.add("Eat");
         if (cfg.presetAutoHoldEnabled) active.add("Hold");
         if (cfg.presetAutoCmdEnabled) active.add("Cmd");
+        if (cfg.presetAutoTradeEnabled) active.add("Trade");
         return String.join(", ", active);
     }
 
