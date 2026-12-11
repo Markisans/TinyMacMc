@@ -122,7 +122,7 @@ public class ModConfig {
     // Parameter panen, tanam, smart sell & timing
     public int presetAutoFarmHarvestStep = 5;
     public int presetAutoFarmPlantStep = 3;
-    public int presetAutoFarmPitch = 64;
+    public int presetAutoFarmPitch = 72;
     public int presetAutoFarmSafeEmptySlots = 5;
     public int presetAutoFarmTurnDelayMs = 135;
     public String presetAutoFarmSellCommand = "/sellall inventory";

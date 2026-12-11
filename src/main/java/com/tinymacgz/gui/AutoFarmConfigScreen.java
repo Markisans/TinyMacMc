@@ -231,7 +231,7 @@ public class AutoFarmConfigScreen extends Screen {
             int secEst = AutoFarmManager.estimateSectorCount(cfg, AutoFarmManager.countCurrentUsableSlots(this.minecraft));
             graphics.text(this.font, Component.literal("Ukuran: " + wX + "×" + lZ + " (" + (wX * lZ) + " blk | ~" + secEst + " sek)"), leftX, panelTop + 54, 0xFF99EEFF);
         } else {
-            graphics.text(this.font, Component.literal("Y otomatis ikut lantai saat Start."), leftX, panelTop + 54, 0xFF99AABB);
+            graphics.text(this.font, Component.literal("Set P1/P2 di pojok FARMLAND (Y otomatis)."), leftX, panelTop + 54, 0xFF99AABB);
         }
 
         // Ringkasan Kalibrasi Gerak di kolom kiri bawah
