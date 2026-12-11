@@ -457,7 +457,7 @@ public class PresetMacroScreen extends Screen {
                 ).bounds(rightX, ry, halfR, 20).build());
 
                 this.addRenderableWidget(Button.builder(
-                        Component.literal("Ingot: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
+                        Component.literal("Setup Gold: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
                         b -> {
                             saveCurrentFields();
                             listeningForKeybind = false;
@@ -465,8 +465,8 @@ public class PresetMacroScreen extends Screen {
                             ModConfig.save();
                             AutoFarmManager.getInstance().onSetupIngotToggled(cfg.presetAutoFarmSetupIngot);
                             feedbackText = cfg.presetAutoFarmSetupIngot
-                                    ? "Gold Ingot: Shift+Klik Kiri=P1, Kanan=P2"
-                                    : "Mode Setup Ingot OFF.";
+                                    ? "Gold Ingot/Nugget: Shift+Kiri=P1, Kanan=P2"
+                                    : "Mode Setup Gold OFF.";
                             this.rebuildWidgets();
                         }
                 ).bounds(rightX + halfR + 4, ry, halfR, 20).build());
@@ -776,7 +776,7 @@ public class PresetMacroScreen extends Screen {
                             + cfg.presetAutoFarmHarvestStep + "/" + cfg.presetAutoFarmPlantStep;
                     areaColor = 0xFF55FF77;
                 } else {
-                    areaLine = "Area: Belum diset (Ingot ON -> Shift+Klik)";
+                    areaLine = "Area: Belum diset (Setup Gold ON -> Shift+Klik)";
                     areaColor = 0xFFFFAA55;
                 }
                 String calLine = cfg.presetAutoFarmMotionCalibrated

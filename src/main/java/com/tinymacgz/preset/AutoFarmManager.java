@@ -181,6 +181,7 @@ public class AutoFarmManager {
     private boolean setupSessionSetP2 = false;
     private long lastSetupClickMs = 0L;
     private long lastNoShiftHintMs = 0L;
+    private long lastWrongItemHintMs = 0L;
     private boolean prevAttackDown = false;
     private boolean prevUseDown = false;
 
@@ -257,9 +258,9 @@ public class AutoFarmManager {
         this.prevAttackDown = false;
         this.prevUseDown = false;
         if (enabled) {
-            showHudToast("Setup Gold Ingot ON: Shift+Klik Kiri=P1, Kanan=P2", 0xFFFFCC44, 4500L);
+            showHudToast("Setup Gold (Ingot/Nugget) ON: Shift+Klik Kiri=P1, Kanan=P2", 0xFFFFCC44, 4500L);
         } else {
-            showHudToast("Setup Gold Ingot dimatikan.", 0xFFAAAAAA, 2500L);
+            showHudToast("Setup Gold (Ingot/Nugget) dimatikan.", 0xFFAAAAAA, 2500L);
         }
     }
 
@@ -274,7 +275,7 @@ public class AutoFarmManager {
         String p2 = cfg.presetAutoFarmHasP2
                 ? "P2(" + cfg.presetAutoFarmP2X + "," + cfg.presetAutoFarmP2Z + ")✓"
                 : "P2:✗";
-        return "✦ SETUP GOLD INGOT: Shift+Kiri=P1, Kanan=P2 | " + p1 + " " + p2;
+        return "✦ SETUP GOLD (Ingot/Nugget): Shift+Kiri=P1, Kanan=P2 | " + p1 + " " + p2;
     }
 
     public String getActiveHudToast() {
@@ -296,6 +297,19 @@ public class AutoFarmManager {
         this.hudToastText = text;
         this.hudToastAccent = accentColor;
         this.hudToastUntilMs = System.currentTimeMillis() + durationMs;
+    }
+
+    /**
+     * Menampilkan notifikasi di HUD pojok kiri atas (anti-tertimpa Action Bar server)
+     * sekaligus mengirim overlay message standar.
+     */
+    private void notifyFarm(Minecraft mc, String rawMessage, int accentColor, long durationMs) {
+        if (rawMessage == null || rawMessage.isEmpty()) return;
+        String plain = rawMessage.replaceAll("§[0-9a-fk-orA-FK-OR]", "");
+        showHudToast(plain, accentColor, durationMs);
+        if (mc != null && mc.player != null) {
+            mc.player.sendOverlayMessage(Component.literal(rawMessage));
+        }
     }
 
     public String getHudLabel() {
@@ -380,16 +394,22 @@ public class AutoFarmManager {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT && button != GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
             return false;
         }
+        long now = System.currentTimeMillis();
         if (!isHoldingGoldIngot(mc)) {
+            if (isShiftHeldReliable(mc, window, modifiers) && now - lastWrongItemHintMs > 1800L) {
+                lastWrongItemHintMs = now;
+                ItemStack held = mc.player.getMainHandItem();
+                String heldName = held.isEmpty() ? "Tangan Kosong" : held.getHoverName().getString();
+                showHudToast("⚠ Pegang GOLD INGOT / NUGGET untuk set P1/P2! (Sekarang: " + heldName + ")", 0xFFFFAA44, 4000L);
+            }
             return false;
         }
 
-        long now = System.currentTimeMillis();
         if (!isShiftHeldReliable(mc, window, modifiers)) {
             if (now - lastNoShiftHintMs > 1800L) {
                 lastNoShiftHintMs = now;
-                showHudToast("⚠ Tahan SHIFT saat klik Gold Ingot! (Kiri=P1, Kanan=P2)", 0xFFFFAA44, 3000L);
-                mc.player.sendOverlayMessage(Component.literal("§e✦ Tahan SHIFT + Klik Kiri (P1) / Kanan (P2) dengan Gold Ingot!"));
+                showHudToast("⚠ Tahan SHIFT saat klik Gold Ingot/Nugget! (Kiri=P1, Kanan=P2)", 0xFFFFAA44, 3000L);
+                mc.player.sendOverlayMessage(Component.literal("§e✦ Tahan SHIFT + Klik Kiri (P1) / Kanan (P2) dengan Gold Ingot/Nugget!"));
             }
             return false;
         }
@@ -451,8 +471,10 @@ public class AutoFarmManager {
     }
 
     private boolean isHoldingGoldIngot(Minecraft mc) {
-        return mc.player.getMainHandItem().is(Items.GOLD_INGOT)
-                || mc.player.getOffhandItem().is(Items.GOLD_INGOT);
+        ItemStack main = mc.player.getMainHandItem();
+        ItemStack off = mc.player.getOffhandItem();
+        return main.is(Items.GOLD_INGOT) || main.is(Items.GOLD_NUGGET)
+                || off.is(Items.GOLD_INGOT) || off.is(Items.GOLD_NUGGET);
     }
 
     private boolean isShiftHeldReliable(Minecraft mc, long window, int modifiers) {
@@ -542,7 +564,7 @@ public class AutoFarmManager {
         this.calibStage = CalibStage.WALK_PREP;
         this.calibYaw = snapCardinalYaw(mc.player.getYRot());
         this.calibStageStartMs = System.currentTimeMillis();
-        mc.player.sendOverlayMessage(Component.literal("§b✦ Kalibrasi Gerak dimulai (Jalan -> Lari -> Fly)..."));
+        notifyFarm(mc, "§b✦ Kalibrasi Gerak dimulai (Jalan -> Lari -> Fly)...", 0xFF66EEFF, 4000L);
     }
 
     // ==================== OPTIONAL CE RADIUS TEST ====================
@@ -554,7 +576,7 @@ public class AutoFarmManager {
         ModConfig.save();
 
         if (!(mc.hitResult instanceof BlockHitResult bhr) || bhr.getType() != HitResult.Type.BLOCK) {
-            mc.player.sendOverlayMessage(Component.literal("§c✦ Arahkan crosshair ke blok tanaman/farmland dulu untuk Tes Radius!"));
+            notifyFarm(mc, "§c✦ Arahkan crosshair ke blok tanaman/farmland dulu untuk Tes Radius!", 0xFFFF5555, 4500L);
             return;
         }
 
@@ -568,13 +590,13 @@ public class AutoFarmManager {
         this.state = FarmState.TESTING_RADIUS;
         if (isCropState(st)) {
             this.radiusStage = RadiusStage.HARVEST_CLICK;
-            mc.player.sendOverlayMessage(Component.literal("§b✦ Tes Radius Panen (1x Klik Kiri)..."));
+            notifyFarm(mc, "§b✦ Tes Radius Panen (1x Klik Kiri)...", 0xFF66EEFF, 3000L);
         } else if (st.is(Blocks.FARMLAND) || st.is(Blocks.SOUL_SAND)) {
             this.radiusStage = RadiusStage.PLANT_CLICK;
-            mc.player.sendOverlayMessage(Component.literal("§b✦ Tes Radius Tanam (1x Shift+Klik Kanan)..."));
+            notifyFarm(mc, "§b✦ Tes Radius Tanam (1x Shift+Klik Kanan)...", 0xFF66EEFF, 3000L);
         } else {
             this.state = FarmState.IDLE;
-            mc.player.sendOverlayMessage(Component.literal("§c✦ Bidik tanaman dewasa atau farmland kosong untuk Tes Radius!"));
+            notifyFarm(mc, "§c✦ Bidik tanaman dewasa atau farmland kosong untuk Tes Radius!", 0xFFFF5555, 4500L);
         }
     }
 
@@ -624,8 +646,10 @@ public class AutoFarmManager {
             cfg.presetAutoFarmEnabled = false;
             ModConfig.save();
         }
-        if (mc != null && mc.player != null && reasonMessage != null && !reasonMessage.isEmpty()) {
-            mc.player.sendOverlayMessage(Component.literal(reasonMessage));
+        if (reasonMessage != null && !reasonMessage.isEmpty()) {
+            int accent = reasonMessage.startsWith("§a") ? 0xFF44FF66
+                    : (reasonMessage.startsWith("§c") ? 0xFFFF5555 : 0xFFFFCC44);
+            notifyFarm(mc, reasonMessage, accent, 5500L);
         }
         if (ringBell) {
             triggerCompletionBell();
@@ -755,7 +779,7 @@ public class AutoFarmManager {
     // ==================== SESSION INITIALIZATION ====================
     private void startFarmSession(Minecraft mc, ModConfig cfg, long now) {
         if (!cfg.hasAutoFarmArea()) {
-            stop(mc, "§c✦ Area belum dikalibrasi! Aktifkan Setup Gold Ingot & Shift+Klik P1/P2.", false);
+            stop(mc, "§c✦ Area belum dikalibrasi! Aktifkan Setup Gold & Shift+Klik P1/P2.", false);
             return;
         }
 
@@ -776,7 +800,7 @@ public class AutoFarmManager {
         // Mode Fly: pastikan player sedang terbang jika memilih mode FLY
         if ("FLY".equals(cfg.presetAutoFarmMoveMode) && !mc.player.getAbilities().flying) {
             if (!mc.player.getAbilities().mayfly) {
-                mc.player.sendOverlayMessage(Component.literal("§e✦ /fly belum aktif — berjalan otomatis dengan mode Lari."));
+                notifyFarm(mc, "§e✦ /fly belum aktif — berjalan otomatis dengan mode Lari.", 0xFFFFCC44, 4500L);
             }
         }
 
@@ -850,10 +874,10 @@ public class AutoFarmManager {
             case "HARVEST" -> "Panen";
             default -> "Siklus Penuh";
         };
-        mc.player.sendOverlayMessage(Component.literal(
+        notifyFarm(mc,
                 "§a✦ Auto Farm (" + modeDesc + " • " + activeCrop.displayName + ") | "
-                        + sectors.size() + " sektor | Y=" + String.format("%.1f", lockedFloorY)
-        ));
+                        + sectors.size() + " sektor | Y=" + String.format("%.1f", lockedFloorY),
+                0xFF44FF66, 4500L);
     }
 
     private void buildSectors(Minecraft mc, ModConfig cfg) {
@@ -1158,10 +1182,10 @@ public class AutoFarmManager {
             double nextSweep = (currentSweepDir > 0) ? (sweepMin + 0.65) : (sweepMax - 0.65);
             setTargetXZFromAxes(nextSweep, nextShift);
 
-            mc.player.sendOverlayMessage(Component.literal(
+            notifyFarm(mc,
                     "§b✦ Sektor " + (currentSectorIndex + 1) + "/" + sectors.size()
-                            + " selesai panen -> Mulai Tanam (" + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep + ")"
-            ));
+                            + " selesai panen -> Mulai Tanam (" + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep + ")",
+                    0xFF66EEFF, 4000L);
 
             float navYaw = (float) Math.toDegrees(Math.atan2(-(targetX - mc.player.getX()), (targetZ - mc.player.getZ())));
             startSmoothRotate(mc, cfg, navYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
@@ -1188,10 +1212,10 @@ public class AutoFarmManager {
                     : Math.max(sweepMin + 0.65, Math.min(sweepMax - 0.65, savedSweep));
             setTargetXZFromAxes(nextSweep, nextShift);
 
-            mc.player.sendOverlayMessage(Component.literal(
+            notifyFarm(mc,
                     "§a✦ Lanjut panen sisa Sektor " + (currentSectorIndex + 1)
-                            + " (strip " + (currentStripIndex + 1) + "/" + stripCenters.size() + ")"
-            ));
+                            + " (strip " + (currentStripIndex + 1) + "/" + stripCenters.size() + ")",
+                    0xFF44FF66, 4000L);
 
             float navYaw = (float) Math.toDegrees(Math.atan2(-(targetX - mc.player.getX()), (targetZ - mc.player.getZ())));
             startSmoothRotate(mc, cfg, navYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
@@ -1214,9 +1238,9 @@ public class AutoFarmManager {
             double nextSweep = (currentSweepDir > 0) ? (sweepMin + 0.65) : (sweepMax - 0.65);
             setTargetXZFromAxes(nextSweep, nextShift);
 
-            mc.player.sendOverlayMessage(Component.literal(
-                    "§a✦ Lanjut Sektor " + (currentSectorIndex + 1) + "/" + sectors.size()
-            ));
+            notifyFarm(mc,
+                    "§a✦ Lanjut Sektor " + (currentSectorIndex + 1) + "/" + sectors.size(),
+                    0xFF44FF66, 3500L);
 
             float navYaw = (float) Math.toDegrees(Math.atan2(-(targetX - mc.player.getX()), (targetZ - mc.player.getZ())));
             startSmoothRotate(mc, cfg, navYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
@@ -1330,10 +1354,10 @@ public class AutoFarmManager {
                         nextSweep = safePlantStart;
                     }
 
-                    mc.player.sendOverlayMessage(Component.literal(
+                    notifyFarm(mc,
                             "§e✦ Bibit penuh di strip " + (currentStripIndex + 1)
-                                    + " — tanam bagian terpanen dulu, lalu lanjut panen!"
-                    ));
+                                    + " — tanam bagian terpanen dulu, lalu lanjut panen!",
+                            0xFFFFCC44, 4500L);
                     releaseKeys(mc, true, false);
                     double nextShift = stripCenters.get(0);
                     setTargetXZFromAxes(nextSweep, nextShift);
@@ -1433,10 +1457,10 @@ public class AutoFarmManager {
                 // Backoff bertahap (2s lalu 4s) agar tidak spam command saat kena cooldown server
                 long backoffMs = 2000L * this.consecutiveFailedSells;
                 this.sellBackoffUntilMs = now + backoffMs;
-                mc.player.sendOverlayMessage(Component.literal(
+                notifyFarm(mc,
                         "§e✦ Jual belum berhasil (" + consecutiveFailedSells + "/3), coba lagi dalam "
-                                + (backoffMs / 1000L) + " detik..."
-                ));
+                                + (backoffMs / 1000L) + " detik...",
+                        0xFFFFAA44, 3500L);
                 this.state = stateAfterSell;
                 this.lastMovedMs = now;
             }
@@ -1579,7 +1603,7 @@ public class AutoFarmManager {
                 calibStartZ = mc.player.getZ();
                 calibStageStartMs = now;
                 calibStage = CalibStage.WALK_MOVE;
-                mc.player.sendOverlayMessage(Component.literal("§b[1/3] Mengukur kecepatan JALAN..."));
+                notifyFarm(mc, "§b[1/3] Mengukur kecepatan JALAN...", 0xFF66EEFF, 3000L);
             }
             case WALK_MOVE -> {
                 mc.options.keyUp.setDown(true);
@@ -1613,7 +1637,7 @@ public class AutoFarmManager {
                 calibStartZ = mc.player.getZ();
                 calibStageStartMs = now;
                 calibStage = CalibStage.SPRINT_MOVE;
-                mc.player.sendOverlayMessage(Component.literal("§b[2/3] Mengukur kecepatan LARI (Gears/Speed)..."));
+                notifyFarm(mc, "§b[2/3] Mengukur kecepatan LARI (Gears/Speed)...", 0xFF66EEFF, 3000L);
             }
             case SPRINT_MOVE -> {
                 mc.options.keyUp.setDown(true);
@@ -1651,7 +1675,7 @@ public class AutoFarmManager {
                 calibStartZ = mc.player.getZ();
                 calibStageStartMs = now;
                 calibStage = CalibStage.FLY_MOVE;
-                mc.player.sendOverlayMessage(Component.literal("§b[3/3] Mengukur kecepatan & inersia /FLY..."));
+                notifyFarm(mc, "§b[3/3] Mengukur kecepatan & inersia /FLY...", 0xFF66EEFF, 3000L);
             }
             case FLY_MOVE -> {
                 mc.options.keyUp.setDown(true);
@@ -1694,7 +1718,7 @@ public class AutoFarmManager {
         String msg = includedFly
                 ? String.format("§a✔ Kalibrasi Fly OK! Speed=%.1f b/s, Rem=%.2f blk", cfg.presetAutoFarmFlySpeed, cfg.presetAutoFarmFlyStopMargin)
                 : String.format("§a✔ Kalibrasi Jalan/Lari OK! Lari=%.1f b/s (Terbang lalu klik ulang untuk kalibrasi Fly)", cfg.presetAutoFarmSprintSpeed);
-        mc.player.sendOverlayMessage(Component.literal(msg));
+        notifyFarm(mc, msg, 0xFF44FF66, 6500L);
         mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.BELL_BLOCK, 1.2F, 1.2F));
     }
 
@@ -1736,17 +1760,17 @@ public class AutoFarmManager {
                     }
                 }
                 if (changedCount == 0 || maxDist == 0) {
-                    mc.player.sendOverlayMessage(Component.literal(
+                    notifyFarm(mc,
                             "§e✦ Tes Radius Panen terbaca 1×1 (lag / belum ada AoE CE) — setelan lama ("
-                                    + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep + ") dipertahankan!"
-                    ));
+                                    + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep + ") dipertahankan!",
+                            0xFFFFAA44, 5500L);
                 } else {
                     radiusDetectedHarvest = Math.min(9, maxDist * 2 + 1);
                     cfg.presetAutoFarmHarvestStep = radiusDetectedHarvest;
                     ModConfig.save();
-                    mc.player.sendOverlayMessage(Component.literal(
-                            "§a✔ Radius Panen terdeteksi: " + radiusDetectedHarvest + "×" + radiusDetectedHarvest + " (tersimpan!)"
-                    ));
+                    notifyFarm(mc,
+                            "§a✔ Radius Panen terdeteksi: " + radiusDetectedHarvest + "×" + radiusDetectedHarvest + " (tersimpan!)",
+                            0xFF44FF66, 5500L);
                 }
                 state = FarmState.IDLE;
                 radiusStage = RadiusStage.NONE;
@@ -1775,17 +1799,17 @@ public class AutoFarmManager {
                     }
                 }
                 if (changedCount == 0 || maxDist == 0) {
-                    mc.player.sendOverlayMessage(Component.literal(
+                    notifyFarm(mc,
                             "§e✦ Tes Radius Tanam terbaca 1×1 (lag / belum ada AoE CE) — setelan lama ("
-                                    + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep + ") dipertahankan!"
-                    ));
+                                    + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep + ") dipertahankan!",
+                            0xFFFFAA44, 5500L);
                 } else {
                     radiusDetectedPlant = Math.min(9, maxDist * 2 + 1);
                     cfg.presetAutoFarmPlantStep = radiusDetectedPlant;
                     ModConfig.save();
-                    mc.player.sendOverlayMessage(Component.literal(
-                            "§a✔ Radius Tanam terdeteksi: " + radiusDetectedPlant + "×" + radiusDetectedPlant + " (tersimpan!)"
-                    ));
+                    notifyFarm(mc,
+                            "§a✔ Radius Tanam terdeteksi: " + radiusDetectedPlant + "×" + radiusDetectedPlant + " (tersimpan!)",
+                            0xFF44FF66, 5500L);
                 }
                 state = FarmState.IDLE;
                 radiusStage = RadiusStage.NONE;

@@ -48,15 +48,15 @@ public class AutoFarmConfigScreen extends Screen {
         int halfL = (leftW - 4) / 2;
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Setup Gold Ingot: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
+                Component.literal("Setup Gold (Ingot/Nugget): " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
                 b -> {
                     saveFields();
                     cfg.presetAutoFarmSetupIngot = !cfg.presetAutoFarmSetupIngot;
                     ModConfig.save();
                     AutoFarmManager.getInstance().onSetupIngotToggled(cfg.presetAutoFarmSetupIngot);
                     feedbackText = cfg.presetAutoFarmSetupIngot
-                            ? "Gold Ingot ON: Shift+Klik Kiri=P1, Kanan=P2"
-                            : "Mode Setup Gold Ingot dimatikan.";
+                            ? "Gold Ingot/Nugget ON: Shift+Kiri=P1, Kanan=P2"
+                            : "Mode Setup Gold dimatikan.";
                     this.rebuildWidgets();
                 }
         ).bounds(leftX, ly, leftW, 19).build());
