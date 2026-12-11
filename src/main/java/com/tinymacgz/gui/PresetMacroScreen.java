@@ -463,6 +463,7 @@ public class PresetMacroScreen extends Screen {
                             listeningForKeybind = false;
                             cfg.presetAutoFarmSetupIngot = !cfg.presetAutoFarmSetupIngot;
                             ModConfig.save();
+                            AutoFarmManager.getInstance().onSetupIngotToggled(cfg.presetAutoFarmSetupIngot);
                             feedbackText = cfg.presetAutoFarmSetupIngot
                                     ? "Gold Ingot: Shift+Klik Kiri=P1, Kanan=P2"
                                     : "Mode Setup Ingot OFF.";

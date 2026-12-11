@@ -21,7 +21,7 @@ public class MouseHandlerMixin {
     @Inject(method = "onButton", at = @At("HEAD"), cancellable = true)
     private void tinymacgz$onButton(long window, MouseButtonInfo buttonInfo, int action, CallbackInfo ci) {
         if (action == GLFW.GLFW_PRESS
-                && AutoFarmManager.getInstance().handleGoldIngotSetupClick(buttonInfo.button(), buttonInfo.modifiers())) {
+                && AutoFarmManager.getInstance().handleGoldIngotSetupClick(window, buttonInfo.button(), buttonInfo.modifiers())) {
             ci.cancel();
             return;
         }

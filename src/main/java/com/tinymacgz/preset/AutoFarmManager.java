@@ -176,6 +176,19 @@ public class AutoFarmManager {
     private int bellRingsRemaining = 0;
     private long nextBellRingMs = 0L;
 
+    // Gold Ingot setup session & tick-level backup click detector
+    private boolean setupSessionSetP1 = false;
+    private boolean setupSessionSetP2 = false;
+    private long lastSetupClickMs = 0L;
+    private long lastNoShiftHintMs = 0L;
+    private boolean prevAttackDown = false;
+    private boolean prevUseDown = false;
+
+    // HUD Toast anti-tertimpa Action Bar server (bertahan 4.5 detik di pojok kiri atas)
+    private String hudToastText = "";
+    private int hudToastAccent = 0xFF44FF66;
+    private long hudToastUntilMs = 0L;
+
     public static AutoFarmManager getInstance() {
         return INSTANCE;
     }
@@ -232,6 +245,57 @@ public class AutoFarmManager {
 
     public boolean isCalibrating() {
         return state == FarmState.CALIBRATING_MOTION || state == FarmState.TESTING_RADIUS;
+    }
+
+    public boolean isSetupIngotActive() {
+        return ModConfig.get().presetAutoFarmSetupIngot;
+    }
+
+    public void onSetupIngotToggled(boolean enabled) {
+        this.setupSessionSetP1 = false;
+        this.setupSessionSetP2 = false;
+        this.prevAttackDown = false;
+        this.prevUseDown = false;
+        if (enabled) {
+            showHudToast("Setup Gold Ingot ON: Shift+Klik Kiri=P1, Kanan=P2", 0xFFFFCC44, 4500L);
+        } else {
+            showHudToast("Setup Gold Ingot dimatikan.", 0xFFAAAAAA, 2500L);
+        }
+    }
+
+    public String getSetupHudBanner() {
+        ModConfig cfg = ModConfig.get();
+        if (!cfg.presetAutoFarmSetupIngot) {
+            return "";
+        }
+        String p1 = cfg.presetAutoFarmHasP1
+                ? "P1(" + cfg.presetAutoFarmP1X + "," + cfg.presetAutoFarmP1Z + ")✓"
+                : "P1:✗";
+        String p2 = cfg.presetAutoFarmHasP2
+                ? "P2(" + cfg.presetAutoFarmP2X + "," + cfg.presetAutoFarmP2Z + ")✓"
+                : "P2:✗";
+        return "✦ SETUP GOLD INGOT: Shift+Kiri=P1, Kanan=P2 | " + p1 + " " + p2;
+    }
+
+    public String getActiveHudToast() {
+        if (hudToastText == null || hudToastText.isEmpty()) {
+            return "";
+        }
+        if (System.currentTimeMillis() > hudToastUntilMs) {
+            hudToastText = "";
+            return "";
+        }
+        return hudToastText;
+    }
+
+    public int getActiveHudToastAccent() {
+        return hudToastAccent;
+    }
+
+    private void showHudToast(String text, int accentColor, long durationMs) {
+        this.hudToastText = text;
+        this.hudToastAccent = accentColor;
+        this.hudToastUntilMs = System.currentTimeMillis() + durationMs;
     }
 
     public String getHudLabel() {
@@ -304,7 +368,7 @@ public class AutoFarmManager {
     }
 
     // ==================== GOLD INGOT SETUP (SHIFT + CLICK) ====================
-    public boolean handleGoldIngotSetupClick(int button, int modifiers) {
+    public boolean handleGoldIngotSetupClick(long window, int button, int modifiers) {
         ModConfig cfg = ModConfig.get();
         if (!cfg.presetAutoFarmSetupIngot) {
             return false;
@@ -316,61 +380,154 @@ public class AutoFarmManager {
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT && button != GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
             return false;
         }
-        boolean shiftDown = (modifiers & GLFW.GLFW_MOD_SHIFT) != 0
-                || mc.player.isShiftKeyDown()
-                || mc.options.keyShift.isDown();
-        if (!shiftDown) {
-            return false;
-        }
-        if (!mc.player.getMainHandItem().is(Items.GOLD_INGOT)) {
+        if (!isHoldingGoldIngot(mc)) {
             return false;
         }
 
+        long now = System.currentTimeMillis();
+        if (!isShiftHeldReliable(mc, window, modifiers)) {
+            if (now - lastNoShiftHintMs > 1800L) {
+                lastNoShiftHintMs = now;
+                showHudToast("⚠ Tahan SHIFT saat klik Gold Ingot! (Kiri=P1, Kanan=P2)", 0xFFFFAA44, 3000L);
+                mc.player.sendOverlayMessage(Component.literal("§e✦ Tahan SHIFT + Klik Kiri (P1) / Kanan (P2) dengan Gold Ingot!"));
+            }
+            return false;
+        }
+
+        if (now - lastSetupClickMs < 200L) {
+            return true;
+        }
+        lastSetupClickMs = now;
+
+        BlockPos pos = resolveSetupTargetPos(mc);
+        applySetupCornerPoint(mc, button == GLFW.GLFW_MOUSE_BUTTON_LEFT, pos);
+        return true;
+    }
+
+    /**
+     * Cadangan deteksi di tick (untuk keybind Attack/Use non-standar atau bila event mouse terintersep mod lain).
+     */
+    private void tickGoldIngotSetupBackup(Minecraft mc, long now) {
+        ModConfig cfg = ModConfig.get();
+        if (!cfg.presetAutoFarmSetupIngot || mc == null || mc.player == null || mc.level == null || mc.screen != null) {
+            prevAttackDown = false;
+            prevUseDown = false;
+            return;
+        }
+
+        boolean attackDown = mc.options.keyAttack.isDown();
+        boolean useDown = mc.options.keyUse.isDown();
+        boolean attackPressed = attackDown && !prevAttackDown;
+        boolean usePressed = useDown && !prevUseDown;
+        prevAttackDown = attackDown;
+        prevUseDown = useDown;
+
+        if (!attackPressed && !usePressed) {
+            return;
+        }
+        if (now - lastSetupClickMs < 250L) {
+            return;
+        }
+        if (!isHoldingGoldIngot(mc)) {
+            return;
+        }
+        long handle = (mc.getWindow() != null) ? mc.getWindow().handle() : 0L;
+        if (!isShiftHeldReliable(mc, handle, 0)) {
+            return;
+        }
+
+        lastSetupClickMs = now;
+        BlockPos pos = resolveSetupTargetPos(mc);
+        applySetupCornerPoint(mc, attackPressed, pos);
+    }
+
+    /**
+     * Tombol cadangan dari GUI AutoFarmConfigScreen: set P1 atau P2 langsung di koordinat karakter sekarang.
+     */
+    public void setPointAtPlayerPosition(Minecraft mc, boolean isP1) {
+        if (mc == null || mc.player == null) return;
         BlockPos pos = mc.player.blockPosition();
-        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
-            pos = bhr.getBlockPos();
-        }
+        applySetupCornerPoint(mc, isP1, pos);
+    }
 
-        if (button == GLFW.GLFW_MOUSE_BUTTON_LEFT) {
+    private boolean isHoldingGoldIngot(Minecraft mc) {
+        return mc.player.getMainHandItem().is(Items.GOLD_INGOT)
+                || mc.player.getOffhandItem().is(Items.GOLD_INGOT);
+    }
+
+    private boolean isShiftHeldReliable(Minecraft mc, long window, int modifiers) {
+        if ((modifiers & GLFW.GLFW_MOD_SHIFT) != 0) {
+            return true;
+        }
+        if (mc.options.keyShift.isDown() || mc.player.isShiftKeyDown()) {
+            return true;
+        }
+        long handle = (window != 0L) ? window : (mc.getWindow() != null ? mc.getWindow().handle() : 0L);
+        if (handle != 0L) {
+            if (GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_LEFT_SHIFT) == GLFW.GLFW_PRESS
+                    || GLFW.glfwGetKey(handle, GLFW.GLFW_KEY_RIGHT_SHIFT) == GLFW.GLFW_PRESS) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private BlockPos resolveSetupTargetPos(Minecraft mc) {
+        if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
+            return bhr.getBlockPos();
+        }
+        return mc.player.blockPosition();
+    }
+
+    private void applySetupCornerPoint(Minecraft mc, boolean isP1, BlockPos pos) {
+        ModConfig cfg = ModConfig.get();
+        if (isP1) {
             cfg.presetAutoFarmHasP1 = true;
             cfg.presetAutoFarmP1X = pos.getX();
             cfg.presetAutoFarmP1Z = pos.getZ();
-            ModConfig.save();
-            if (cfg.hasAutoFarmArea()) {
-                int secCount = estimateSectorCount(cfg, countUsableCropSlots(mc.player.getInventory(), null));
-                mc.player.sendOverlayMessage(Component.literal(
-                        "§a✦ P1 diset (" + pos.getX() + ", " + pos.getZ() + ") | Area: "
-                                + cfg.getAutoFarmWidthX() + "×" + cfg.getAutoFarmLengthZ()
-                                + " (" + secCount + " sektor)"
-                ));
-            } else {
-                mc.player.sendOverlayMessage(Component.literal(
-                        "§a✦ Poin 1 (P1) diset: X=" + pos.getX() + ", Z=" + pos.getZ() + " — Shift+Klik Kanan untuk P2"
-                ));
-            }
+            setupSessionSetP1 = true;
         } else {
             cfg.presetAutoFarmHasP2 = true;
             cfg.presetAutoFarmP2X = pos.getX();
             cfg.presetAutoFarmP2Z = pos.getZ();
-            if (cfg.hasAutoFarmArea()) {
-                // Otomatis matikan mode setup Gold Ingot begitu P1 & P2 lengkap
-                cfg.presetAutoFarmSetupIngot = false;
-                ModConfig.save();
-                int area = cfg.getAutoFarmWidthX() * cfg.getAutoFarmLengthZ();
-                int secCount = estimateSectorCount(cfg, countUsableCropSlots(mc.player.getInventory(), null));
-                mc.player.sendOverlayMessage(Component.literal(
-                        "§a✔ P2 diset (" + pos.getX() + ", " + pos.getZ() + ") | "
-                                + cfg.getAutoFarmWidthX() + "×" + cfg.getAutoFarmLengthZ()
-                                + " (" + area + " blok, " + secCount + " sektor) — Setup OFF"
-                ));
-            } else {
-                ModConfig.save();
-                mc.player.sendOverlayMessage(Component.literal(
-                        "§a✦ Poin 2 (P2) diset: X=" + pos.getX() + ", Z=" + pos.getZ() + " — Shift+Klik Kiri untuk P1"
-                ));
-            }
+            setupSessionSetP2 = true;
         }
-        return true;
+
+        // Auto-OFF hanya setelah KEDUA titik selesai diset pada sesi kalibrasi ini (bisa P1->P2 atau P2->P1)
+        boolean finishedBothInSession = setupSessionSetP1 && setupSessionSetP2 && cfg.hasAutoFarmArea();
+        if (finishedBothInSession && cfg.presetAutoFarmSetupIngot) {
+            cfg.presetAutoFarmSetupIngot = false;
+            setupSessionSetP1 = false;
+            setupSessionSetP2 = false;
+        }
+        ModConfig.save();
+
+        // Bunyi konfirmasi jelas agar langsung terasa walau Action Bar server ramai
+        mc.getSoundManager().play(SimpleSoundInstance.forUI(
+                SoundEvents.BELL_BLOCK,
+                finishedBothInSession ? 1.35F : (isP1 ? 1.00F : 1.18F),
+                1.4F
+        ));
+
+        String ptName = isP1 ? "P1" : "P2";
+        if (finishedBothInSession) {
+            int wX = cfg.getAutoFarmWidthX();
+            int lZ = cfg.getAutoFarmLengthZ();
+            int area = wX * lZ;
+            int secCount = estimateSectorCount(cfg, countCurrentUsableSlots(mc));
+            String toast = "✔ " + ptName + " diset (" + pos.getX() + ", " + pos.getZ() + ") | Area "
+                    + wX + "×" + lZ + " (" + area + " blk, " + secCount + " sek) — Setup OFF";
+            showHudToast(toast, 0xFF44FF66, 5000L);
+            mc.player.sendOverlayMessage(Component.literal("§a" + toast));
+        } else if (isP1) {
+            String toast = "✦ P1 diset (X=" + pos.getX() + ", Z=" + pos.getZ() + ") — Shift+Klik Kanan utk P2";
+            showHudToast(toast, 0xFF66EEFF, 4500L);
+            mc.player.sendOverlayMessage(Component.literal("§a" + toast));
+        } else {
+            String toast = "✦ P2 diset (X=" + pos.getX() + ", Z=" + pos.getZ() + ") — Shift+Klik Kiri utk P1";
+            showHudToast(toast, 0xFF66EEFF, 4500L);
+            mc.player.sendOverlayMessage(Component.literal("§a" + toast));
+        }
     }
 
     // ==================== UNIFIED MOTION CALIBRATION ====================
@@ -505,6 +662,9 @@ public class AutoFarmManager {
             onDisconnected(mc);
             return;
         }
+
+        // Cadangan deteksi Shift+Klik Gold Ingot bila event mouse tidak tertangkap
+        tickGoldIngotSetupBackup(mc, now);
 
         // Jalankan mode kalibrasi / tes radius terlebih dahulu jika aktif
         if (state == FarmState.CALIBRATING_MOTION) {

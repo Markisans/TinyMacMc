@@ -44,7 +44,8 @@ public class AutoFarmConfigScreen extends Screen {
         int rightW = panelLeft + panelWidth - rightX - 10;
 
         // ================= KOLOM KIRI: KALIBRASI AREA & GERAK =================
-        int ly = panelTop + 78;
+        int ly = panelTop + 70;
+        int halfL = (leftW - 4) / 2;
 
         this.addRenderableWidget(Button.builder(
                 Component.literal("Setup Gold Ingot: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
@@ -52,14 +53,37 @@ public class AutoFarmConfigScreen extends Screen {
                     saveFields();
                     cfg.presetAutoFarmSetupIngot = !cfg.presetAutoFarmSetupIngot;
                     ModConfig.save();
+                    AutoFarmManager.getInstance().onSetupIngotToggled(cfg.presetAutoFarmSetupIngot);
                     feedbackText = cfg.presetAutoFarmSetupIngot
-                            ? "Pegang Gold Ingot: Shift+Klik Kiri=P1, Kanan=P2"
+                            ? "Gold Ingot ON: Shift+Klik Kiri=P1, Kanan=P2"
                             : "Mode Setup Gold Ingot dimatikan.";
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX, ly, leftW, 20).build());
+        ).bounds(leftX, ly, leftW, 19).build());
 
-        ly += 24;
+        ly += 21;
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Set P1 (Sini)"),
+                b -> {
+                    saveFields();
+                    AutoFarmManager.getInstance().setPointAtPlayerPosition(this.minecraft, true);
+                    feedbackText = "P1 diset di posisi karakter.";
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX, ly, halfL, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Set P2 (Sini)"),
+                b -> {
+                    saveFields();
+                    AutoFarmManager.getInstance().setPointAtPlayerPosition(this.minecraft, false);
+                    feedbackText = "P2 diset di posisi karakter.";
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX + halfL + 4, ly, halfL, 18).build());
+
+        ly += 21;
 
         this.addRenderableWidget(Button.builder(
                 Component.literal("Mulai Kalibrasi Gerak"),
@@ -70,11 +94,10 @@ public class AutoFarmConfigScreen extends Screen {
                         AutoFarmManager.getInstance().startMotionCalibration(this.minecraft);
                     }
                 }
-        ).bounds(leftX, ly, leftW, 20).build());
+        ).bounds(leftX, ly, leftW, 19).build());
 
-        ly += 24;
+        ly += 21;
 
-        int halfL = (leftW - 4) / 2;
         this.addRenderableWidget(Button.builder(
                 Component.literal("Tes Radius CE"),
                 b -> {
@@ -84,7 +107,7 @@ public class AutoFarmConfigScreen extends Screen {
                         AutoFarmManager.getInstance().startRadiusTest(this.minecraft);
                     }
                 }
-        ).bounds(leftX, ly, halfL, 20).build());
+        ).bounds(leftX, ly, halfL, 18).build());
 
         this.addRenderableWidget(Button.builder(
                 Component.literal("Reset Area"),
@@ -96,7 +119,7 @@ public class AutoFarmConfigScreen extends Screen {
                     feedbackText = "Koordinat area P1–P2 direset.";
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX + halfL + 4, ly, halfL, 20).build());
+        ).bounds(leftX + halfL + 4, ly, halfL, 18).build());
 
         int bottomY = panelTop + panelHeight - 28;
         this.addRenderableWidget(Button.builder(
@@ -215,10 +238,10 @@ public class AutoFarmConfigScreen extends Screen {
         String speedLine1 = String.format("Jalan: %.1f | Lari: %.1f b/s", cfg.presetAutoFarmWalkSpeed, cfg.presetAutoFarmSprintSpeed);
         String speedLine2 = String.format("Fly: %.1f b/s | Rem Fly: %.2f blk", cfg.presetAutoFarmFlySpeed, cfg.presetAutoFarmFlyStopMargin);
         String calBadge = cfg.presetAutoFarmMotionCalibrated ? "Status Gerak: Terkalibrasi ✓" : "Status Gerak: Default (Disarankan Kalibrasi)";
-        graphics.text(this.font, Component.literal(calBadge), leftX, panelTop + 158, cfg.presetAutoFarmMotionCalibrated ? 0xFF55FF77 : 0xFFFFCC44);
-        graphics.text(this.font, Component.literal(speedLine1), leftX, panelTop + 172, 0xFFBBBBBB);
-        graphics.text(this.font, Component.literal(speedLine2), leftX, panelTop + 184, 0xFFBBBBBB);
-        graphics.text(this.font, Component.literal("Start bebas dari 4 sudut mana saja."), leftX, panelTop + 198, 0xFF8899AA);
+        graphics.text(this.font, Component.literal(calBadge), leftX, panelTop + 176, cfg.presetAutoFarmMotionCalibrated ? 0xFF55FF77 : 0xFFFFCC44);
+        graphics.text(this.font, Component.literal(speedLine1), leftX, panelTop + 189, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal(speedLine2), leftX, panelTop + 201, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal("Start bebas dari 4 sudut mana saja."), leftX, panelTop + 213, 0xFF8899AA);
 
         // Label kolom kanan
         int ry = panelTop + 39;

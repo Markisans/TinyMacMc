@@ -3,6 +3,7 @@ package com.tinymacgz.gui;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.macro.MacroData;
 import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.preset.AutoFarmManager;
 import com.tinymacgz.preset.PresetMacroManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -19,11 +20,17 @@ public class StatusHudOverlay {
         ModConfig cfg = ModConfig.get();
         MacroManager mgr = MacroManager.getInstance();
         PresetMacroManager presetMgr = PresetMacroManager.getInstance();
+        AutoFarmManager farmMgr = AutoFarmManager.getInstance();
 
         boolean showMacroBar = cfg.showHud && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume());
         boolean showPresetBar = cfg.presetShowHud && presetMgr.hasActivePresets();
+        String setupBanner = farmMgr.getSetupHudBanner();
+        String farmToast = farmMgr.getActiveHudToast();
 
-        if (!showMacroBar && !showPresetBar) {
+        boolean showSetupBanner = !setupBanner.isEmpty();
+        boolean showFarmToast = !farmToast.isEmpty();
+
+        if (!showMacroBar && !showPresetBar && !showSetupBanner && !showFarmToast) {
             return;
         }
 
@@ -57,19 +64,40 @@ public class StatusHudOverlay {
                 accentColor = 0xFFFFCC44;
             }
 
-            int textWidth = mc.font.width(text);
-            graphics.fill(x, y, x + textWidth + padX * 2, y + 10 + padY * 2, 0xCC10131C);
-            graphics.fill(x, y, x + 3, y + 10 + padY * 2, accentColor);
-            graphics.text(mc.font, Component.literal(text), x + padX + 2, y + padY, 0xFFFFFFFF);
+            drawHudPill(graphics, mc, x, y, padX, padY, text, accentColor, 0xFFFFFFFF);
             y += 22;
         }
 
         if (showPresetBar) {
             String presetText = "✦ PRESET: " + presetMgr.getActivePresetsSummary();
-            int textWidth = mc.font.width(presetText);
-            graphics.fill(x, y, x + textWidth + padX * 2, y + 10 + padY * 2, 0xCC10131C);
-            graphics.fill(x, y, x + 3, y + 10 + padY * 2, 0xFF66EEFF);
-            graphics.text(mc.font, Component.literal(presetText), x + padX + 2, y + padY, 0xFFE6FAFF);
+            drawHudPill(graphics, mc, x, y, padX, padY, presetText, 0xFF66EEFF, 0xFFE6FAFF);
+            y += 22;
         }
+
+        if (showSetupBanner) {
+            drawHudPill(graphics, mc, x, y, padX, padY, setupBanner, 0xFFFFCC44, 0xFFFFF4CC);
+            y += 22;
+        }
+
+        if (showFarmToast) {
+            drawHudPill(graphics, mc, x, y, padX, padY, farmToast, farmMgr.getActiveHudToastAccent(), 0xFFFFFFFF);
+        }
+    }
+
+    private static void drawHudPill(
+            GuiGraphicsExtractor graphics,
+            Minecraft mc,
+            int x,
+            int y,
+            int padX,
+            int padY,
+            String text,
+            int accentColor,
+            int textColor
+    ) {
+        int textWidth = mc.font.width(text);
+        graphics.fill(x, y, x + textWidth + padX * 2, y + 10 + padY * 2, 0xCC10131C);
+        graphics.fill(x, y, x + 3, y + 10 + padY * 2, accentColor);
+        graphics.text(mc.font, Component.literal(text), x + padX + 2, y + padY, textColor);
     }
 }
