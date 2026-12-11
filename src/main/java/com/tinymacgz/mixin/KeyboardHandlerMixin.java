@@ -3,8 +3,10 @@ package com.tinymacgz.mixin;
 import com.tinymacgz.TinyMacGzClient;
 import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.ConfirmDeleteScreen;
+import com.tinymacgz.gui.PresetMacroScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.preset.PresetMacroManager;
 import net.minecraft.client.KeyboardHandler;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.input.KeyEvent;
@@ -22,11 +24,29 @@ public class KeyboardHandlerMixin {
         MacroManager mgr = MacroManager.getInstance();
         Minecraft mc = Minecraft.getInstance();
 
+        // Tangkap kombinasi tombol saat user sedang mengatur keybind di menu Preset Macro
+        if (mc.screen instanceof PresetMacroScreen presetScreen && presetScreen.isListeningForKeybind()) {
+            if (action == GLFW.GLFW_PRESS) {
+                presetScreen.handleCapturedKey(keyEvent);
+            }
+            ci.cancel();
+            return;
+        }
+
         boolean inOwnScreen = mc.screen instanceof TinyMacGzScreen
                 || mc.screen instanceof AutoLoginScreen
-                || mc.screen instanceof ConfirmDeleteScreen;
+                || mc.screen instanceof ConfirmDeleteScreen
+                || mc.screen instanceof PresetMacroScreen;
 
         if (!mgr.isReplayingInput() && mc.player != null && !inOwnScreen) {
+            // Cek keybind kombinasi Preset Macro saat di dalam game (tanpa layar terbuka)
+            if (mc.screen == null && action == GLFW.GLFW_PRESS) {
+                if (PresetMacroManager.getInstance().handleKeybindPress(mc, keyEvent)) {
+                    ci.cancel();
+                    return;
+                }
+            }
+
             if (TinyMacGzClient.STOP_KEY != null && TinyMacGzClient.STOP_KEY.matches(keyEvent)) {
                 if (action == GLFW.GLFW_PRESS && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume())) {
                     mgr.emergencyStop(true);

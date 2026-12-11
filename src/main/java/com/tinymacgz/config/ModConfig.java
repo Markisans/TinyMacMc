@@ -32,6 +32,45 @@ public class ModConfig {
     public String autoLoginPassword = "";
     public int autoLoginDelayMs = 600;
 
+    // ====================== PRESET MACRO CONFIG ======================
+    // 1. Auto Sell Inventory
+    public boolean presetAutoSellEnabled = false;
+    public String presetAutoSellCommand = "/sellall inventory";
+    public int presetAutoSellFreeSlots = 2;
+    public int presetAutoSellCooldownSec = 5;
+    public int presetAutoSellKey = -1;
+    public int presetAutoSellMods = 0;
+
+    // 2. Auto Repair / Fix
+    public boolean presetAutoRepairEnabled = false;
+    public String presetAutoRepairCommand = "/fix";
+    public int presetAutoRepairMinPercent = 15;
+    public int presetAutoRepairCooldownSec = 10;
+    public int presetAutoRepairKey = -1;
+    public int presetAutoRepairMods = 0;
+
+    // 3. Auto Eat (mode: "FOOD" atau "COMMAND")
+    public boolean presetAutoEatEnabled = false;
+    public String presetAutoEatMode = "FOOD";
+    public int presetAutoEatMinHunger = 14;
+    public String presetAutoEatCommand = "/feed";
+    public int presetAutoEatCooldownSec = 5;
+    public int presetAutoEatKey = -1;
+    public int presetAutoEatMods = 0;
+
+    // 4. Auto Hold Click (button: "LEFT" atau "RIGHT")
+    public boolean presetAutoHoldEnabled = false;
+    public String presetAutoHoldButton = "LEFT";
+    public int presetAutoHoldKey = -1;
+    public int presetAutoHoldMods = 0;
+
+    // 5. Auto Command Berkala
+    public boolean presetAutoCmdEnabled = false;
+    public String presetAutoCmdCommand = "/condense";
+    public int presetAutoCmdIntervalSec = 60;
+    public int presetAutoCmdKey = -1;
+    public int presetAutoCmdMods = 0;
+
     public static ModConfig get() {
         return INSTANCE;
     }
@@ -88,5 +127,48 @@ public class ModConfig {
         if (autoLoginPassword == null) autoLoginPassword = "";
         if (autoLoginDelayMs < 100) autoLoginDelayMs = 100;
         if (autoLoginDelayMs > 10000) autoLoginDelayMs = 10000;
+
+        // Sanitize Preset Macro fields (aman untuk upgrade dari settings.json lama)
+        if (presetAutoSellCommand == null || presetAutoSellCommand.isBlank()) presetAutoSellCommand = "/sellall inventory";
+        if (presetAutoSellFreeSlots < 0) presetAutoSellFreeSlots = 0;
+        if (presetAutoSellFreeSlots > 35) presetAutoSellFreeSlots = 35;
+        if (presetAutoSellCooldownSec < 1) presetAutoSellCooldownSec = 1;
+        if (presetAutoSellCooldownSec > 3600) presetAutoSellCooldownSec = 3600;
+        if (presetAutoSellKey == 0) presetAutoSellKey = -1;
+
+        if (presetAutoRepairCommand == null || presetAutoRepairCommand.isBlank()) presetAutoRepairCommand = "/fix";
+        if (presetAutoRepairMinPercent < 1) presetAutoRepairMinPercent = 1;
+        if (presetAutoRepairMinPercent > 99) presetAutoRepairMinPercent = 99;
+        if (presetAutoRepairCooldownSec < 1) presetAutoRepairCooldownSec = 1;
+        if (presetAutoRepairCooldownSec > 3600) presetAutoRepairCooldownSec = 3600;
+        if (presetAutoRepairKey == 0) presetAutoRepairKey = -1;
+
+        if (presetAutoEatMode == null || (!presetAutoEatMode.equals("FOOD") && !presetAutoEatMode.equals("COMMAND"))) {
+            presetAutoEatMode = "FOOD";
+        }
+        if (presetAutoEatMinHunger < 1) presetAutoEatMinHunger = 1;
+        if (presetAutoEatMinHunger > 19) presetAutoEatMinHunger = 19;
+        if (presetAutoEatCommand == null || presetAutoEatCommand.isBlank()) presetAutoEatCommand = "/feed";
+        if (presetAutoEatCooldownSec < 1) presetAutoEatCooldownSec = 1;
+        if (presetAutoEatCooldownSec > 3600) presetAutoEatCooldownSec = 3600;
+        if (presetAutoEatKey == 0) presetAutoEatKey = -1;
+
+        if (presetAutoHoldButton == null || (!presetAutoHoldButton.equals("LEFT") && !presetAutoHoldButton.equals("RIGHT"))) {
+            presetAutoHoldButton = "LEFT";
+        }
+        if (presetAutoHoldKey == 0) presetAutoHoldKey = -1;
+
+        if (presetAutoCmdCommand == null || presetAutoCmdCommand.isBlank()) presetAutoCmdCommand = "/condense";
+        if (presetAutoCmdIntervalSec < 1) presetAutoCmdIntervalSec = 1;
+        if (presetAutoCmdIntervalSec > 86400) presetAutoCmdIntervalSec = 86400;
+        if (presetAutoCmdKey == 0) presetAutoCmdKey = -1;
+    }
+
+    public boolean hasAnyPresetEnabled() {
+        return presetAutoSellEnabled
+                || presetAutoRepairEnabled
+                || presetAutoEatEnabled
+                || presetAutoHoldEnabled
+                || presetAutoCmdEnabled;
     }
 }

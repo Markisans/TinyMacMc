@@ -6,6 +6,7 @@ import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.StatusHudOverlay;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.preset.PresetMacroManager;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
@@ -72,11 +73,15 @@ public class TinyMacGzClient implements ClientModInitializer {
 
             if (client.player == null || client.level == null) {
                 MacroManager.getInstance().onClientDisconnected();
+                PresetMacroManager.getInstance().onDisconnected(client);
                 return;
             }
 
             // Cek apakah ada makro tertunda yang perlu dilanjutkan otomatis setelah masuk world
             MacroManager.getInstance().tickAutoResume(client);
+
+            // Jalankan semua Preset Macro yang aktif secara bersamaan
+            PresetMacroManager.getInstance().tick(client);
 
             while (OPEN_GUI_KEY.consumeClick()) {
                 if (client.screen == null) {

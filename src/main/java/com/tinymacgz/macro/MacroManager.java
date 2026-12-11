@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.Window;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.ConfirmDeleteScreen;
+import com.tinymacgz.gui.PresetMacroScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -94,6 +95,14 @@ public class MacroManager {
         return Math.max(0L, nextEventExecuteMs - System.currentTimeMillis());
     }
 
+    public void onLoopDelayUpdated(int oldDelayMs, int newDelayMs) {
+        if (playing && waitingLoopDelay && oldDelayMs != newDelayMs) {
+            long delta = (long) newDelayMs - (long) oldDelayMs;
+            long now = System.currentTimeMillis();
+            this.nextEventExecuteMs = Math.max(now + 20L, this.nextEventExecuteMs + delta);
+        }
+    }
+
     public long getAutoResumeCountdownMs() {
         if (!pendingAutoResume || worldReadySinceMs == 0L) {
             return AUTO_RESUME_STABILIZE_MS;
@@ -133,7 +142,8 @@ public class MacroManager {
     private boolean isOwnScreen(Minecraft mc) {
         return mc.screen instanceof TinyMacGzScreen
                 || mc.screen instanceof AutoLoginScreen
-                || mc.screen instanceof ConfirmDeleteScreen;
+                || mc.screen instanceof ConfirmDeleteScreen
+                || mc.screen instanceof PresetMacroScreen;
     }
 
     public void toggleRecording() {

@@ -28,6 +28,7 @@ public class TinyMacGzScreen extends Screen {
     private EditBox pixelJitterBox;
 
     private Button autoLoginButton;
+    private Button presetMacroButton;
     private int checkRowY;
     private int moveBoxX;
     private int keysBoxX;
@@ -64,7 +65,7 @@ public class TinyMacGzScreen extends Screen {
         }
 
         this.panelWidth = Math.min(440, this.width - 20);
-        this.panelHeight = Math.min(250, this.height - 20);
+        this.panelHeight = Math.min(268, this.height - 12);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
@@ -103,6 +104,7 @@ public class TinyMacGzScreen extends Screen {
         Button stopBtn = Button.builder(
                 Component.literal("Stop All"),
                 b -> {
+                    applyTextFieldsToConfig();
                     mgr.emergencyStop(true);
                     setFeedback("Dihentikan.", "", 0xFFFFCC44);
                     this.rebuildWidgets();
@@ -133,9 +135,9 @@ public class TinyMacGzScreen extends Screen {
         y += 25;
 
         // Loop Delay (ms) & Speed
-        this.loopDelayBox = new EditBox(this.font, leftColX + 74, y + 1, 56, 18, Component.literal("Delay ms"));
+        this.loopDelayBox = new EditBox(this.font, leftColX + 36, y + 1, 68, 18, Component.literal("Delay ms"));
+        this.loopDelayBox.setMaxLength(9);
         this.loopDelayBox.setValue(String.valueOf(cfg.loopDelayMs));
-        this.loopDelayBox.setMaxLength(7);
         this.addRenderableWidget(this.loopDelayBox);
 
         this.addRenderableWidget(Button.builder(
@@ -149,7 +151,7 @@ public class TinyMacGzScreen extends Screen {
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX + 134, y, leftColW - 134, 20).build());
+        ).bounds(leftColX + 126, y, leftColW - 126, 20).build());
 
         y += 25;
 
@@ -230,6 +232,20 @@ public class TinyMacGzScreen extends Screen {
         ).bounds(leftColX, y, leftColW, 20).build();
         this.addRenderableWidget(this.autoLoginButton);
 
+        y += 23;
+
+        // Tombol Preset Macro di bawah AutoLogin
+        this.presetMacroButton = Button.builder(
+                Component.literal("Preset Macro"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(new PresetMacroScreen(this));
+                    }
+                }
+        ).bounds(leftColX, y, leftColW, 20).build();
+        this.addRenderableWidget(this.presetMacroButton);
+
         // ================= KOLOM KANAN: MACRO FILE BROWSER =================
         int ry = panelTop + 26;
 
@@ -277,6 +293,7 @@ public class TinyMacGzScreen extends Screen {
             this.addRenderableWidget(Button.builder(
                     Component.literal(label),
                     b -> {
+                        applyTextFieldsToConfig();
                         selectedFileName = entry.name();
                         fileNameBox.setValue(entry.name());
                         MacroData loaded = MacroStorage.loadMacro(entry.name());
@@ -298,6 +315,7 @@ public class TinyMacGzScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                 Component.literal("< Prev"),
                 b -> {
+                    applyTextFieldsToConfig();
                     if (currentPage > 0) {
                         currentPage--;
                         this.rebuildWidgets();
@@ -308,6 +326,7 @@ public class TinyMacGzScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                 Component.literal("Refresh"),
                 b -> {
+                    applyTextFieldsToConfig();
                     setFeedback("Daftar makro dimuat ulang.", "", 0xFFCCCCCC);
                     this.rebuildWidgets();
                 }
@@ -316,6 +335,7 @@ public class TinyMacGzScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                 Component.literal("Next >"),
                 b -> {
+                    applyTextFieldsToConfig();
                     if ((currentPage + 1) * PAGE_SIZE < macroFiles.size()) {
                         currentPage++;
                         this.rebuildWidgets();
@@ -329,6 +349,7 @@ public class TinyMacGzScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                 Component.literal("Load"),
                 b -> {
+                    applyTextFieldsToConfig();
                     if (selectedFileName != null) {
                         MacroData loaded = MacroStorage.loadMacro(selectedFileName);
                         if (loaded != null) {
@@ -345,6 +366,7 @@ public class TinyMacGzScreen extends Screen {
         this.addRenderableWidget(Button.builder(
                 Component.literal("Delete"),
                 b -> {
+                    applyTextFieldsToConfig();
                     if (selectedFileName != null && this.minecraft != null) {
                         String target = selectedFileName;
                         this.minecraft.setScreen(new ConfirmDeleteScreen(this, target, () -> {
@@ -366,18 +388,38 @@ public class TinyMacGzScreen extends Screen {
         ).bounds(rightColX + (actW + 3) * 2, actionY, actW, 18).build());
     }
 
-    private void applyTextFieldsToConfig() {
+    @Override
+    public void tick() {
+        super.tick();
+        syncTextFieldsToMemory();
+    }
+
+    private void syncTextFieldsToMemory() {
         ModConfig cfg = ModConfig.get();
+        int oldDelay = cfg.loopDelayMs;
         cfg.loopCount = parseIntSafe(loopCountBox != null ? loopCountBox.getValue() : "", cfg.loopCount);
         cfg.loopDelayMs = parseIntSafe(loopDelayBox != null ? loopDelayBox.getValue() : "", cfg.loopDelayMs);
         cfg.timingJitterMs = parseIntSafe(jitterMsBox != null ? jitterMsBox.getValue() : "", cfg.timingJitterMs);
         cfg.pixelJitterPx = parseIntSafe(pixelJitterBox != null ? pixelJitterBox.getValue() : "", cfg.pixelJitterPx);
+        cfg.sanitize();
+        if (oldDelay != cfg.loopDelayMs) {
+            MacroManager.getInstance().onLoopDelayUpdated(oldDelay, cfg.loopDelayMs);
+        }
+    }
+
+    private void applyTextFieldsToConfig() {
+        syncTextFieldsToMemory();
         ModConfig.save();
     }
 
     private int parseIntSafe(String text, int fallback) {
+        if (text == null) return fallback;
+        String digits = text.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return fallback;
         try {
-            return Integer.parseInt(text.trim());
+            long val = Long.parseLong(digits);
+            if (val > Integer.MAX_VALUE) return Integer.MAX_VALUE;
+            return (int) val;
         } catch (Exception e) {
             return fallback;
         }
@@ -403,7 +445,8 @@ public class TinyMacGzScreen extends Screen {
         int leftColW = (panelWidth / 2) - 16;
 
         // Label teks untuk input angka
-        graphics.text(this.font, Component.literal("Loop Delay:"), leftColX, panelTop + 82, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Delay:"), leftColX, panelTop + 82, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("ms"), leftColX + 108, panelTop + 82, 0xFFBBBBBB);
         graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 132, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 132, 0xFFDDDDDD);
 
@@ -417,6 +460,15 @@ public class TinyMacGzScreen extends Screen {
             int dotColor = ModConfig.get().autoLoginEnabled ? 0xFF44FF66 : 0xFFFF4444;
             int dotX = autoLoginButton.getX() + autoLoginButton.getWidth() - 14;
             int dotY = autoLoginButton.getY() + 7;
+            graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
+            graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
+        }
+
+        // Indikator status kecil (hijau = ada preset ON, merah = semua OFF) di dalam tombol Preset Macro
+        if (presetMacroButton != null) {
+            int dotColor = ModConfig.get().hasAnyPresetEnabled() ? 0xFF44FF66 : 0xFFFF4444;
+            int dotX = presetMacroButton.getX() + presetMacroButton.getWidth() - 14;
+            int dotY = presetMacroButton.getY() + 7;
             graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
             graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
         }
