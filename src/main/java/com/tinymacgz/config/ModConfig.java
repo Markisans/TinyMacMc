@@ -91,6 +91,44 @@ public class ModConfig {
     public int presetAutoTradeKey = -1;
     public int presetAutoTradeMods = 0;
 
+    // 7. Auto Farm v1.6.0 (Kalibrasi 4 Sudut Gold Ingot, Per-Sektor All Crops, Smart Sell + Sisa Bibit)
+    public boolean presetAutoFarmEnabled = false;
+    // Siklus: "FULL" (Panen+Jual+Tanam), "HARVEST" (Panen Saja), "PLANT" (Tanam Saja)
+    public String presetAutoFarmCycleMode = "FULL";
+    // Mode gerak: "FLY", "SPRINT", "WALK"
+    public String presetAutoFarmMoveMode = "FLY";
+    // Tipe klik: "HOLD" atau "TAP"
+    public String presetAutoFarmClickType = "HOLD";
+    // Mode Setup Gold Ingot (hanya aktif saat kalibrasi)
+    public boolean presetAutoFarmSetupIngot = false;
+
+    // Koordinat area kalibrasi P1 & P2 (X/Z saja; Y dinamis mengikuti tiap lantai)
+    public boolean presetAutoFarmHasP1 = false;
+    public int presetAutoFarmP1X = 0;
+    public int presetAutoFarmP1Z = 0;
+    public boolean presetAutoFarmHasP2 = false;
+    public int presetAutoFarmP2X = 0;
+    public int presetAutoFarmP2Z = 0;
+
+    // Hasil kalibrasi kecepatan (blok/detik) & margin pengereman (blok)
+    public boolean presetAutoFarmMotionCalibrated = false;
+    public double presetAutoFarmWalkSpeed = 4.3;
+    public double presetAutoFarmWalkStopMargin = 0.14;
+    public double presetAutoFarmSprintSpeed = 7.2;
+    public double presetAutoFarmSprintStopMargin = 0.28;
+    public double presetAutoFarmFlySpeed = 10.8;
+    public double presetAutoFarmFlyStopMargin = 0.42;
+
+    // Parameter panen, tanam, smart sell & timing
+    public int presetAutoFarmHarvestStep = 5;
+    public int presetAutoFarmPlantStep = 3;
+    public int presetAutoFarmPitch = 64;
+    public int presetAutoFarmSafeEmptySlots = 5;
+    public int presetAutoFarmTurnDelayMs = 135;
+    public String presetAutoFarmSellCommand = "/sellall inventory";
+    public int presetAutoFarmKey = -1;
+    public int presetAutoFarmMods = 0;
+
     public static ModConfig get() {
         return INSTANCE;
     }
@@ -198,6 +236,69 @@ public class ModConfig {
             presetAutoTradeRules = new ArrayList<>();
         }
         if (presetAutoTradeKey == 0) presetAutoTradeKey = -1;
+
+        if (!"FULL".equals(presetAutoFarmCycleMode)
+                && !"HARVEST".equals(presetAutoFarmCycleMode)
+                && !"PLANT".equals(presetAutoFarmCycleMode)) {
+            presetAutoFarmCycleMode = "FULL";
+        }
+        if (!"FLY".equals(presetAutoFarmMoveMode)
+                && !"SPRINT".equals(presetAutoFarmMoveMode)
+                && !"WALK".equals(presetAutoFarmMoveMode)) {
+            presetAutoFarmMoveMode = "FLY";
+        }
+        if (!"HOLD".equals(presetAutoFarmClickType) && !"TAP".equals(presetAutoFarmClickType)) {
+            presetAutoFarmClickType = "HOLD";
+        }
+        if (presetAutoFarmHarvestStep < 1) presetAutoFarmHarvestStep = 1;
+        if (presetAutoFarmHarvestStep > 9) presetAutoFarmHarvestStep = 9;
+        if (presetAutoFarmPlantStep < 1) presetAutoFarmPlantStep = 1;
+        if (presetAutoFarmPlantStep > 9) presetAutoFarmPlantStep = 9;
+        if (presetAutoFarmPitch < 25) presetAutoFarmPitch = 25;
+        if (presetAutoFarmPitch > 88) presetAutoFarmPitch = 88;
+        if (presetAutoFarmSafeEmptySlots < 1) presetAutoFarmSafeEmptySlots = 1;
+        if (presetAutoFarmSafeEmptySlots > 20) presetAutoFarmSafeEmptySlots = 20;
+        if (presetAutoFarmTurnDelayMs < 50) presetAutoFarmTurnDelayMs = 50;
+        if (presetAutoFarmTurnDelayMs > 2000) presetAutoFarmTurnDelayMs = 2000;
+        if (presetAutoFarmSellCommand == null || presetAutoFarmSellCommand.isBlank()) {
+            presetAutoFarmSellCommand = "/sellall inventory";
+        }
+        if (presetAutoFarmWalkSpeed < 1.0 || presetAutoFarmWalkSpeed > 30.0) presetAutoFarmWalkSpeed = 4.3;
+        if (presetAutoFarmWalkStopMargin < 0.05 || presetAutoFarmWalkStopMargin > 2.5) presetAutoFarmWalkStopMargin = 0.14;
+        if (presetAutoFarmSprintSpeed < 1.0 || presetAutoFarmSprintSpeed > 35.0) presetAutoFarmSprintSpeed = 7.2;
+        if (presetAutoFarmSprintStopMargin < 0.05 || presetAutoFarmSprintStopMargin > 3.0) presetAutoFarmSprintStopMargin = 0.28;
+        if (presetAutoFarmFlySpeed < 2.0 || presetAutoFarmFlySpeed > 40.0) presetAutoFarmFlySpeed = 10.8;
+        if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 3.5) presetAutoFarmFlyStopMargin = 0.42;
+        if (presetAutoFarmKey == 0) presetAutoFarmKey = -1;
+    }
+
+
+    public boolean hasAutoFarmArea() {
+        return presetAutoFarmHasP1 && presetAutoFarmHasP2;
+    }
+
+    public int getAutoFarmMinX() {
+        return Math.min(presetAutoFarmP1X, presetAutoFarmP2X);
+    }
+
+    public int getAutoFarmMaxX() {
+        return Math.max(presetAutoFarmP1X, presetAutoFarmP2X);
+    }
+
+    public int getAutoFarmMinZ() {
+        return Math.min(presetAutoFarmP1Z, presetAutoFarmP2Z);
+    }
+
+    public int getAutoFarmMaxZ() {
+        return Math.max(presetAutoFarmP1Z, presetAutoFarmP2Z);
+    }
+
+    public int getAutoFarmWidthX() {
+        return hasAutoFarmArea() ? (getAutoFarmMaxX() - getAutoFarmMinX() + 1) : 0;
+    }
+
+    public int getAutoFarmLengthZ() {
+        return hasAutoFarmArea() ? (getAutoFarmMaxZ() - getAutoFarmMinZ() + 1) : 0;
     }
 
     public boolean hasAnyPresetEnabled() {
@@ -206,6 +307,7 @@ public class ModConfig {
                 || presetAutoEatEnabled
                 || presetAutoHoldEnabled
                 || presetAutoCmdEnabled
-                || presetAutoTradeEnabled;
+                || presetAutoTradeEnabled
+                || presetAutoFarmEnabled;
     }
 }

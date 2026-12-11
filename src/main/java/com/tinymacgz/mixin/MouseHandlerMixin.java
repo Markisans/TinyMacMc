@@ -1,8 +1,10 @@
 package com.tinymacgz.mixin;
 
 import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.preset.AutoFarmManager;
 import net.minecraft.client.MouseHandler;
 import net.minecraft.client.input.MouseButtonInfo;
+import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
@@ -16,8 +18,13 @@ public class MouseHandlerMixin {
         MacroManager.getInstance().onRecordMouseMove(xpos, ypos);
     }
 
-    @Inject(method = "onButton", at = @At("HEAD"))
+    @Inject(method = "onButton", at = @At("HEAD"), cancellable = true)
     private void tinymacgz$onButton(long window, MouseButtonInfo buttonInfo, int action, CallbackInfo ci) {
+        if (action == GLFW.GLFW_PRESS
+                && AutoFarmManager.getInstance().handleGoldIngotSetupClick(buttonInfo.button(), buttonInfo.modifiers())) {
+            ci.cancel();
+            return;
+        }
         MacroManager.getInstance().onRecordMouseButton(buttonInfo.button(), action, buttonInfo.modifiers());
     }
 

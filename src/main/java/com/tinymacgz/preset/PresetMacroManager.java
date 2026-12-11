@@ -46,8 +46,8 @@ public class PresetMacroManager {
         ModConfig cfg = ModConfig.get();
         long now = System.currentTimeMillis();
 
-        // 1. Auto Sell Inventory
-        if (cfg.presetAutoSellEnabled) {
+        // 1. Auto Sell Inventory (otomatis jeda saat Auto Farm dalam mode Tanam agar bibit tidak terjual!)
+        if (cfg.presetAutoSellEnabled && !AutoFarmManager.getInstance().isManagingSelling()) {
             tickAutoSell(mc, cfg, now);
         }
 
@@ -63,8 +63,8 @@ public class PresetMacroManager {
             stopEatingFood(mc);
         }
 
-        // 4. Auto Hold Click
-        if (cfg.presetAutoHoldEnabled && !eatingFood) {
+        // 4. Auto Hold Click (otomatis mengalah saat Auto Farm aktif agar tidak bentrok tombol klik)
+        if (cfg.presetAutoHoldEnabled && !eatingFood && !cfg.presetAutoFarmEnabled) {
             tickAutoHold(mc, cfg);
         } else {
             releaseHoldButtons(mc);
@@ -77,6 +77,9 @@ public class PresetMacroManager {
 
         // 6. Auto Trade Villager Vanilla
         AutoTradeManager.getInstance().tick(mc);
+
+        // 7. Auto Farm (Panen 5x5 & Tanam 3x3)
+        AutoFarmManager.getInstance().tick(mc, eatingFood);
     }
 
     private void tickAutoSell(Minecraft mc, ModConfig cfg, long now) {
@@ -282,6 +285,7 @@ public class PresetMacroManager {
         }
         releaseHoldButtons(mc);
         AutoTradeManager.getInstance().onDisconnected();
+        AutoFarmManager.getInstance().onDisconnected(mc);
         lastAutoCmdMs = 0L;
     }
 
@@ -293,12 +297,14 @@ public class PresetMacroManager {
         cfg.presetAutoHoldEnabled = false;
         cfg.presetAutoCmdEnabled = false;
         cfg.presetAutoTradeEnabled = false;
+        cfg.presetAutoFarmEnabled = false;
         ModConfig.save();
         if (eatingFood) {
             stopEatingFood(mc);
         }
         releaseHoldButtons(mc);
         AutoTradeManager.getInstance().onDisconnected();
+        AutoFarmManager.getInstance().onDisconnected(mc);
     }
 
     public boolean handleKeybindPress(Minecraft mc, KeyEvent keyEvent) {
@@ -352,6 +358,14 @@ public class PresetMacroManager {
             notifyToggle(mc, "Auto Trade", cfg.presetAutoTradeEnabled);
             matched = true;
         }
+        if (matchesBind(key, mods, cfg.presetAutoFarmKey, cfg.presetAutoFarmMods)) {
+            cfg.presetAutoFarmEnabled = !cfg.presetAutoFarmEnabled;
+            if (!cfg.presetAutoFarmEnabled) {
+                AutoFarmManager.getInstance().onDisconnected(mc);
+            }
+            notifyToggle(mc, "Auto Farm", cfg.presetAutoFarmEnabled);
+            matched = true;
+        }
 
         if (matched) {
             ModConfig.save();
@@ -372,7 +386,7 @@ public class PresetMacroManager {
     }
 
     public boolean hasActivePresets() {
-        return ModConfig.get().hasAnyPresetEnabled();
+        return ModConfig.get().hasAnyPresetEnabled() || AutoFarmManager.getInstance().isCalibrating();
     }
 
     public String getActivePresetsSummary() {
@@ -384,6 +398,9 @@ public class PresetMacroManager {
         if (cfg.presetAutoHoldEnabled) active.add("Hold");
         if (cfg.presetAutoCmdEnabled) active.add("Cmd");
         if (cfg.presetAutoTradeEnabled) active.add("Trade");
+        if (cfg.presetAutoFarmEnabled || AutoFarmManager.getInstance().isCalibrating()) {
+            active.add(AutoFarmManager.getInstance().getHudLabel());
+        }
         return String.join(", ", active);
     }
 

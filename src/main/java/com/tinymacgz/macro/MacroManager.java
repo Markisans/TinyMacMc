@@ -7,6 +7,7 @@ import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.PresetMacroScreen;
 import com.tinymacgz.gui.AutoTradeConfigScreen;
 import com.tinymacgz.gui.AddTradePickerScreen;
+import com.tinymacgz.gui.AutoFarmConfigScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -147,7 +148,8 @@ public class MacroManager {
                 || mc.screen instanceof ConfirmDeleteScreen
                 || mc.screen instanceof PresetMacroScreen
                 || mc.screen instanceof AutoTradeConfigScreen
-                || mc.screen instanceof AddTradePickerScreen;
+                || mc.screen instanceof AddTradePickerScreen
+                || mc.screen instanceof AutoFarmConfigScreen;
     }
 
     public void toggleRecording() {

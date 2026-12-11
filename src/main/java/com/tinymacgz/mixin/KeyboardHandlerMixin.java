@@ -6,6 +6,7 @@ import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.PresetMacroScreen;
 import com.tinymacgz.gui.AutoTradeConfigScreen;
 import com.tinymacgz.gui.AddTradePickerScreen;
+import com.tinymacgz.gui.AutoFarmConfigScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.PresetMacroManager;
@@ -40,7 +41,8 @@ public class KeyboardHandlerMixin {
                 || mc.screen instanceof ConfirmDeleteScreen
                 || mc.screen instanceof PresetMacroScreen
                 || mc.screen instanceof AutoTradeConfigScreen
-                || mc.screen instanceof AddTradePickerScreen;
+                || mc.screen instanceof AddTradePickerScreen
+                || mc.screen instanceof AutoFarmConfigScreen;
 
         if (!mgr.isReplayingInput() && mc.player != null && !inOwnScreen) {
             // Cek keybind kombinasi Preset Macro saat di dalam game (tanpa layar terbuka)

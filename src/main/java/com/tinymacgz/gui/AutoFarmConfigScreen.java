@@ -1,0 +1,263 @@
+package com.tinymacgz.gui;
+
+import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.preset.AutoFarmManager;
+import net.minecraft.client.gui.GuiGraphicsExtractor;
+import net.minecraft.client.gui.components.Button;
+import net.minecraft.client.gui.components.EditBox;
+import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.network.chat.Component;
+
+public class AutoFarmConfigScreen extends Screen {
+    private final Screen parent;
+
+    private EditBox harvestStepBox;
+    private EditBox plantStepBox;
+    private EditBox pitchBox;
+    private EditBox safeSlotsBox;
+    private EditBox turnDelayBox;
+    private EditBox sellCmdBox;
+
+    private int panelLeft;
+    private int panelTop;
+    private int panelWidth;
+    private int panelHeight;
+    private String feedbackText = "";
+
+    public AutoFarmConfigScreen(Screen parent) {
+        super(Component.literal("TinyMacGz — Auto Farm Setup & Kalibrasi"));
+        this.parent = parent;
+    }
+
+    @Override
+    protected void init() {
+        ModConfig cfg = ModConfig.get();
+
+        this.panelWidth = Math.min(448, this.width - 16);
+        this.panelHeight = Math.min(258, this.height - 14);
+        this.panelLeft = (this.width - this.panelWidth) / 2;
+        this.panelTop = (this.height - this.panelHeight) / 2;
+
+        int leftX = panelLeft + 10;
+        int leftW = 196;
+        int rightX = leftX + leftW + 14;
+        int rightW = panelLeft + panelWidth - rightX - 10;
+
+        // ================= KOLOM KIRI: KALIBRASI AREA & GERAK =================
+        int ly = panelTop + 78;
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Setup Gold Ingot: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmSetupIngot = !cfg.presetAutoFarmSetupIngot;
+                    ModConfig.save();
+                    feedbackText = cfg.presetAutoFarmSetupIngot
+                            ? "Pegang Gold Ingot: Shift+Klik Kiri=P1, Kanan=P2"
+                            : "Mode Setup Gold Ingot dimatikan.";
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX, ly, leftW, 20).build());
+
+        ly += 24;
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Mulai Kalibrasi Gerak"),
+                b -> {
+                    saveFields();
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(null);
+                        AutoFarmManager.getInstance().startMotionCalibration(this.minecraft);
+                    }
+                }
+        ).bounds(leftX, ly, leftW, 20).build());
+
+        ly += 24;
+
+        int halfL = (leftW - 4) / 2;
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Tes Radius CE"),
+                b -> {
+                    saveFields();
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(null);
+                        AutoFarmManager.getInstance().startRadiusTest(this.minecraft);
+                    }
+                }
+        ).bounds(leftX, ly, halfL, 20).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Reset Area"),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmHasP1 = false;
+                    cfg.presetAutoFarmHasP2 = false;
+                    ModConfig.save();
+                    feedbackText = "Koordinat area P1–P2 direset.";
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX + halfL + 4, ly, halfL, 20).build());
+
+        int bottomY = panelTop + panelHeight - 28;
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Back"),
+                b -> this.onClose()
+        ).bounds(leftX, bottomY, leftW, 20).build());
+
+        // ================= KOLOM KANAN: PARAMETER LANJUTAN =================
+        int ry = panelTop + 34;
+
+        this.harvestStepBox = new EditBox(this.font, rightX + 76, ry, 28, 18, Component.literal("Panen"));
+        this.harvestStepBox.setMaxLength(1);
+        this.harvestStepBox.setValue(String.valueOf(cfg.presetAutoFarmHarvestStep));
+        this.addRenderableWidget(this.harvestStepBox);
+
+        this.plantStepBox = new EditBox(this.font, rightX + rightW - 30, ry, 28, 18, Component.literal("Tanam"));
+        this.plantStepBox.setMaxLength(1);
+        this.plantStepBox.setValue(String.valueOf(cfg.presetAutoFarmPlantStep));
+        this.addRenderableWidget(this.plantStepBox);
+
+        ry += 26;
+
+        this.pitchBox = new EditBox(this.font, rightX + 76, ry, 32, 18, Component.literal("Pitch"));
+        this.pitchBox.setMaxLength(2);
+        this.pitchBox.setValue(String.valueOf(cfg.presetAutoFarmPitch));
+        this.addRenderableWidget(this.pitchBox);
+
+        this.safeSlotsBox = new EditBox(this.font, rightX + rightW - 30, ry, 28, 18, Component.literal("Slot"));
+        this.safeSlotsBox.setMaxLength(2);
+        this.safeSlotsBox.setValue(String.valueOf(cfg.presetAutoFarmSafeEmptySlots));
+        this.addRenderableWidget(this.safeSlotsBox);
+
+        ry += 26;
+
+        this.turnDelayBox = new EditBox(this.font, rightX + 76, ry, 48, 18, Component.literal("Jeda"));
+        this.turnDelayBox.setMaxLength(4);
+        this.turnDelayBox.setValue(String.valueOf(cfg.presetAutoFarmTurnDelayMs));
+        this.addRenderableWidget(this.turnDelayBox);
+
+        ry += 30;
+
+        this.sellCmdBox = new EditBox(this.font, rightX, ry + 11, rightW, 18, Component.literal("SellCmd"));
+        this.sellCmdBox.setMaxLength(128);
+        this.sellCmdBox.setValue(cfg.presetAutoFarmSellCommand);
+        this.addRenderableWidget(this.sellCmdBox);
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Save"),
+                b -> {
+                    saveFields();
+                    feedbackText = "Pengaturan Auto Farm tersimpan!";
+                }
+        ).bounds(rightX, bottomY, rightW, 20).build());
+    }
+
+    private void saveFields() {
+        ModConfig cfg = ModConfig.get();
+        if (harvestStepBox != null) cfg.presetAutoFarmHarvestStep = parseIntSafe(harvestStepBox.getValue(), cfg.presetAutoFarmHarvestStep);
+        if (plantStepBox != null) cfg.presetAutoFarmPlantStep = parseIntSafe(plantStepBox.getValue(), cfg.presetAutoFarmPlantStep);
+        if (pitchBox != null) cfg.presetAutoFarmPitch = parseIntSafe(pitchBox.getValue(), cfg.presetAutoFarmPitch);
+        if (safeSlotsBox != null) cfg.presetAutoFarmSafeEmptySlots = parseIntSafe(safeSlotsBox.getValue(), cfg.presetAutoFarmSafeEmptySlots);
+        if (turnDelayBox != null) cfg.presetAutoFarmTurnDelayMs = parseIntSafe(turnDelayBox.getValue(), cfg.presetAutoFarmTurnDelayMs);
+        if (sellCmdBox != null && !sellCmdBox.getValue().isBlank()) cfg.presetAutoFarmSellCommand = sellCmdBox.getValue().trim();
+        ModConfig.save();
+    }
+
+    private int parseIntSafe(String text, int fallback) {
+        if (text == null) return fallback;
+        String digits = text.replaceAll("[^0-9]", "");
+        if (digits.isEmpty()) return fallback;
+        try {
+            return Integer.parseInt(digits);
+        } catch (Exception e) {
+            return fallback;
+        }
+    }
+
+    @Override
+    public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
+        ModConfig cfg = ModConfig.get();
+        int leftX = panelLeft + 10;
+        int leftW = 196;
+        int dividerX = leftX + leftW + 7;
+        int rightX = leftX + leftW + 14;
+        int rightW = panelLeft + panelWidth - rightX - 10;
+
+        graphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + panelHeight, 0xE6141722);
+        graphics.fill(panelLeft, panelTop, panelLeft + panelWidth, panelTop + 20, 0xFF1E2436);
+        graphics.fill(dividerX, panelTop + 22, dividerX + 1, panelTop + panelHeight - 6, 0x66FFFFFF);
+
+        super.extractRenderState(graphics, mouseX, mouseY, delta);
+
+        graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
+
+        // Info Kalibrasi Area di kolom kiri atas
+        String p1Str = cfg.presetAutoFarmHasP1
+                ? "P1: X=" + cfg.presetAutoFarmP1X + ", Z=" + cfg.presetAutoFarmP1Z
+                : "P1: Belum diset (Shift+Klik Kiri)";
+        String p2Str = cfg.presetAutoFarmHasP2
+                ? "P2: X=" + cfg.presetAutoFarmP2X + ", Z=" + cfg.presetAutoFarmP2Z
+                : "P2: Belum diset (Shift+Klik Kanan)";
+
+        graphics.text(this.font, Component.literal(p1Str), leftX, panelTop + 28, cfg.presetAutoFarmHasP1 ? 0xFF55FF77 : 0xFFFFAA66);
+        graphics.text(this.font, Component.literal(p2Str), leftX, panelTop + 40, cfg.presetAutoFarmHasP2 ? 0xFF55FF77 : 0xFFFFAA66);
+
+        if (cfg.hasAutoFarmArea()) {
+            int wX = cfg.getAutoFarmWidthX();
+            int lZ = cfg.getAutoFarmLengthZ();
+            int secEst = AutoFarmManager.estimateSectorCount(cfg, AutoFarmManager.countCurrentUsableSlots(this.minecraft));
+            graphics.text(this.font, Component.literal("Ukuran: " + wX + "×" + lZ + " (" + (wX * lZ) + " blk | ~" + secEst + " sek)"), leftX, panelTop + 54, 0xFF99EEFF);
+        } else {
+            graphics.text(this.font, Component.literal("Y otomatis ikut lantai saat Start."), leftX, panelTop + 54, 0xFF99AABB);
+        }
+
+        // Ringkasan Kalibrasi Gerak di kolom kiri bawah
+        String speedLine1 = String.format("Jalan: %.1f | Lari: %.1f b/s", cfg.presetAutoFarmWalkSpeed, cfg.presetAutoFarmSprintSpeed);
+        String speedLine2 = String.format("Fly: %.1f b/s | Rem Fly: %.2f blk", cfg.presetAutoFarmFlySpeed, cfg.presetAutoFarmFlyStopMargin);
+        String calBadge = cfg.presetAutoFarmMotionCalibrated ? "Status Gerak: Terkalibrasi ✓" : "Status Gerak: Default (Disarankan Kalibrasi)";
+        graphics.text(this.font, Component.literal(calBadge), leftX, panelTop + 158, cfg.presetAutoFarmMotionCalibrated ? 0xFF55FF77 : 0xFFFFCC44);
+        graphics.text(this.font, Component.literal(speedLine1), leftX, panelTop + 172, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal(speedLine2), leftX, panelTop + 184, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal("Start bebas dari 4 sudut mana saja."), leftX, panelTop + 198, 0xFF8899AA);
+
+        // Label kolom kanan
+        int ry = panelTop + 39;
+        graphics.text(this.font, Component.literal("Step Panen:"), rightX, ry, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Tanam:"), rightX + rightW - 70, ry, 0xFFDDDDDD);
+
+        ry += 26;
+        graphics.text(this.font, Component.literal("Pitch (°):"), rightX, ry, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Slot Aman:"), rightX + rightW - 86, ry, 0xFFDDDDDD);
+
+        ry += 26;
+        graphics.text(this.font, Component.literal("Jeda Belok:"), rightX, ry, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("ms"), rightX + 128, ry, 0xFFBBBBBB);
+
+        ry += 26;
+        graphics.text(this.font, Component.literal("Sell Command (bisa pakai {item}):"), rightX, ry, 0xFFDDDDDD);
+        String curSellCmd = (sellCmdBox != null) ? sellCmdBox.getValue() : cfg.presetAutoFarmSellCommand;
+        if (AutoFarmManager.isSellCommandItemSafe(curSellCmd)) {
+            graphics.text(this.font, Component.literal("Auto isi nama crop/seed (bibit aman)."), rightX, ry + 34, 0xFF8899AA);
+        } else {
+            graphics.text(this.font, Component.literal("⚠ Tambah {item} agar bibit tak terjual!"), rightX, ry + 34, 0xFFFFAA44);
+        }
+        graphics.text(this.font, Component.literal("Selesai 1 lantai: Stop + Bel 1 detik."), rightX, ry + 46, 0xFF8899AA);
+
+        if (!feedbackText.isEmpty()) {
+            graphics.text(this.font, Component.literal(feedbackText), rightX, panelTop + panelHeight - 44, 0xFF55FF77);
+        }
+    }
+
+    @Override
+    public boolean isPauseScreen() {
+        return false;
+    }
+
+    @Override
+    public void onClose() {
+        saveFields();
+        if (this.minecraft != null) {
+            this.minecraft.setScreen(this.parent);
+        }
+    }
+}
