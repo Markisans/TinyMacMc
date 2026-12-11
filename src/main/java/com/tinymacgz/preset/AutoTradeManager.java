@@ -5,9 +5,11 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
+import net.minecraft.network.chat.Component;
 import net.minecraft.network.protocol.game.ServerboundSelectTradePacket;
+import net.minecraft.world.entity.npc.villager.Villager;
 import net.minecraft.world.entity.player.Inventory;
-import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.enchantment.Enchantment;
@@ -15,30 +17,33 @@ import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 
-import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Random;
+import java.util.Set;
 
 public class AutoTradeManager {
     private static final AutoTradeManager INSTANCE = new AutoTradeManager();
     private final Random random = new Random();
 
     private MerchantScreen trackedScreen = null;
+    private String openedVillagerProfessionId = null;
     private boolean selectingInternally = false;
     private int activeOfferIndex = -1;
     private boolean awaitingQuickMove = false;
-    private boolean autoHasMatchedOffer = false;
     private boolean autoFinishedScreen = false;
     private long nextActionMs = 0L;
 
-    // Quick Mode state
-    private int quickOfferIndex = -1;
+    // Penghitung transaksi yang benar-benar berhasil & pelacak offer macet (misal inventory penuh)
+    private int totalTradesExecuted = 0;
+    private int lastObservedUses = -1;
+    private int unchangedAttempts = 0;
+    private final Set<Integer> blockedOffers = new HashSet<>();
 
-    // Cached reflection untuk handleInventoryMouseClick (kompatibel lintas ClickType/ContainerInput)
-    private Method cachedClickMethod = null;
-    private Object cachedQuickMoveEnum = null;
-    private boolean reflectionChecked = false;
+    // Mode Semi-Otomatis
+    private int semiOfferIndex = -1;
 
     public static AutoTradeManager getInstance() {
         return INSTANCE;
@@ -49,18 +54,21 @@ public class AutoTradeManager {
         if (!cfg.presetAutoTradeEnabled || selectingInternally) {
             return;
         }
-        if (!"QUICK".equals(cfg.presetAutoTradeMode) && !"BOTH".equals(cfg.presetAutoTradeMode)) {
+        if (!"SEMI".equals(cfg.presetAutoTradeMode)) {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
         if (!(mc.screen instanceof MerchantScreen)) {
             return;
         }
-        this.quickOfferIndex = offerIndex;
+        this.semiOfferIndex = offerIndex;
         this.activeOfferIndex = offerIndex;
         this.awaitingQuickMove = true;
         this.autoFinishedScreen = false;
-        this.nextActionMs = System.currentTimeMillis() + computeTradeDelay(cfg);
+        this.totalTradesExecuted = 0;
+        this.lastObservedUses = -1;
+        this.unchangedAttempts = 0;
+        this.nextActionMs = System.currentTimeMillis() + Math.max(25L, computeTradeDelay(cfg));
     }
 
     public void onDisconnected() {
@@ -68,6 +76,14 @@ public class AutoTradeManager {
     }
 
     public void tick(Minecraft mc) {
+        update(mc);
+    }
+
+    /**
+     * Dipanggil di setiap frame render (ScreenOverlayMixin) dan client tick
+     * agar delay di bawah 50 ms (misal 20-45 ms) benar-benar responsif.
+     */
+    public void update(Minecraft mc) {
         ModConfig cfg = ModConfig.get();
         if (!cfg.presetAutoTradeEnabled || mc == null || mc.player == null || mc.gameMode == null) {
             resetScreenState();
@@ -83,8 +99,9 @@ public class AutoTradeManager {
         if (trackedScreen != merchantScreen) {
             resetScreenState();
             trackedScreen = merchantScreen;
-            // Jeda awal singkat agar paket offers dari server sudah diterima penuh
-            nextActionMs = now + Math.max(120L, computeTradeDelay(cfg));
+            openedVillagerProfessionId = detectOpenedVillagerProfession(mc, merchantScreen);
+            // Jeda awal singkat agar daftar offer dari server sudah sinkron
+            nextActionMs = now + Math.max(90L, computeTradeDelay(cfg));
             return;
         }
 
@@ -98,78 +115,167 @@ public class AutoTradeManager {
             return;
         }
 
-        // 1. Jika Quick Mode aktif pada offer yang diklik manual oleh user
-        if (quickOfferIndex >= 0 && ("QUICK".equals(cfg.presetAutoTradeMode) || "BOTH".equals(cfg.presetAutoTradeMode))) {
-            if (quickOfferIndex < offers.size()) {
-                MerchantOffer offer = offers.get(quickOfferIndex);
-                if (canExecuteOffer(mc, menu, offer)) {
-                    selectOfferInternal(mc, menu, quickOfferIndex);
-                    invokeQuickMoveResult(mc, menu);
-                    nextActionMs = now + computeTradeDelay(cfg);
+        // 1. Mode Semi-Otomatis (memborong offer yang baru diklik manual oleh pemain)
+        if ("SEMI".equals(cfg.presetAutoTradeMode)) {
+            if (semiOfferIndex >= 0 && semiOfferIndex < offers.size()) {
+                MerchantOffer offer = offers.get(semiOfferIndex);
+                recordUsesProgress(offer);
+
+                if (canExecuteOffer(mc, menu, offer) && unchangedAttempts < 3) {
+                    executeSingleStep(mc, menu, semiOfferIndex, offer, cfg, now);
                     return;
                 }
-            }
-            // Selesai memborong offer manual
-            quickOfferIndex = -1;
-            activeOfferIndex = -1;
-            awaitingQuickMove = false;
-            if (cfg.presetAutoTradeAutoClose && "QUICK".equals(cfg.presetAutoTradeMode)) {
-                mc.player.closeContainer();
-                resetScreenState();
-                return;
-            }
-        }
 
-        // 2. Mode Otomatis (AUTO atau BOTH)
-        if (!"AUTO".equals(cfg.presetAutoTradeMode) && !"BOTH".equals(cfg.presetAutoTradeMode)) {
+                boolean tradedSomething = totalTradesExecuted > 0;
+                semiOfferIndex = -1;
+                activeOfferIndex = -1;
+                awaitingQuickMove = false;
+                unchangedAttempts = 0;
+                lastObservedUses = -1;
+                totalTradesExecuted = 0;
+
+                if (cfg.presetAutoTradeAutoClose && tradedSomething) {
+                    mc.player.closeContainer();
+                    resetScreenState();
+                }
+            }
             return;
         }
 
+        // 2. Mode Otomatis (berdasarkan daftar profesi & item pilihan pemain)
         if (autoFinishedScreen) {
             return;
         }
 
         List<VillagerTradeCatalog.TradeRule> activeRules = collectActiveRules(cfg);
         if (activeRules.isEmpty()) {
+            autoFinishedScreen = true;
             return;
         }
 
-        // Cek apakah masih sedang mengeksekusi offer yang sudah dipilih
+        // Lanjutkan eksekusi offer yang sedang aktif
         if (awaitingQuickMove && activeOfferIndex >= 0 && activeOfferIndex < offers.size()) {
             MerchantOffer cur = offers.get(activeOfferIndex);
-            if (canExecuteOffer(mc, menu, cur)) {
-                selectOfferInternal(mc, menu, activeOfferIndex);
-                invokeQuickMoveResult(mc, menu);
-                nextActionMs = now + computeTradeDelay(cfg);
+            recordUsesProgress(cur);
+
+            if (canExecuteOffer(mc, menu, cur) && unchangedAttempts < 3) {
+                executeSingleStep(mc, menu, activeOfferIndex, cur, cfg, now);
                 return;
+            }
+
+            // Tandai offer sebagai blocked jika gagal 3x berturut-turut (misal inventory penuh)
+            if (unchangedAttempts >= 3) {
+                blockedOffers.add(activeOfferIndex);
             }
             awaitingQuickMove = false;
             activeOfferIndex = -1;
+            unchangedAttempts = 0;
+            lastObservedUses = -1;
         }
 
-        // Cari offer berikutnya yang cocok dengan daftar rule aktif
+        // Cari offer berikutnya yang cocok dan belum diblokir
         int nextIdx = findNextMatchingOffer(mc, menu, offers, activeRules);
         if (nextIdx >= 0) {
-            autoHasMatchedOffer = true;
             activeOfferIndex = nextIdx;
             awaitingQuickMove = true;
+            lastObservedUses = offers.get(nextIdx).getUses();
+            unchangedAttempts = 0;
             selectOfferInternal(mc, menu, nextIdx);
-            // Beri jeda singkat setelah memilih trade sebelum Shift-click result slot
-            nextActionMs = now + Math.max(45L, computeTradeDelay(cfg) / 2L);
+            nextActionMs = now + Math.max(30L, computeTradeDelay(cfg) / 2L);
             return;
         }
 
-        // Cek apakah villager ini memang punya trade yang cocok (meski sudah out of stock / bahan habis)
-        boolean anyRulePresentOnVillager = autoHasMatchedOffer || hasAnyMatchingOffer(offers, activeRules);
+        // Semua offer yang bisa ditransaksikan telah selesai
         autoFinishedScreen = true;
 
-        if (cfg.presetAutoTradeAutoClose && anyRulePresentOnVillager) {
+        // AutoClose HANYA menutup layar jika minimal 1 transaksi benar-benar berhasil dilakukan
+        // (jadi jika bahan kurang / stok kosong / cuma mau lihat villager, layar tetap terbuka)
+        if (cfg.presetAutoTradeAutoClose && totalTradesExecuted > 0) {
             mc.player.closeContainer();
             resetScreenState();
         }
     }
 
+    private void recordUsesProgress(MerchantOffer offer) {
+        if (offer == null) return;
+        int currentUses = offer.getUses();
+        if (lastObservedUses >= 0 && currentUses > lastObservedUses) {
+            totalTradesExecuted += (currentUses - lastObservedUses);
+            lastObservedUses = currentUses;
+            unchangedAttempts = 0;
+        }
+    }
+
+    private void executeSingleStep(
+            Minecraft mc,
+            MerchantMenu menu,
+            int offerIndex,
+            MerchantOffer offer,
+            ModConfig cfg,
+            long now
+    ) {
+        ItemStack resultSlotItem = menu.getSlot(2).getItem();
+        if (resultSlotItem.isEmpty()) {
+            // Isi ulang slot input (0 & 1) dari inventory pemain
+            selectOfferInternal(mc, menu, offerIndex);
+            nextActionMs = now + Math.max(30L, computeTradeDelay(cfg) / 2L);
+            return;
+        }
+
+        int usesBefore = offer.getUses();
+        if (lastObservedUses == usesBefore) {
+            unchangedAttempts++;
+        } else {
+            lastObservedUses = usesBefore;
+            unchangedAttempts = 0;
+        }
+
+        // Ambil hasil trade langsung di slot 2 dengan API native MC 26.1.2 (ContainerInput.QUICK_MOVE)
+        try {
+            mc.gameMode.handleContainerInput(menu.containerId, 2, 0, ContainerInput.QUICK_MOVE, mc.player);
+        } catch (Exception e) {
+            blockedOffers.add(offerIndex);
+            unchangedAttempts = 3;
+            mc.player.sendOverlayMessage(Component.literal("§c[TinyMacGz] Gagal eksekusi trade: " + e.getClass().getSimpleName()));
+        }
+
+        nextActionMs = now + computeTradeDelay(cfg);
+    }
+
+    /**
+     * Deteksi profesi Villager sebenarnya yang sedang dibuka pemain:
+     * 1. Cek entity Villager yang sedang dibidik (VillagerData.profession()), akurat di semua bahasa & villager yang di-rename.
+     * 2. Fallback dari judul MerchantScreen (misal "Fletcher - Master").
+     */
+    private String detectOpenedVillagerProfession(Minecraft mc, MerchantScreen screen) {
+        if (mc.crosshairPickEntity instanceof Villager villager) {
+            String rawId = villager.getVillagerData().profession().getRegisteredName();
+            if (rawId != null && !rawId.isBlank()) {
+                int colon = rawId.indexOf(':');
+                String clean = (colon >= 0) ? rawId.substring(colon + 1) : rawId;
+                return clean.toLowerCase(Locale.ROOT);
+            }
+        }
+
+        if (screen != null && screen.getTitle() != null) {
+            String titleLower = screen.getTitle().getString().toLowerCase(Locale.ROOT);
+            for (VillagerTradeCatalog.ProfessionInfo info : VillagerTradeCatalog.getProfessions()) {
+                if (titleLower.contains(info.id()) || titleLower.contains(info.displayName().toLowerCase(Locale.ROOT))) {
+                    return info.id();
+                }
+            }
+        }
+        return null;
+    }
+
     private List<VillagerTradeCatalog.TradeRule> collectActiveRules(ModConfig cfg) {
+        // Di mode Single Profesi, pastikan profesi Villager sebenarnya cocok dengan profesi yang dipilih!
+        if (!cfg.presetAutoTradeMultiProf
+                && openedVillagerProfessionId != null
+                && !openedVillagerProfessionId.equals(cfg.presetAutoTradeSingleProf)) {
+            return List.of();
+        }
+
         List<VillagerTradeCatalog.TradeRule> result = new ArrayList<>();
         for (String ruleId : cfg.presetAutoTradeRules) {
             VillagerTradeCatalog.TradeRule rule = VillagerTradeCatalog.getRule(ruleId);
@@ -183,9 +289,11 @@ public class AutoTradeManager {
     }
 
     private int findNextMatchingOffer(Minecraft mc, MerchantMenu menu, MerchantOffers offers, List<VillagerTradeCatalog.TradeRule> rules) {
-        // Iterasi berdasarkan urutan rule user (misal Paper -> Emerald dulu, baru Emerald -> Mending!)
         for (VillagerTradeCatalog.TradeRule rule : rules) {
             for (int i = 0; i < offers.size(); i++) {
+                if (blockedOffers.contains(i)) {
+                    continue;
+                }
                 MerchantOffer offer = offers.get(i);
                 if (matchesRule(offer, rule) && canExecuteOffer(mc, menu, offer)) {
                     return i;
@@ -193,17 +301,6 @@ public class AutoTradeManager {
             }
         }
         return -1;
-    }
-
-    private boolean hasAnyMatchingOffer(MerchantOffers offers, List<VillagerTradeCatalog.TradeRule> rules) {
-        for (VillagerTradeCatalog.TradeRule rule : rules) {
-            for (MerchantOffer offer : offers) {
-                if (matchesRule(offer, rule)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     private boolean matchesRule(MerchantOffer offer, VillagerTradeCatalog.TradeRule rule) {
@@ -257,7 +354,6 @@ public class AutoTradeManager {
                 total += s.getCount();
             }
         }
-        // Hitung juga item yang sudah berada di slot input trade 0 & 1
         for (int slotIdx = 0; slotIdx <= 1; slotIdx++) {
             ItemStack s = menu.getSlot(slotIdx).getItem();
             if (!s.isEmpty() && s.is(required.getItem())) {
@@ -280,45 +376,6 @@ public class AutoTradeManager {
         }
     }
 
-    private void invokeQuickMoveResult(Minecraft mc, MerchantMenu menu) {
-        if (mc.gameMode == null || mc.player == null) return;
-        ensureClickReflection(mc.gameMode.getClass());
-        if (cachedClickMethod == null || cachedQuickMoveEnum == null) return;
-        try {
-            cachedClickMethod.invoke(mc.gameMode, menu.containerId, 2, 0, cachedQuickMoveEnum, mc.player);
-        } catch (Exception ignored) {
-        }
-    }
-
-    private void ensureClickReflection(Class<?> gameModeClass) {
-        if (reflectionChecked) return;
-        reflectionChecked = true;
-        for (Method m : gameModeClass.getMethods()) {
-            if (!m.getName().equals("handleInventoryMouseClick")) continue;
-            Class<?>[] params = m.getParameterTypes();
-            if (params.length == 5
-                    && params[0] == int.class
-                    && params[1] == int.class
-                    && params[2] == int.class
-                    && params[3].isEnum()
-                    && Player.class.isAssignableFrom(params[4])) {
-                Object[] constants = params[3].getEnumConstants();
-                if (constants != null && constants.length > 1) {
-                    Object quickMove = constants[1];
-                    for (Object c : constants) {
-                        if ("QUICK_MOVE".equals(((Enum<?>) c).name())) {
-                            quickMove = c;
-                            break;
-                        }
-                    }
-                    cachedClickMethod = m;
-                    cachedQuickMoveEnum = quickMove;
-                    return;
-                }
-            }
-        }
-    }
-
     private long computeTradeDelay(ModConfig cfg) {
         long base = cfg.presetAutoTradeDelayMs;
         if (cfg.presetAutoTradeNaturalTiming && cfg.presetAutoTradeJitterMs > 0) {
@@ -326,16 +383,20 @@ public class AutoTradeManager {
             long jitter = Math.round(Math.max(-cfg.presetAutoTradeJitterMs, Math.min(cfg.presetAutoTradeJitterMs, gaussian)));
             base += jitter;
         }
-        return Math.max(25L, base);
+        return Math.max(20L, base);
     }
 
     private void resetScreenState() {
         trackedScreen = null;
+        openedVillagerProfessionId = null;
         activeOfferIndex = -1;
-        quickOfferIndex = -1;
+        semiOfferIndex = -1;
         awaitingQuickMove = false;
-        autoHasMatchedOffer = false;
         autoFinishedScreen = false;
+        totalTradesExecuted = 0;
+        lastObservedUses = -1;
+        unchangedAttempts = 0;
+        blockedOffers.clear();
         nextActionMs = 0L;
     }
 }

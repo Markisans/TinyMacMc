@@ -77,8 +77,8 @@ public class ModConfig {
 
     // 6. Auto Trade Villager Vanilla
     public boolean presetAutoTradeEnabled = false;
-    // Mode: "AUTO", "QUICK", "BOTH"
-    public String presetAutoTradeMode = "BOTH";
+    // Mode: "AUTO" (Otomatis) atau "SEMI" (Semi-Otomatis)
+    public String presetAutoTradeMode = "AUTO";
     // false = Single Profesi, true = Multi Profesi
     public boolean presetAutoTradeMultiProf = true;
     public String presetAutoTradeSingleProf = "fletcher";
@@ -182,9 +182,10 @@ public class ModConfig {
         if (presetAutoCmdIntervalSec > 86400) presetAutoCmdIntervalSec = 86400;
         if (presetAutoCmdKey == 0) presetAutoCmdKey = -1;
 
-        if (presetAutoTradeMode == null
-                || (!presetAutoTradeMode.equals("AUTO") && !presetAutoTradeMode.equals("QUICK") && !presetAutoTradeMode.equals("BOTH"))) {
-            presetAutoTradeMode = "BOTH";
+        if ("QUICK".equals(presetAutoTradeMode)) {
+            presetAutoTradeMode = "SEMI";
+        } else if (!"AUTO".equals(presetAutoTradeMode) && !"SEMI".equals(presetAutoTradeMode)) {
+            presetAutoTradeMode = "AUTO";
         }
         if (presetAutoTradeSingleProf == null || presetAutoTradeSingleProf.isBlank()) {
             presetAutoTradeSingleProf = "fletcher";

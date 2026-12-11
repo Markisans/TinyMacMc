@@ -325,22 +325,15 @@ public class PresetMacroScreen extends Screen {
             case PRESET_TRADE -> {
                 int halfR = (rightW - 4) / 2;
 
-                // Mode: Otomatis / Cepat / Keduanya
-                String modeLabel = switch (cfg.presetAutoTradeMode) {
-                    case "AUTO" -> "Mode: Otomatis";
-                    case "QUICK" -> "Mode: Cepat";
-                    default -> "Mode: Keduanya";
-                };
+                // Mode: Otomatis / Semi-Otomatis
+                boolean isSemi = "SEMI".equals(cfg.presetAutoTradeMode);
+                String modeLabel = isSemi ? "Semi-Otomatis" : "Mode: Otomatis";
                 this.addRenderableWidget(Button.builder(
                         Component.literal(modeLabel),
                         b -> {
                             saveCurrentFields();
                             listeningForKeybind = false;
-                            cfg.presetAutoTradeMode = switch (cfg.presetAutoTradeMode) {
-                                case "AUTO" -> "QUICK";
-                                case "QUICK" -> "BOTH";
-                                default -> "AUTO";
-                            };
+                            cfg.presetAutoTradeMode = isSemi ? "AUTO" : "SEMI";
                             ModConfig.save();
                             this.rebuildWidgets();
                         }

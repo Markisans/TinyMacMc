@@ -246,7 +246,7 @@ public class AutoTradeConfigScreen extends Screen {
                 graphics.fill(bx, by, bx + 2, by + 22, 0xFF66EEFF);
             }
 
-            GuiIconHelper.drawVillagerPortrait(graphics, row.prof(), bx + 4, by + 3);
+            GuiIconHelper.drawVillagerPortrait(graphics, row.prof(), bx + 4, by + 1);
             int nameColor = isSelected ? 0xFF66EEFF : 0xFFFFFFFF;
             graphics.text(this.font, Component.literal(row.prof().displayName()), bx + 24, by + 7, nameColor);
 

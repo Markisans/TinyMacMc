@@ -10,7 +10,7 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 @Mixin(MerchantMenu.class)
 public class MerchantMenuMixin {
 
-    @Inject(method = "setSelectionHint", at = @At("TAIL"))
+    @Inject(method = "setSelectionHint", at = @At("TAIL"), require = 0)
     private void tinymacgz$onSelectTrade(int offerIndex, CallbackInfo ci) {
         AutoTradeManager.getInstance().onManualOfferSelected(offerIndex);
     }

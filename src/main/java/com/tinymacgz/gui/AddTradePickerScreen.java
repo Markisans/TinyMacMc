@@ -114,7 +114,7 @@ public class AddTradePickerScreen extends Screen {
         super.extractRenderState(graphics, mouseX, mouseY, delta);
 
         VillagerTradeCatalog.ProfessionInfo prof = VillagerTradeCatalog.getProfession(professionId);
-        GuiIconHelper.drawVillagerPortrait(graphics, prof, panelLeft + 10, panelTop + 5);
+        GuiIconHelper.drawVillagerPortrait(graphics, prof, panelLeft + 10, panelTop + 3);
         graphics.text(this.font, Component.literal("Tambah Trade — " + prof.displayName()), panelLeft + 32, panelTop + 9, 0xFF66EEFF);
 
         // Render ikon [Input] -> [Output] + nama + tanda centang di atas setiap baris tombol
