@@ -154,9 +154,9 @@ public class AutoFarmConfigScreen extends Screen {
 
         ry += 22;
 
-        // G. Pilihan jenis tanaman (Auto mayoritas area P1-P2 atau pilih manual)
+        // G. Pilihan jenis tanaman & Mode Ketinggian Terbang Optimal
         this.addRenderableWidget(Button.builder(
-                Component.literal("Tanaman: " + formatCropOverride(cfg.presetAutoFarmCropOverride)),
+                Component.literal("Crop: " + formatCropOverride(cfg.presetAutoFarmCropOverride)),
                 b -> {
                     saveFields();
                     cfg.presetAutoFarmCropOverride = nextCropOverride(cfg.presetAutoFarmCropOverride);
@@ -164,7 +164,20 @@ public class AutoFarmConfigScreen extends Screen {
                     feedbackText = "Mode tanaman: " + formatCropOverride(cfg.presetAutoFarmCropOverride);
                     this.rebuildWidgets();
                 }
-        ).bounds(rightX, ry, rightW, 19).build());
+        ).bounds(rightX, ry, halfR, 19).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Fly Y: " + (cfg.presetAutoFarmOptimalFlyHeight ? "Optimal" : "Manual")),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmOptimalFlyHeight = !cfg.presetAutoFarmOptimalFlyHeight;
+                    ModConfig.save();
+                    feedbackText = cfg.presetAutoFarmOptimalFlyHeight
+                            ? "Tinggi Fly: Optimal (+0.42 blk, anti-naik)"
+                            : "Tinggi Fly: Mengikuti posisi Y saat Start";
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightX + halfR + 4, ry, halfR, 19).build());
 
         ry += 24;
 
@@ -202,14 +215,14 @@ public class AutoFarmConfigScreen extends Screen {
     }
 
     private String formatCropOverride(String code) {
-        if (code == null) return "Auto (P1-P2)";
+        if (code == null) return "Auto";
         return switch (code) {
             case "CARROT" -> "Carrot";
             case "POTATO" -> "Potato";
             case "WHEAT" -> "Wheat";
             case "BEETROOT" -> "Beetroot";
-            case "NETHER_WART" -> "Nether Wart";
-            default -> "Auto (P1-P2)";
+            case "NETHER_WART" -> "Wart";
+            default -> "Auto";
         };
     }
 

@@ -125,6 +125,8 @@ public class ModConfig {
     public int presetAutoFarmPlantStep = 5;
     // Override jenis tanaman: "AUTO", "CARROT", "POTATO", "WHEAT", "BEETROOT", "NETHER_WART"
     public String presetAutoFarmCropOverride = "AUTO";
+    // Ketinggian terbang optimal otomatis (+0.42 blok di atas farmland, aman di dalam reach 4.5 blok & bawah plafon)
+    public boolean presetAutoFarmOptimalFlyHeight = true;
     public int presetAutoFarmPitch = 74;
     public int presetAutoFarmSafeEmptySlots = 5;
     public int presetAutoFarmTurnDelayMs = 135;
