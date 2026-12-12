@@ -1,6 +1,8 @@
 package com.tinymacgz.preset;
 
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.mixin.MouseHandlerInvoker;
+import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
@@ -164,9 +166,13 @@ public class AutoFarmManager {
     private long lastMovedMs = 0L;
     private long flyLiftUntilMs = 0L;
 
-    // Tap click counter
+    // Real click pulse (bypass vanilla destroyDelay=5 / rightClickDelay=4 saat Sprint-Fly!)
     private int tapTickCounter = 0;
     private boolean keysControlled = false;
+    private boolean injectingClick = false;
+    private long lastHarvestPulseMs = 0L;
+    private BlockPos lastHarvestPulsePos = null;
+    private long lastPlantPulseMs = 0L;
 
     // Motion calibration state
     private CalibStage calibStage = CalibStage.NONE;
@@ -210,6 +216,10 @@ public class AutoFarmManager {
 
     public boolean isRunning() {
         return state != FarmState.IDLE;
+    }
+
+    public boolean isInjectingClick() {
+        return injectingClick;
     }
 
     public boolean isManagingSelling() {
@@ -893,6 +903,9 @@ public class AutoFarmManager {
         this.earlyPlantCountInSector = 0;
         this.consecutiveFailedSells = 0;
         this.sellBackoffUntilMs = 0L;
+        this.lastHarvestPulseMs = 0L;
+        this.lastHarvestPulsePos = null;
+        this.lastPlantPulseMs = 0L;
         this.lastObservedCropInvCount = countItemInventoryAndHotbar(mc.player.getInventory(), this.activeCrop.cropItem);
         this.lastYieldTrackSweep = Double.NaN;
         this.sessionHarvestedBlocksEst = 0.0;
@@ -909,7 +922,8 @@ public class AutoFarmManager {
             skippedStrips = skipFreshlyPlantedLeadingStrips(mc, cfg, floorBlockY);
         }
 
-        // Mulai navigasi menuju titik awal strip target dengan kamera terkunci lurus (anti-muter!)
+        // Selalu mulai dari ujung (X/Z) TERDEKAT dari posisi pemain agar tidak pernah terbang sia-sia ke ujung seberang!
+        this.currentSweepDir = chooseNearestSweepDir(mc);
         double startSweep = getStripEdgeCoord(currentSweepDir, true);
         double startShift = stripCenters.get(currentStripIndex);
         setTargetXZFromAxes(startSweep, startShift);
@@ -946,6 +960,20 @@ public class AutoFarmManager {
         } else {
             return (sweepDir > 0) ? (sweepMax - edgeInset) : (sweepMin + edgeInset);
         }
+    }
+
+    /**
+     * Memilih arah sapu (+1 atau -1) sehingga titik awal strip SELALU berada di ujung
+     * yang paling dekat dengan posisi pemain sekarang (0 blok terbang balik sia-sia ke ujung seberang!).
+     */
+    private int chooseNearestSweepDir(Minecraft mc) {
+        if (mc == null || mc.player == null) {
+            return currentSweepDir;
+        }
+        double curSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+        double distToMin = Math.abs(curSweep - (sweepMin + 0.50));
+        double distToMax = Math.abs(curSweep - (sweepMax - 0.50));
+        return (distToMin <= distToMax) ? 1 : -1;
     }
 
     private boolean isMatureCropState(BlockState st) {
@@ -1017,9 +1045,6 @@ public class AutoFarmManager {
         this.currentSectorIndex = firstMatureSec;
         setupSectorPlan(cfg, this.currentSectorIndex, Phase.HARVEST);
         this.currentStripIndex = Math.min(firstMatureStrip, Math.max(0, stripCenters.size() - 1));
-        if ((totalSkipped & 1) == 1) {
-            this.currentSweepDir = -this.sweepStartDir;
-        }
         return totalSkipped;
     }
 
@@ -1474,9 +1499,14 @@ public class AutoFarmManager {
 
         // FULL SPRINT-FLY saat Panen (21.6 b/s, 2x lebih cepat!) & saat Tanam step>=5;
         // Untuk Tanam 3x3 tetap pakai kecepatan fly standar (10.8 b/s) karena klik kanan MC cooldown 4 tick (anti bolong!)
+        boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
         boolean shouldSprint;
         if (isFlying) {
-            boolean canSprintPhase = (phase == Phase.HARVEST) || (cfg.presetAutoFarmPlantStep >= 5);
+            // Saat window fokus: real click pulse bebas destroyDelay -> FULL Sprint-Fly aman untuk 3x3 maupun 5x5!
+            // Saat window tidak fokus (unfocused AFK): jika step<=3 pakai fly normal agar hold-click tidak bolong.
+            boolean canSprintPhase = (phase == Phase.HARVEST)
+                    ? (mouseGrabbed || cfg.presetAutoFarmHarvestStep >= 5)
+                    : (cfg.presetAutoFarmPlantStep >= 5);
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
@@ -1541,7 +1571,7 @@ public class AutoFarmManager {
 
         // Masih ada strip berikutnya di sektor & fase ini
         if (currentStripIndex < stripCenters.size()) {
-            currentSweepDir = -currentSweepDir;
+            this.currentSweepDir = chooseNearestSweepDir(mc);
             double nextShift = stripCenters.get(currentStripIndex);
             double nextSweep = getStripEdgeCoord(currentSweepDir, true);
             setTargetXZFromAxes(nextSweep, nextShift);
@@ -1559,9 +1589,9 @@ public class AutoFarmManager {
             this.earlyPlantTriggered = false;
             this.resumeHarvestStripIndex = -1;
             setupSectorPlan(cfg, currentSectorIndex, Phase.PLANT);
-            // Lewati strip tanam yang sudah terisi penuh wortel
+            // Lewati strip tanam yang sudah terisi penuh wortel & langsung belok dari ujung tempat pemain berada!
             if (advanceToNextUnplantedStrip(mc, cfg)) {
-                currentSweepDir = -currentSweepDir;
+                this.currentSweepDir = chooseNearestSweepDir(mc);
                 double nextShift = stripCenters.get(currentStripIndex);
                 double nextSweep = getStripEdgeCoord(currentSweepDir, true);
                 setTargetXZFromAxes(nextSweep, nextShift);
@@ -1621,6 +1651,7 @@ public class AutoFarmManager {
         if (currentSectorIndex < sectors.size()) {
             this.phase = "PLANT".equals(cfg.presetAutoFarmCycleMode) ? Phase.PLANT : Phase.HARVEST;
             setupSectorPlan(cfg, currentSectorIndex, this.phase);
+            this.currentSweepDir = chooseNearestSweepDir(mc);
 
             double nextShift = stripCenters.get(0);
             double nextSweep = getStripEdgeCoord(currentSweepDir, true);
@@ -1729,7 +1760,7 @@ public class AutoFarmManager {
                             this.phase = Phase.PLANT;
                             setupPartialPlantPlan(cfg, currentSectorIndex, fromShift, completedBoundary);
                             if (advanceToNextUnplantedStrip(mc, cfg)) {
-                                currentSweepDir = -currentSweepDir;
+                                this.currentSweepDir = chooseNearestSweepDir(mc);
                                 double nextShift = stripCenters.get(currentStripIndex);
                                 double nextSweep = getStripEdgeCoord(currentSweepDir, true);
 
@@ -1981,20 +2012,75 @@ public class AutoFarmManager {
             tapTickCounter = (tapTickCounter + 1) % 4;
             pulseOn = tapTickCounter < 2;
         }
+        boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
 
         if (phase == Phase.HARVEST) {
             // HARVEST IX: Klik Kiri biasa (TANPA Shift), HANYA jika crosshair membidik blok tanaman!
-            // Otomatis lepas saat melintas di atas slab/trapdoor penutup air agar tidak pecah!
-            boolean safeHarvestTarget = isCrosshairOnCrop(mc);
-            mc.options.keyUse.setDown(false);
-            mc.options.keyAttack.setDown(pulseOn && safeHarvestTarget);
+            // Gunakan real click pulse (MouseHandlerInvoker) agar menembus destroyDelay=5 tick vanilla saat Sprint-Fly!
             applyFlyAltitudeControl(mc, cfg, false, now);
+            mc.options.keyUse.setDown(false);
+            BlockPos cropPos = getCrosshairCropPos(mc);
+            if (cropPos != null) {
+                if (mouseGrabbed) {
+                    mc.options.keyAttack.setDown(false);
+                    boolean newBlock = !cropPos.equals(lastHarvestPulsePos);
+                    long elapsed = now - lastHarvestPulseMs;
+                    // Interval 85ms (~2 tick = 2.16 blok saat Sprint-Fly < 3 blok Harvest 3x3 -> 0% belang!)
+                    if ((newBlock && elapsed >= 85L) || elapsed >= 150L) {
+                        pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+                        lastHarvestPulseMs = now;
+                        lastHarvestPulsePos = cropPos;
+                    }
+                } else {
+                    mc.options.keyAttack.setDown(pulseOn);
+                }
+            } else {
+                mc.options.keyAttack.setDown(false);
+            }
         } else {
-            // PLANTER III: Shift + Klik Kanan, HANYA jika crosshair di farmland/tanaman (bukan trapdoor/slab air!)
-            boolean safePlantTarget = isCrosshairSafeForPlanting(mc);
-            mc.options.keyAttack.setDown(false);
-            mc.options.keyUse.setDown(pulseOn && safePlantTarget);
+            // PLANTER III: Shift + Klik Kanan, HANYA jika crosshair di farmland/tanaman yg masih punya blok kosong!
             applyFlyAltitudeControl(mc, cfg, true, now);
+            mc.options.keyAttack.setDown(false);
+            boolean safePlantTarget = isCrosshairSafeForPlanting(mc);
+            boolean liftingNow = isFlying && (now < flyLiftUntilMs);
+
+            if (safePlantTarget && !liftingNow) {
+                if (mouseGrabbed) {
+                    mc.options.keyUse.setDown(false);
+                    // Interval 135ms (~3 tick = 3.24 blok saat Sprint-Fly < 5 blok Planter 5x5 -> 0% bolong!)
+                    if (now - lastPlantPulseMs >= 135L) {
+                        pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_RIGHT, GLFW.GLFW_MOD_SHIFT);
+                        lastPlantPulseMs = now;
+                    }
+                } else {
+                    mc.options.keyUse.setDown(pulseOn);
+                }
+            } else {
+                mc.options.keyUse.setDown(false);
+            }
+        }
+    }
+
+    private BlockPos getCrosshairCropPos(Minecraft mc) {
+        if (!(mc.hitResult instanceof BlockHitResult bhr) || bhr.getType() != HitResult.Type.BLOCK) {
+            return null;
+        }
+        BlockPos pos = bhr.getBlockPos();
+        return isCropState(mc.level.getBlockState(pos)) ? pos : null;
+    }
+
+    private void pulseRealMouseClick(Minecraft mc, int glfwButton, int modifiers) {
+        if (mc == null || mc.getWindow() == null || mc.mouseHandler == null || !mc.mouseHandler.isMouseGrabbed()) {
+            return;
+        }
+        long handle = mc.getWindow().handle();
+        MouseHandlerInvoker invoker = (MouseHandlerInvoker) mc.mouseHandler;
+        injectingClick = true;
+        try {
+            invoker.tinymacgz$invokeOnButton(handle, new MouseButtonInfo(glfwButton, modifiers), GLFW.GLFW_PRESS);
+            invoker.tinymacgz$invokeOnButton(handle, new MouseButtonInfo(glfwButton, modifiers), GLFW.GLFW_RELEASE);
+        } finally {
+            injectingClick = false;
         }
     }
 
