@@ -12,6 +12,7 @@ import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.PresetMacroManager;
 import net.minecraft.client.KeyboardHandler;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import org.lwjgl.glfw.GLFW;
 import org.spongepowered.asm.mixin.Mixin;
@@ -28,7 +29,8 @@ public class KeyboardHandlerMixin {
         Minecraft mc = Minecraft.getInstance();
 
         // Tangkap kombinasi tombol saat user sedang mengatur keybind di menu Preset Macro
-        if (mc.screen instanceof PresetMacroScreen presetScreen && presetScreen.isListeningForKeybind()) {
+        Screen currentScreen = mc.gui.screen();
+        if (currentScreen instanceof PresetMacroScreen presetScreen && presetScreen.isListeningForKeybind()) {
             if (action == GLFW.GLFW_PRESS) {
                 presetScreen.handleCapturedKey(keyEvent);
             }
@@ -36,17 +38,17 @@ public class KeyboardHandlerMixin {
             return;
         }
 
-        boolean inOwnScreen = mc.screen instanceof TinyMacGzScreen
-                || mc.screen instanceof AutoLoginScreen
-                || mc.screen instanceof ConfirmDeleteScreen
-                || mc.screen instanceof PresetMacroScreen
-                || mc.screen instanceof AutoTradeConfigScreen
-                || mc.screen instanceof AddTradePickerScreen
-                || mc.screen instanceof AutoFarmConfigScreen;
+        boolean inOwnScreen = currentScreen instanceof TinyMacGzScreen
+                || currentScreen instanceof AutoLoginScreen
+                || currentScreen instanceof ConfirmDeleteScreen
+                || currentScreen instanceof PresetMacroScreen
+                || currentScreen instanceof AutoTradeConfigScreen
+                || currentScreen instanceof AddTradePickerScreen
+                || currentScreen instanceof AutoFarmConfigScreen;
 
         if (!mgr.isReplayingInput() && mc.player != null && !inOwnScreen) {
             // Cek keybind kombinasi Preset Macro saat di dalam game (tanpa layar terbuka)
-            if (mc.screen == null && action == GLFW.GLFW_PRESS) {
+            if (currentScreen == null && action == GLFW.GLFW_PRESS) {
                 if (PresetMacroManager.getInstance().handleKeybindPress(mc, keyEvent)) {
                     ci.cancel();
                     return;

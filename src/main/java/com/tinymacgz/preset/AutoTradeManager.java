@@ -58,7 +58,7 @@ public class AutoTradeManager {
             return;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (!(mc.screen instanceof MerchantScreen)) {
+        if (!(mc.gui.screen() instanceof MerchantScreen)) {
             return;
         }
         this.semiOfferIndex = offerIndex;
@@ -90,7 +90,7 @@ public class AutoTradeManager {
             return;
         }
 
-        if (!(mc.screen instanceof MerchantScreen merchantScreen)) {
+        if (!(mc.gui.screen() instanceof MerchantScreen merchantScreen)) {
             resetScreenState();
             return;
         }

@@ -174,10 +174,10 @@ public class VillagerTradeCatalog {
         addRule("fisherman:pufferfish", "fisherman", "Pufferfish -> Emerald", Items.PUFFERFISH, Items.EMERALD);
 
         // 11. SHEPHERD
-        addRule("shepherd:white_wool", "shepherd", "White Wool -> Emerald", Items.WHITE_WOOL, Items.EMERALD);
-        addRule("shepherd:black_wool", "shepherd", "Black Wool -> Emerald", Items.BLACK_WOOL, Items.EMERALD);
-        addRule("shepherd:gray_wool", "shepherd", "Gray Wool -> Emerald", Items.GRAY_WOOL, Items.EMERALD);
-        addRule("shepherd:brown_wool", "shepherd", "Brown Wool -> Emerald", Items.BROWN_WOOL, Items.EMERALD);
+        addRule("shepherd:white_wool", "shepherd", "White Wool -> Emerald", Items.WOOL.white(), Items.EMERALD);
+        addRule("shepherd:black_wool", "shepherd", "Black Wool -> Emerald", Items.WOOL.black(), Items.EMERALD);
+        addRule("shepherd:gray_wool", "shepherd", "Gray Wool -> Emerald", Items.WOOL.gray(), Items.EMERALD);
+        addRule("shepherd:brown_wool", "shepherd", "Brown Wool -> Emerald", Items.WOOL.brown(), Items.EMERALD);
 
         // 12. MASON
         addRule("mason:clay", "mason", "Clay Ball -> Emerald", Items.CLAY_BALL, Items.EMERALD);

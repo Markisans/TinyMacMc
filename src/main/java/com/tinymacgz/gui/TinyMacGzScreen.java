@@ -226,7 +226,7 @@ public class TinyMacGzScreen extends Screen {
                 b -> {
                     applyTextFieldsToConfig();
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(new AutoLoginScreen(this));
+                        this.minecraft.gui.setScreen(new AutoLoginScreen(this));
                     }
                 }
         ).bounds(leftColX, y, leftColW, 20).build();
@@ -240,7 +240,7 @@ public class TinyMacGzScreen extends Screen {
                 b -> {
                     applyTextFieldsToConfig();
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(new PresetMacroScreen(this));
+                        this.minecraft.gui.setScreen(new PresetMacroScreen(this));
                     }
                 }
         ).bounds(leftColX, y, leftColW, 20).build();
@@ -369,7 +369,7 @@ public class TinyMacGzScreen extends Screen {
                     applyTextFieldsToConfig();
                     if (selectedFileName != null && this.minecraft != null) {
                         String target = selectedFileName;
-                        this.minecraft.setScreen(new ConfirmDeleteScreen(this, target, () -> {
+                        this.minecraft.gui.setScreen(new ConfirmDeleteScreen(this, target, () -> {
                             if (MacroStorage.deleteMacro(target)) {
                                 setFeedback("Dihapus: " + target, "", 0xFFFF6666);
                                 selectedFileName = null;
@@ -501,7 +501,7 @@ public class TinyMacGzScreen extends Screen {
     public void onClose() {
         applyTextFieldsToConfig();
         if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
+            this.minecraft.gui.setScreen(this.parent);
         }
     }
 }

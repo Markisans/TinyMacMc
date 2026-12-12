@@ -84,8 +84,8 @@ public class TinyMacGzClient implements ClientModInitializer {
             PresetMacroManager.getInstance().tick(client);
 
             while (OPEN_GUI_KEY.consumeClick()) {
-                if (client.screen == null) {
-                    client.setScreen(new TinyMacGzScreen(null));
+                if (client.gui.screen() == null) {
+                    client.gui.setScreen(new TinyMacGzScreen(null));
                 }
             }
 

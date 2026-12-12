@@ -134,7 +134,7 @@ public class AutoTradeConfigScreen extends Screen {
                 Component.literal("+"),
                 b -> {
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(new AddTradePickerScreen(this, selectedProfId));
+                        this.minecraft.gui.setScreen(new AddTradePickerScreen(this, selectedProfId));
                     }
                 }
         ).bounds(rightX + rightW - 22, ry, 22, 20).build());
@@ -189,7 +189,7 @@ public class AutoTradeConfigScreen extends Screen {
                 Component.literal("+ Tambah Trade"),
                 b -> {
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(new AddTradePickerScreen(this, selectedProfId));
+                        this.minecraft.gui.setScreen(new AddTradePickerScreen(this, selectedProfId));
                     }
                 }
         ).bounds(rightX + 30, bottomY, rightW - 60, 20).build());
@@ -297,7 +297,7 @@ public class AutoTradeConfigScreen extends Screen {
     public void onClose() {
         ModConfig.save();
         if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
+            this.minecraft.gui.setScreen(this.parent);
         }
     }
 }

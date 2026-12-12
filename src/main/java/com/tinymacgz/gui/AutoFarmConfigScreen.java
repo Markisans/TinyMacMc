@@ -88,7 +88,7 @@ public class AutoFarmConfigScreen extends Screen {
                 b -> {
                     saveFields();
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(null);
+                        this.minecraft.gui.setScreen(null);
                         AutoFarmManager.getInstance().startMotionCalibration(this.minecraft);
                     }
                 }
@@ -101,7 +101,7 @@ public class AutoFarmConfigScreen extends Screen {
                 b -> {
                     saveFields();
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(null);
+                        this.minecraft.gui.setScreen(null);
                         AutoFarmManager.getInstance().startRadiusTest(this.minecraft);
                     }
                 }
@@ -337,7 +337,7 @@ public class AutoFarmConfigScreen extends Screen {
     public void onClose() {
         saveFields();
         if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
+            this.minecraft.gui.setScreen(this.parent);
         }
     }
 }

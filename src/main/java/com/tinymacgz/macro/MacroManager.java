@@ -12,6 +12,7 @@ import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.network.chat.Component;
@@ -143,13 +144,14 @@ public class MacroManager {
     }
 
     private boolean isOwnScreen(Minecraft mc) {
-        return mc.screen instanceof TinyMacGzScreen
-                || mc.screen instanceof AutoLoginScreen
-                || mc.screen instanceof ConfirmDeleteScreen
-                || mc.screen instanceof PresetMacroScreen
-                || mc.screen instanceof AutoTradeConfigScreen
-                || mc.screen instanceof AddTradePickerScreen
-                || mc.screen instanceof AutoFarmConfigScreen;
+        Screen s = mc.gui.screen();
+        return s instanceof TinyMacGzScreen
+                || s instanceof AutoLoginScreen
+                || s instanceof ConfirmDeleteScreen
+                || s instanceof PresetMacroScreen
+                || s instanceof AutoTradeConfigScreen
+                || s instanceof AddTradePickerScreen
+                || s instanceof AutoFarmConfigScreen;
     }
 
     public void toggleRecording() {
@@ -210,7 +212,7 @@ public class MacroManager {
         }
 
         if (isOwnScreen(mc)) {
-            mc.setScreen(null);
+            mc.gui.setScreen(null);
         }
 
         this.playing = true;
@@ -278,7 +280,7 @@ public class MacroManager {
             return;
         }
 
-        if (mc.player == null || mc.level == null || mc.screen != null) {
+        if (mc.player == null || mc.level == null || mc.gui.screen() != null) {
             worldReadySinceMs = 0L;
             return;
         }
@@ -327,7 +329,7 @@ public class MacroManager {
         if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
-        boolean inGui = mc.screen != null && !mc.mouseHandler.isMouseGrabbed();
+        boolean inGui = mc.gui.screen() != null && !mc.mouseHandler.isMouseGrabbed();
 
         if (!hasLastMousePos) {
             lastMouseX = xpos;
@@ -364,7 +366,7 @@ public class MacroManager {
         if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
-        boolean inGui = mc.screen != null && !mc.mouseHandler.isMouseGrabbed();
+        boolean inGui = mc.gui.screen() != null && !mc.mouseHandler.isMouseGrabbed();
         double[] rel = toRelativeGuiPos(mc.getWindow(), mc.mouseHandler.xpos(), mc.mouseHandler.ypos());
 
         currentMacro.events.add(MacroEvent.mouseButton(elapsedMs, button, action, modifiers, inGui, rel[0], rel[1]));
@@ -376,7 +378,7 @@ public class MacroManager {
         if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
-        boolean inGui = mc.screen != null && !mc.mouseHandler.isMouseGrabbed();
+        boolean inGui = mc.gui.screen() != null && !mc.mouseHandler.isMouseGrabbed();
         currentMacro.events.add(MacroEvent.mouseScroll(elapsedMs, xOff, yOff, inGui));
     }
 
@@ -387,7 +389,7 @@ public class MacroManager {
         if (isOwnScreen(mc)) return;
 
         long elapsedMs = (System.nanoTime() - recordStartNs) / 1_000_000L;
-        boolean inGui = mc.screen != null;
+        boolean inGui = mc.gui.screen() != null;
         currentMacro.events.add(MacroEvent.key(elapsedMs, key, scancode, action, modifiers, inGui));
     }
 
@@ -477,7 +479,7 @@ public class MacroManager {
         try {
             switch (event.type) {
                 case MOUSE_MOVE_GUI -> {
-                    if (mc.screen != null && !mc.mouseHandler.isMouseGrabbed()) {
+                    if (mc.gui.screen() != null && !mc.mouseHandler.isMouseGrabbed()) {
                         double[] screenPos = fromRelativeGuiPos(window, event.x, event.y, false);
                         if (moveOsCursor) {
                             GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
@@ -493,7 +495,7 @@ public class MacroManager {
                     }
                 }
                 case MOUSE_BUTTON -> {
-                    if (event.inGui && mc.screen != null && !mc.mouseHandler.isMouseGrabbed()) {
+                    if (event.inGui && mc.gui.screen() != null && !mc.mouseHandler.isMouseGrabbed()) {
                         double[] screenPos = fromRelativeGuiPos(window, event.x, event.y, event.action == GLFW.GLFW_PRESS);
                         if (moveOsCursor) {
                             GLFW.glfwSetCursorPos(handle, screenPos[0], screenPos[1]);
@@ -596,8 +598,9 @@ public class MacroManager {
         double scrH = Math.max(1.0, window.getScreenHeight());
 
         Minecraft mc = Minecraft.getInstance();
-        double centerGuiX = (mc.screen != null) ? (mc.screen.width / 2.0) : (guiW / 2.0);
-        double centerGuiY = (mc.screen != null) ? (mc.screen.height / 2.0) : (guiH / 2.0);
+        Screen activeScreen = mc.gui.screen();
+        double centerGuiX = (activeScreen != null) ? (activeScreen.width / 2.0) : (guiW / 2.0);
+        double centerGuiY = (activeScreen != null) ? (activeScreen.height / 2.0) : (guiH / 2.0);
 
         double targetGuiX = centerGuiX + relGuiX + jitterX;
         double targetGuiY = centerGuiY + relGuiY + jitterY;

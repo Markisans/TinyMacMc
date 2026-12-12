@@ -37,7 +37,7 @@ public class ConfirmDeleteScreen extends Screen {
                 b -> {
                     onConfirm.run();
                     if (this.minecraft != null) {
-                        this.minecraft.setScreen(this.parent);
+                        this.minecraft.gui.setScreen(this.parent);
                     }
                 }
         ).bounds(boxLeft + 14, btnY, btnW, 20).build());
@@ -74,7 +74,7 @@ public class ConfirmDeleteScreen extends Screen {
     @Override
     public void onClose() {
         if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
+            this.minecraft.gui.setScreen(this.parent);
         }
     }
 }

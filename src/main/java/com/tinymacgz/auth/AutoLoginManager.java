@@ -74,7 +74,7 @@ public class AutoLoginManager {
             return;
         }
 
-        Screen screen = mc.screen;
+        Screen screen = mc.gui.screen();
         if (screen == null
                 || screen instanceof TinyMacGzScreen
                 || screen instanceof AutoLoginScreen

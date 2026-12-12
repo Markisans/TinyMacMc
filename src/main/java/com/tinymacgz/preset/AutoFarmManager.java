@@ -670,7 +670,7 @@ public class AutoFarmManager {
             return false;
         }
         Minecraft mc = Minecraft.getInstance();
-        if (mc == null || mc.player == null || mc.level == null || mc.screen != null) {
+        if (mc == null || mc.player == null || mc.level == null || mc.gui.screen() != null) {
             return false;
         }
         if (button != GLFW.GLFW_MOUSE_BUTTON_LEFT && button != GLFW.GLFW_MOUSE_BUTTON_RIGHT) {
@@ -711,7 +711,7 @@ public class AutoFarmManager {
      */
     private void tickGoldIngotSetupBackup(Minecraft mc, long now) {
         ModConfig cfg = ModConfig.get();
-        if (!cfg.presetAutoFarmSetupIngot || mc == null || mc.player == null || mc.level == null || mc.screen != null) {
+        if (!cfg.presetAutoFarmSetupIngot || mc == null || mc.player == null || mc.level == null || mc.gui.screen() != null) {
             prevAttackDown = false;
             prevUseDown = false;
             return;
@@ -1083,7 +1083,7 @@ public class AutoFarmManager {
 
         // Jalankan mode kalibrasi / tes radius terlebih dahulu jika aktif
         if (state == FarmState.CALIBRATING_MOTION) {
-            if (mc.screen != null) {
+            if (mc.gui.screen() != null) {
                 releaseKeys(mc, true, false);
                 return;
             }
@@ -1095,7 +1095,7 @@ public class AutoFarmManager {
             return;
         }
         if (state == FarmState.TESTING_RADIUS) {
-            if (mc.screen != null) {
+            if (mc.gui.screen() != null) {
                 releaseKeys(mc, true, false);
                 return;
             }
@@ -1117,7 +1117,7 @@ public class AutoFarmManager {
         }
 
         // D. Jeda aman saat buka GUI atau Auto Eat: simpan titik sweep terakhir agar tidak meluncur melewati tanaman!
-        if (mc.screen != null || pausedByEating) {
+        if (mc.gui.screen() != null || pausedByEating) {
             if (!wasPaused) {
                 wasPaused = true;
                 if (state == FarmState.SWEEP_STRIP
@@ -1133,7 +1133,7 @@ public class AutoFarmManager {
                     this.stripPauseCount++;
                 }
             }
-            releaseKeys(mc, true, pausedByEating && mc.screen == null);
+            releaseKeys(mc, true, pausedByEating && mc.gui.screen() == null);
             lastMovedMs = now;
             return;
         }

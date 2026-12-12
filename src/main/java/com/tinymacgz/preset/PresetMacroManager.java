@@ -146,7 +146,7 @@ public class PresetMacroManager {
         }
 
         // Mode FOOD: hanya makan saat tidak membuka layar GUI
-        if (mc.screen != null) {
+        if (mc.gui.screen() != null) {
             if (eatingFood) {
                 stopEatingFood(mc);
             }
@@ -210,7 +210,7 @@ public class PresetMacroManager {
     }
 
     private void tickAutoHold(Minecraft mc, ModConfig cfg) {
-        if (mc.screen != null) {
+        if (mc.gui.screen() != null) {
             releaseHoldButtons(mc);
             return;
         }
@@ -308,7 +308,7 @@ public class PresetMacroManager {
     }
 
     public boolean handleKeybindPress(Minecraft mc, KeyEvent keyEvent) {
-        if (mc == null || mc.player == null || mc.screen != null) {
+        if (mc == null || mc.player == null || mc.gui.screen() != null) {
             return false;
         }
 

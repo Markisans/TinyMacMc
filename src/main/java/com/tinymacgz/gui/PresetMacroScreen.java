@@ -392,7 +392,7 @@ public class PresetMacroScreen extends Screen {
                             saveCurrentFields();
                             listeningForKeybind = false;
                             if (this.minecraft != null) {
-                                this.minecraft.setScreen(new AutoTradeConfigScreen(this));
+                                this.minecraft.gui.setScreen(new AutoTradeConfigScreen(this));
                             }
                         }
                 ).bounds(rightX, ry, rightW, 20).build());
@@ -480,7 +480,7 @@ public class PresetMacroScreen extends Screen {
                             saveCurrentFields();
                             listeningForKeybind = false;
                             if (this.minecraft != null) {
-                                this.minecraft.setScreen(new AutoFarmConfigScreen(this));
+                                this.minecraft.gui.setScreen(new AutoFarmConfigScreen(this));
                             }
                         }
                 ).bounds(rightX, ry, rightW, 20).build());
@@ -803,7 +803,7 @@ public class PresetMacroScreen extends Screen {
         saveCurrentFields();
         listeningForKeybind = false;
         if (this.minecraft != null) {
-            this.minecraft.setScreen(this.parent);
+            this.minecraft.gui.setScreen(this.parent);
         }
     }
 }
