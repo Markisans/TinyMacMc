@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Random;
+import java.util.regex.Pattern;
 
 public class AutoLoginManager {
     private static final AutoLoginManager INSTANCE = new AutoLoginManager();
@@ -281,11 +282,11 @@ public class AutoLoginManager {
             }
         }
 
-        // 2. Contains match (exclude cancel/logout)
+        // 2. Whole-word match (agar "ok" tidak pernah salah cocok dengan "book" atau "token")
         for (String kw : LOGIN_KEYWORDS) {
             for (AbstractButton btn : buttons) {
                 String msg = btn.getMessage().getString().trim().toLowerCase(Locale.ROOT);
-                if (msg.contains(kw) && !isExcludedButton(msg)) {
+                if (containsWholePhrase(msg, kw) && !isExcludedButton(msg)) {
                     return btn;
                 }
             }
@@ -304,11 +305,19 @@ public class AutoLoginManager {
 
     private boolean isExcludedButton(String msgLower) {
         for (String bad : EXCLUDED_KEYWORDS) {
-            if (msgLower.contains(bad)) {
+            if (containsWholePhrase(msgLower, bad)) {
                 return true;
             }
         }
         return false;
+    }
+
+    private boolean containsWholePhrase(String textLower, String phraseLower) {
+        if (textLower == null || textLower.isEmpty() || phraseLower == null || phraseLower.isEmpty()) {
+            return false;
+        }
+        String regex = "(^|[^a-z0-9])" + Pattern.quote(phraseLower) + "($|[^a-z0-9])";
+        return Pattern.compile(regex).matcher(textLower).find();
     }
 
     private void collectWidgets(ContainerEventHandler container, List<EditBox> boxes, List<AbstractButton> buttons) {

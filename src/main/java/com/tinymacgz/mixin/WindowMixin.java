@@ -3,6 +3,7 @@ package com.tinymacgz.mixin;
 import com.mojang.blaze3d.platform.Window;
 import com.tinymacgz.auth.AutoLoginManager;
 import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.preset.AutoFarmManager;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -26,7 +27,8 @@ public class WindowMixin {
         MacroManager mgr = MacroManager.getInstance();
         return mgr.isPlaying()
                 || mgr.isReplayingInput()
-                || AutoLoginManager.getInstance().isInjectingInput();
+                || AutoLoginManager.getInstance().isInjectingInput()
+                || AutoFarmManager.getInstance().isRunning();
     }
 
     @Inject(method = "getScreenWidth", at = @At("RETURN"), cancellable = true)

@@ -120,7 +120,7 @@ public class ModConfig {
     public double presetAutoFarmFlyStopMargin = 0.85;
 
     // Parameter panen, tanam, smart sell & timing
-    public int presetAutoFarmConfigRev = 2;
+    public int presetAutoFarmConfigRev = 0;
     public int presetAutoFarmHarvestStep = 3;
     public int presetAutoFarmPlantStep = 5;
     public int presetAutoFarmPitch = 74;
@@ -154,8 +154,12 @@ public class ModConfig {
                 String json = Files.readString(file);
                 ModConfig loaded = GSON.fromJson(json, ModConfig.class);
                 if (loaded != null) {
+                    int revBefore = loaded.presetAutoFarmConfigRev;
                     INSTANCE = loaded;
                     INSTANCE.sanitize();
+                    if (revBefore < INSTANCE.presetAutoFarmConfigRev) {
+                        save();
+                    }
                 }
             } else {
                 save();
@@ -277,7 +281,7 @@ public class ModConfig {
         if (presetAutoFarmSprintSpeed < 1.0 || presetAutoFarmSprintSpeed > 35.0) presetAutoFarmSprintSpeed = 7.2;
         if (presetAutoFarmSprintStopMargin < 0.05 || presetAutoFarmSprintStopMargin > 3.0) presetAutoFarmSprintStopMargin = 0.28;
         if (presetAutoFarmFlySpeed < 2.0 || presetAutoFarmFlySpeed > 45.0) presetAutoFarmFlySpeed = 21.6;
-        if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 4.0) presetAutoFarmFlyStopMargin = 0.85;
+        if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 9.0) presetAutoFarmFlyStopMargin = 0.85;
         if (presetAutoFarmKey == 0) presetAutoFarmKey = -1;
     }
 

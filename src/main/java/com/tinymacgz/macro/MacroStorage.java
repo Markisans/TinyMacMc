@@ -19,10 +19,11 @@ public class MacroStorage {
         if (raw == null || raw.isBlank()) {
             return "macro_1";
         }
-        String cleaned = raw.trim().replaceAll("[^a-zA-Z0-9_\\- ]", "_");
-        if (cleaned.endsWith(".json")) {
-            cleaned = cleaned.substring(0, cleaned.length() - 5);
+        String trimmed = raw.trim();
+        if (trimmed.toLowerCase(java.util.Locale.ROOT).endsWith(".json")) {
+            trimmed = trimmed.substring(0, trimmed.length() - 5);
         }
+        String cleaned = trimmed.replaceAll("[^a-zA-Z0-9_\\- ]", "_");
         return cleaned.isBlank() ? "macro_1" : cleaned;
     }
 

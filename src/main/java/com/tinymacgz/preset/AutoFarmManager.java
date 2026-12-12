@@ -157,11 +157,14 @@ public class AutoFarmManager {
     // Smart sell state (anti-loop gagal jual + backoff)
     private long sellSentMs = 0L;
     private int sellEmptySlotsBefore = 0;
+    private int sellCropCountBefore = 0;
     private long lastSellCommandMs = 0L;
     private int consecutiveFailedSells = 0;
     private long sellBackoffUntilMs = 0L;
     private double sellHoldX = Double.NaN;
     private double sellHoldZ = Double.NaN;
+    private String pendingSellCommand = null;
+    private String lastAttemptedSellCommand = null;
     private FarmState stateAfterSell = FarmState.SWEEP_STRIP;
 
     // Progress & stuck failsafe
@@ -187,6 +190,7 @@ public class AutoFarmManager {
     private double calibBrakeStartZ = 0.0;
     private long calibStageStartMs = 0L;
     private double calibMeasuredSpeed = 0.0;
+    private double calibPeakSpeedBps = 0.0;
 
     // Optional CE radius auto-test state
     private RadiusStage radiusStage = RadiusStage.NONE;
@@ -662,6 +666,8 @@ public class AutoFarmManager {
         radiusStage = RadiusStage.NONE;
         consecutiveFailedSells = 0;
         sellBackoffUntilMs = 0L;
+        pendingSellCommand = null;
+        lastAttemptedSellCommand = null;
         earlyPlantTriggered = false;
         resumeHarvestStripIndex = -1;
         resumeHarvestSweepCoord = Double.NaN;
@@ -678,6 +684,8 @@ public class AutoFarmManager {
         radiusStage = RadiusStage.NONE;
         consecutiveFailedSells = 0;
         sellBackoffUntilMs = 0L;
+        pendingSellCommand = null;
+        lastAttemptedSellCommand = null;
         earlyPlantTriggered = false;
         resumeHarvestStripIndex = -1;
         resumeHarvestSweepCoord = Double.NaN;
@@ -723,6 +731,16 @@ public class AutoFarmManager {
 
     // ==================== MAIN CLIENT TICK ====================
     public void tick(Minecraft mc, boolean pausedByEating) {
+        try {
+            tickInternal(mc, pausedByEating);
+        } catch (Throwable t) {
+            System.err.println("[TinyMacGz] AutoFarm tick error: " + t);
+            t.printStackTrace();
+            stop(mc, "§c✦ Auto Farm error (" + t.getClass().getSimpleName() + ") — dihentikan aman!", true);
+        }
+    }
+
+    private void tickInternal(Minecraft mc, boolean pausedByEating) {
         long now = System.currentTimeMillis();
         tickBellAlarm(mc, now);
 
@@ -914,6 +932,8 @@ public class AutoFarmManager {
         this.earlyPlantCountInSector = 0;
         this.consecutiveFailedSells = 0;
         this.sellBackoffUntilMs = 0L;
+        this.pendingSellCommand = null;
+        this.lastAttemptedSellCommand = null;
         this.lastHarvestPulseMs = 0L;
         this.lastHarvestPulsePos = null;
         this.lastPlantPulseMs = 0L;
@@ -979,6 +999,18 @@ public class AutoFarmManager {
         this.moveStateStartMs = now;
         startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_START_CORNER, now);
 
+        boolean queuedPreSell = false;
+        // Jika saat mulai panen tas sudah penuh / hampir penuh dengan hasil panen, JUAL DULU sebelum mulai panen!
+        if (this.phase == Phase.HARVEST) {
+            int emptyNow = countEmptySlots(mc.player.getInventory());
+            if (emptyNow <= cfg.presetAutoFarmSafeEmptySlots) {
+                String preSellCmd = pickBestSellCommandForInventory(mc, cfg);
+                if (preSellCmd != null) {
+                    queuedPreSell = queueSmartSell(mc, preSellCmd, emptyNow, now, FarmState.ROTATE_SMOOTH, true);
+                }
+            }
+        }
+
         String modeDesc = switch (cfg.presetAutoFarmCycleMode) {
             case "PLANT" -> "Tanam";
             case "HARVEST" -> "Panen";
@@ -986,6 +1018,7 @@ public class AutoFarmManager {
         };
         String extra = "";
         if (skippedStrips > 0) extra += " [Skip " + skippedStrips + " strip muda]";
+        if (queuedPreSell) extra += " [Jual dulu]";
         String shiftAx = sweepAlongX ? "Z" : "X";
         int activeStep = (this.phase == Phase.PLANT) ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
         notifyFarm(mc,
@@ -1223,6 +1256,9 @@ public class AutoFarmManager {
             startEdge = sectorPlantedUpToShift;
         }
         double endEdge = sec.endShift();
+        if (Math.abs(endEdge - startEdge) < 0.5) {
+            return new ArrayList<>();
+        }
 
         // Di siklus FULL fase TANAM, sapu balik dari endEdge ke startEdge agar dekat dari posisi akhir panen
         if (targetPhase == Phase.PLANT && "FULL".equals(cfg.presetAutoFarmCycleMode)) {
@@ -1385,7 +1421,8 @@ public class AutoFarmManager {
         double velRight = vel.x * rightX + vel.z * rightZ;
 
         boolean isFlying = mc.player.getAbilities().flying;
-        double brakeTicks = isFlying ? 4.8 : 1.25;
+        double brakeTicks = getCalibratedBrakeTicks(mc, cfg);
+        double sprintLead = getCalibratedSprintLead(mc, cfg);
 
         boolean arrived = (Math.abs(errFwd) <= 0.20 && Math.abs(errRight) <= 0.15
                 && Math.abs(velFwd) <= 0.11 && Math.abs(velRight) <= 0.11)
@@ -1411,11 +1448,11 @@ public class AutoFarmManager {
         mc.options.keyRight.setDown(predRight > 0.08);
         mc.options.keyLeft.setDown(predRight < -0.08);
 
-        // Aktifkan Sprint-Fly saat terbang maupun Sprint saat lari untuk navigasi jarak jauh yang cepat!
+        // Aktifkan Sprint-Fly saat terbang, maupun Sprint saat mode SPRINT atau fallback dari FLY (tidak pakai /fly)!
         boolean allowSprint = pressUp
                 && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                 && Math.abs(errRight) < 1.2
-                && (isFlying ? (predFwd > 3.2) : ("SPRINT".equals(cfg.presetAutoFarmMoveMode) && predFwd > 1.8));
+                && predFwd > sprintLead;
         mc.options.keySprint.setDown(allowSprint);
         if (allowSprint) {
             mc.player.setSprinting(true);
@@ -1483,6 +1520,10 @@ public class AutoFarmManager {
             edgeTargetX = this.targetX;
             edgeTargetZ = this.targetZ;
         } else {
+            if (stripCenters.isEmpty() || currentStripIndex < 0 || currentStripIndex >= stripCenters.size()) {
+                onStripCompleted(mc, cfg, now);
+                return;
+            }
             double edgeSweep = getStripEdgeCoord(currentSweepDir, false);
             double desiredShift = stripCenters.get(currentStripIndex);
             edgeTargetX = sweepAlongX ? edgeSweep : desiredShift;
@@ -1501,7 +1542,7 @@ public class AutoFarmManager {
 
         Vec3 vel = mc.player.getDeltaMovement();
         boolean isFlying = mc.player.getAbilities().flying;
-        double brake = isFlying ? 4.0 : 1.1;
+        double brake = getCalibratedBrakeTicks(mc, cfg) * 0.85;
         double predFwd = errFwd - (vel.x * fwdX + vel.z * fwdZ) * brake;
         double predRight = errRight - (vel.x * rightX + vel.z * rightZ) * brake;
 
@@ -1514,12 +1555,21 @@ public class AutoFarmManager {
         applySafeCropClickKeys(mc, cfg, isFlying, now);
         keysControlled = true;
 
-        // Panen instant-break cukup 3 tick (150ms) — tidak tertahan oleh Replanter I; Tanam 5 tick (250ms) utk cooldown klik kanan
+        // Panen instant-break cukup 3 tick (150ms); Tanam wajib tunggu Shift aktif (guard 550ms anti-double-tap) dulu!
         boolean closeToEdge = Math.abs(errFwd) <= 0.38 && Math.abs(errRight) <= 0.25;
-        edgeClickTicks++;
+        boolean plantSneakSynced = (phase != Phase.PLANT) || (mc.options.keyShift.isDown() && mc.player.isShiftKeyDown());
+        if (plantSneakSynced || edgeClickTicks >= 16) {
+            edgeClickTicks++;
+        } else {
+            // Masih menunggu Space+Shift siap setelah lepas tombol -> tahan diam di tepi tanpa maju dulu
+            edgeClickTicks = Math.min(edgeClickTicks, 15);
+            if ((now - lastMovedMs) > 900L) {
+                edgeClickTicks = 16;
+            }
+        }
         int neededTicks = (phase == Phase.HARVEST) ? 3 : 5;
-        int maxTicks = (phase == Phase.HARVEST) ? 8 : 11;
-        boolean minDone = (closeToEdge && edgeClickTicks >= neededTicks) || edgeClickTicks >= maxTicks;
+        int maxTicks = (phase == Phase.HARVEST) ? 8 : 22;
+        boolean minDone = (closeToEdge && plantSneakSynced && edgeClickTicks >= neededTicks) || edgeClickTicks >= maxTicks;
 
         if (minDone) {
             edgeClickTicks = 0;
@@ -1547,6 +1597,11 @@ public class AutoFarmManager {
             }
         }
 
+        if (stripCenters.isEmpty() || currentStripIndex < 0 || currentStripIndex >= stripCenters.size()) {
+            onStripCompleted(mc, cfg, now);
+            return;
+        }
+
         double desiredShift = stripCenters.get(currentStripIndex);
         double endSweep = getStripEdgeCoord(currentSweepDir, false);
         if (phase == Phase.PLANT && !Double.isNaN(partialPlantSweepBound)) {
@@ -1567,7 +1622,8 @@ public class AutoFarmManager {
         boolean isFlying = mc.player.getAbilities().flying;
         Vec3 vel = mc.player.getDeltaMovement();
         double velSweep = (sweepAlongX ? vel.x : vel.z) * currentSweepDir;
-        double brakeTicks = isFlying ? 4.8 : 1.15;
+        double brakeTicks = getCalibratedBrakeTicks(mc, cfg);
+        double sprintLead = getCalibratedSprintLead(mc, cfg);
         double predRemaining = remainingSweep - velSweep * brakeTicks;
 
         // Masuk END_EDGE_CLICK hanya ketika sudah benar-benar dekat blok ujung & kecepatan sudah teredam
@@ -1596,41 +1652,49 @@ public class AutoFarmManager {
         double latDz = sweepAlongX ? (desiredShift - curShift) : 0.0;
         double errRight = latDx * rightX + latDz * rightZ;
         double velRight = vel.x * rightX + vel.z * rightZ;
-        double predRight = errRight - velRight * (isFlying ? 4.0 : 1.0);
+        double predRight = errRight - velRight * (brakeTicks * 0.82);
 
         boolean pressUp = predRemaining > 0.12;
 
-        // FULL SPRINT-FLY saat Panen (21.6 b/s, 2x lebih cepat!) & saat Tanam step>=5;
-        // Untuk Tanam 3x3 tetap pakai kecepatan fly standar (10.8 b/s) karena klik kanan MC cooldown 4 tick (anti bolong!)
+        // FULL SPRINT-FLY saat Panen & saat Tanam step>=5; fallback saat /fly OFF otomatis memakai Sprint (Lari)!
         boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
         boolean shouldSprint;
         if (isFlying) {
-            // Saat window fokus: real click pulse bebas destroyDelay -> FULL Sprint-Fly aman untuk 3x3 maupun 5x5!
-            // Saat window tidak fokus (unfocused AFK): jika step<=3 pakai fly normal agar hold-click tidak bolong.
             boolean canSprintPhase = (phase == Phase.HARVEST)
                     ? (mouseGrabbed || cfg.presetAutoFarmHarvestStep >= 5)
                     : (cfg.presetAutoFarmPlantStep >= 5);
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
-                    && predRemaining > 2.5;
+                    && predRemaining > sprintLead;
         } else {
             shouldSprint = pressUp
-                    && "SPRINT".equals(cfg.presetAutoFarmMoveMode)
+                    && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && phase == Phase.HARVEST
-                    && predRemaining > 1.5;
+                    && predRemaining > sprintLead;
+        }
+
+        // Jalankan kontrol ketinggian & klik dulu agar status Shift/Space terbaru langsung diketahui
+        applySafeCropClickKeys(mc, cfg, isFlying, now);
+
+        // Khusus fase TANAM sambil /fly: jika Shift belum siap (sedang tunggu guard 550ms atau sedang naik),
+        // tahan maju sejenak supaya tidak pernah terbang melewati farmland kosong tanpa menanam!
+        boolean holdForPlantShift = (phase == Phase.PLANT && isFlying
+                && (!mc.options.keyShift.isDown() || !mc.player.isShiftKeyDown()));
+        if (holdForPlantShift) {
+            pressUp = false;
+            shouldSprint = false;
         }
 
         // Pengereman halus menjelang ujung strip supaya berhenti pas di blok terakhir tanpa kebablasan
         mc.options.keyUp.setDown(pressUp);
-        mc.options.keyDown.setDown(predRemaining < -0.15);
+        mc.options.keyDown.setDown(!holdForPlantShift && predRemaining < -0.15);
         mc.options.keyRight.setDown(predRight > 0.09);
         mc.options.keyLeft.setDown(predRight < -0.09);
         mc.options.keySprint.setDown(shouldSprint);
         if (shouldSprint) {
             mc.player.setSprinting(true);
         }
-        applySafeCropClickKeys(mc, cfg, isFlying, now);
         keysControlled = true;
 
         // Perbarui deteksi jenis crop & ukur rata-rata hasil drop asli (Fortune III / CE) secara live
@@ -1742,10 +1806,28 @@ public class AutoFarmManager {
                     0xFF44FF66, 4000L);
 
             startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+
+            // Jika setelah tanam tas masih penuh:
+            // - Jual otomatis jika sisa panen masih cukup mengganti bibit, ATAU tas kritis (<= 1 slot kosong)!
+            int emptyAfterEarly = countEmptySlots(mc.player.getInventory());
+            if (emptyAfterEarly <= cfg.presetAutoFarmSafeEmptySlots) {
+                int dynNeed = computeDynamicSectorSeedNeeded(cfg);
+                int estRem = estimateRemainingSeeds(mc, cfg);
+                int offBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
+                boolean safeSellNow = (estRem + offBackup) >= dynNeed;
+                if (safeSellNow || emptyAfterEarly <= 1) {
+                    String sellCmd = pickBestSellCommandForInventory(mc, cfg);
+                    if (sellCmd != null) {
+                        notifyFarm(mc, "§e✦ Tas penuh setelah tanam — jual dulu sebelum lanjut panen!", 0xFFFFCC44, 3500L);
+                        queueSmartSell(mc, sellCmd, emptyAfterEarly, now, FarmState.ROTATE_SMOOTH, true);
+                    }
+                }
+            }
             return;
         }
 
         // Lanjut ke sektor berikutnya (lewati sektor yang seluruh stripnya sudah dipanen/masih muda!)
+        Phase finishedPhase = this.phase;
         while (++currentSectorIndex < sectors.size()) {
             this.earlyPlantCountInSector = 0;
             this.earlyPlantTriggered = false;
@@ -1783,6 +1865,16 @@ public class AutoFarmManager {
                     0xFF44FF66, 3500L);
 
             startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+
+            // Sektor sebelumnya SUDAH SELESAI DITANAM -> JUAL DULU semua sisa hasil panen di tas sebelum panen sektor baru!
+            if (this.phase == Phase.HARVEST && (finishedPhase == Phase.PLANT || countEmptySlots(mc.player.getInventory()) <= cfg.presetAutoFarmSafeEmptySlots)) {
+                int emptyNow = countEmptySlots(mc.player.getInventory());
+                String sellCmd = pickBestSellCommandForInventory(mc, cfg);
+                if (sellCmd != null) {
+                    notifyFarm(mc, "§e✦ Jual sisa panen dulu sebelum lanjut Sektor " + (currentSectorIndex + 1) + "!", 0xFFFFCC44, 3500L);
+                    queueSmartSell(mc, sellCmd, emptyNow, now, FarmState.ROTATE_SMOOTH, true);
+                }
+            }
             return;
         }
 
@@ -1791,6 +1883,30 @@ public class AutoFarmManager {
     }
 
     // ==================== SMART SELL + SEED RETENTION ====================
+    /**
+     * Memilih command jual paling tepat untuk isi tas saat ini (mengembalikan null jika tidak ada item panen di tas).
+     */
+    private String pickBestSellCommandForInventory(Minecraft mc, ModConfig cfg) {
+        if (mc == null || mc.player == null) return null;
+        Inventory inv = mc.player.getInventory();
+        if (activeCrop.separateSeed) {
+            if (countItemInventoryAndHotbar(inv, activeCrop.cropItem) > 0) {
+                return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+            }
+            if (countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
+                return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
+            }
+        } else {
+            if (countItemInventoryAndHotbar(inv, activeCrop.cropItem) > 0) {
+                return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+            }
+        }
+        if (hasAnySellableFarmItem(inv)) {
+            return cfg.presetAutoFarmSellCommand;
+        }
+        return null;
+    }
+
     private boolean handleSmartSellCheck(Minecraft mc, ModConfig cfg, long now) {
         Inventory inv = mc.player.getInventory();
         int emptySlots = countEmptySlots(inv);
@@ -1800,17 +1916,11 @@ public class AutoFarmManager {
             return false;
         }
 
-        // Mode HARVEST saja: gunakan command jual penuh jika ada hasil panen
+        // Mode HARVEST saja: langsung jual otomatis begitu slot kosong <= safeSlots (tanpa wajib nyalakan Auto Sell terpisah!)
         if ("HARVEST".equals(cfg.presetAutoFarmCycleMode)) {
-            if (!cfg.presetAutoSellEnabled) {
-                if (emptySlots == 0) {
-                    stop(mc, "§e✦ Auto Farm berhenti: Inventory penuh (Auto Sell OFF)!", true);
-                    return true;
-                }
-                return false;
-            }
-            if (hasAnySellableFarmItem(inv)) {
-                return triggerSmartSell(mc, cfg.presetAutoFarmSellCommand, emptySlots, now);
+            String cmd = pickBestSellCommandForInventory(mc, cfg);
+            if (cmd != null) {
+                return triggerSmartSell(mc, cmd, emptySlots, now);
             }
             if (emptySlots == 0) {
                 stop(mc, "§e✦ Auto Farm berhenti: Tas penuh oleh item non-farm!", true);
@@ -1821,19 +1931,30 @@ public class AutoFarmManager {
 
         // Mode FULL (Panen + Jual + Sisa Bibit + Tanam):
         if (activeCrop.separateSeed) {
+            // Pengaman keras: untuk Wheat/Beetroot, command kustom tanpa {item} akan ikut menjual seeds!
+            if (!isSellCommandItemSafe(cfg.presetAutoFarmSellCommand)) {
+                if (emptySlots == 0) {
+                    stop(mc, "§c✦ Auto Farm berhenti: Tambahkan {item} di Sell Command agar bibit tidak ikut terjual!", true);
+                    return true;
+                }
+                return false;
+            }
             // Wheat / Beetroot: jual hasil panen utama dulu (/sellall inventory wheat atau beetroot)
             int mainCropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
             if (mainCropCount > 0) {
                 String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
-            // Jika tas masih penuh oleh kelebihan seed (misal wheat_seeds/beetroot_seeds > kebutuhan)
+            // Jika tas masih penuh oleh kelebihan seed (wheat_seeds / beetroot_seeds)
             int seedCount = countItemInventoryAndHotbar(inv, activeCrop.seedItem);
             int remainingStrips = Math.max(0, stripCenters.size() - currentStripIndex);
             boolean canRegenerateSeeds = estimateRemainingSeeds(remainingStrips) >= sectorSeedNeeded;
-            if (seedCount > 0 && canRegenerateSeeds) {
+            if (seedCount > 0 && (canRegenerateSeeds || emptySlots <= 1)) {
                 String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
                 return triggerSmartSell(mc, cmd, emptySlots, now);
+            }
+            if (emptySlots <= 1 && hasAnySellableFarmItem(inv)) {
+                return triggerSmartSell(mc, cfg.presetAutoFarmSellCommand, emptySlots, now);
             }
         } else {
             // Carrot / Potato / Nether Wart (crop == seed):
@@ -1842,8 +1963,7 @@ public class AutoFarmManager {
             int estFutureYield = estimateRemainingSeeds(mc, cfg);
             int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
 
-            // Kunci Bibit dinamis: hanya kunci jual jika sisa blok yang belum dipanen di sektor ini
-            // TIDAK cukup menghasilkan bibit untuk sisa area sektor yang BELUM ditanam!
+            // Kunci Bibit dinamis: selama sisa panen sektor cukup menghasilkan bibit, langsung jual begitu <= safeSlots!
             boolean safeToSellAll = (estFutureYield + offhandBackup) >= dynamicSeedNeeded;
 
             if (cropCount > 0 && safeToSellAll) {
@@ -1851,29 +1971,35 @@ public class AutoFarmManager {
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
 
-            // Jika sudah fase Kunci Bibit dan tas benar-benar hampir penuh (0-1 slot kosong):
-            // HANYA lakukan tanam awal jika benar-benar ada pita BARU di belakang yang BELUM ditanam & berisi farmland kosong!
-            if (emptySlots <= 1 && !safeToSellAll && cropCount >= 64) {
+            // Jika sudah masuk fase Kunci Bibit dan tas benar-benar hampir penuh (0-1 slot kosong):
+            if (emptySlots <= 1 && !safeToSellAll) {
+                if (sectors.isEmpty() || currentSectorIndex < 0 || currentSectorIndex >= sectors.size() || stripCenters.isEmpty()) {
+                    if (cropCount > 0) {
+                        String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+                        return triggerSmartSell(mc, cmd, emptySlots, now);
+                    }
+                    return false;
+                }
                 SectorRange sec = sectors.get(currentSectorIndex);
                 double fromShift = Double.isNaN(sectorPlantedUpToShift) ? sec.startShift() : sectorPlantedUpToShift;
-                double curStripCenter = stripCenters.get(Math.min(currentStripIndex, stripCenters.size() - 1));
+                int safeIdx = Math.max(0, Math.min(currentStripIndex, stripCenters.size() - 1));
+                double curStripCenter = stripCenters.get(safeIdx);
                 double halfH = cfg.presetAutoFarmHarvestStep / 2.0;
 
-                if (currentStripIndex > 0) {
+                // Opsi 1: Jika ada pita BARU di belakang yang belum ditanam & punya farmland kosong, tanam dulu utk kosongkan tas
+                if (cropCount >= 64 && currentStripIndex > 0) {
                     double completedBoundary = curStripCenter - (shiftDirection * halfH);
                     double newUnplantedWidth = (completedBoundary - fromShift) * shiftDirection;
 
                     if (newUnplantedWidth >= 2.5) {
                         int actualEmptyInBand = countEmptyFarmlandInBand(mc, fromShift, completedBoundary);
                         if (actualEmptyInBand >= 24 || actualEmptyInBand < 0) {
-                            // Benar-benar ada farmland kosong di pita BARU [fromShift .. completedBoundary] -> tanam pita ini saja!
                             double curSweepPos = sweepAlongX ? mc.player.getX() : mc.player.getZ();
                             this.resumeHarvestStripIndex = currentStripIndex;
                             this.resumeHarvestSweepDir = currentSweepDir;
                             this.resumeHarvestSweepCoord = curSweepPos;
                             this.earlyPlantTriggered = true;
                             this.earlyPlantCountInSector++;
-                            // Langsung majukan batas tertanam agar pita ini MUSTAHIL ditanam 2x!
                             this.sectorPlantedUpToShift = completedBoundary;
                             this.partialPlantSweepBound = Double.NaN;
 
@@ -1894,7 +2020,6 @@ public class AutoFarmManager {
                                 startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
                                 return true;
                             } else {
-                                // Ternyata semua strip di pita itu sudah tertanam -> langsung balik ke panen & cek jual ulang!
                                 this.earlyPlantTriggered = false;
                                 this.resumeHarvestStripIndex = -1;
                                 this.phase = Phase.HARVEST;
@@ -1902,7 +2027,7 @@ public class AutoFarmManager {
                                 this.currentStripIndex = Math.min(currentStripIndex, Math.max(0, stripCenters.size() - 1));
                             }
                         } else {
-                            // Pita belakang ternyata SUDAH ADA WORTEL (<24 blok kosong) -> jangan pernah balik tanam ke sana!
+                            // Pita belakang sudah ada wortel -> majukan batas tertanam & cek ulang apakah sudah aman jual!
                             this.sectorPlantedUpToShift = completedBoundary;
                             int refreshedNeed = computeDynamicSectorSeedNeeded(cfg);
                             if (cropCount > 0 && (estFutureYield + offhandBackup) >= refreshedNeed) {
@@ -1913,20 +2038,37 @@ public class AutoFarmManager {
                     }
                 }
 
-                // Jika tidak ada pita kosong baru di belakang dan tas sudah 0 slot kosong:
-                // cek jumlah farmland kosong aktual di seluruh sektor — jika sedikit, jual bersih; kalau tidak, stop aman (anti-loop!)
-                if (emptySlots == 0) {
-                    int totalEmptyInSector = countEmptyFarmlandInBand(mc, fromShift, sec.endShift());
-                    if (cropCount > 0 && totalEmptyInSector >= 0 && (estFutureYield + offhandBackup) >= totalEmptyInSector) {
-                        String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
-                        return triggerSmartSell(mc, cmd, emptySlots, now);
+                // Opsi 2: Jika di strip terakhir sektor ini dan bibit di tas sudah penuh (>= kebutuhan kosong sektor),
+                // prioritaskan langsung masuk TANAM daripada menjual bibit yang sedang dibutuhkan!
+                boolean onLastStrip = (currentStripIndex >= stripCenters.size() - 1);
+                double curSweepPos = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                double endSweep = getStripEdgeCoord(currentSweepDir, false);
+                double remToEnd = (endSweep - curSweepPos) * currentSweepDir;
+                if (onLastStrip && cropCount >= 64) {
+                    int emptyInSector = countEmptyFarmlandInBand(mc, fromShift, sec.endShift());
+                    boolean closeEnoughToFinish = (remToEnd <= 14.0)
+                            || (remToEnd <= 32.0 && emptyInSector >= 20 && cropCount >= emptyInSector);
+                    if (closeEnoughToFinish && (emptyInSector >= 20 || emptyInSector < 0)) {
+                        onStripCompleted(mc, cfg, now);
+                        return true;
                     }
+                }
+
+                // Opsi 3 (ANTI-STOP): Jika tidak ada pita kosong yg bisa ditanam dulu dan tas penuh hasil panen,
+                // jual dulu agar slot terbuka dan panen tidak berhenti (cadangan bibit di Offhand tetap aman!).
+                if (cropCount > 0) {
+                    String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+                    return triggerSmartSell(mc, cmd, emptySlots, now);
+                }
+                if (hasAnySellableFarmItem(inv)) {
+                    return triggerSmartSell(mc, cfg.presetAutoFarmSellCommand, emptySlots, now);
                 }
             }
         }
 
+        // Hanya berhenti jika tas benar-benar 0 slot kosong DAN tidak ada 1 pun item farm yang bisa dijual
         if (emptySlots == 0) {
-            stop(mc, "§e✦ Auto Farm berhenti: Inventory penuh (anti-buang item)!", true);
+            stop(mc, "§e✦ Auto Farm berhenti: Tas penuh oleh item non-farm!", true);
             return true;
         }
         return false;
@@ -2017,15 +2159,26 @@ public class AutoFarmManager {
     }
 
     private boolean triggerSmartSell(Minecraft mc, String rawCmd, int emptySlotsBefore, long now) {
+        return queueSmartSell(mc, rawCmd, emptySlotsBefore, now, this.state, false);
+    }
+
+    /**
+     * Mengirim perintah jual secara aman (mendukung antrean bila sedang dalam cooldown 1.5s agar jual TIDAK pernah terlewati
+     * saat transisi dari Tanam -> lanjut Panen atau saat pindah sektor!).
+     */
+    private boolean queueSmartSell(
+            Minecraft mc,
+            String rawCmd,
+            int emptySlotsBefore,
+            long now,
+            FarmState nextStateAfterSell,
+            boolean holdCurrentPos
+    ) {
         if (consecutiveFailedSells >= 3) {
             stop(mc, "§c✦ Auto Farm berhenti: Jual gagal 3x berturut-turut (cek command jual / cooldown)!", true);
             return true;
         }
-        if (now < sellBackoffUntilMs || now - lastSellCommandMs < 1500L) {
-            releaseKeys(mc);
-            return true;
-        }
-        if (mc.player == null || mc.player.connection == null) {
+        if (mc == null || mc.player == null || mc.player.connection == null || rawCmd == null) {
             return false;
         }
         String cmd = rawCmd.trim();
@@ -2036,20 +2189,35 @@ public class AutoFarmManager {
             return false;
         }
 
-        // Simpan titik exact sebelum jual agar inersia Sprint-Fly tidak meluncur melewati tanaman yang belum dipanen!
-        double holdShift = (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size())
-                ? stripCenters.get(currentStripIndex)
-                : (sweepAlongX ? mc.player.getZ() : mc.player.getX());
-        double holdSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
-        this.sellHoldX = sweepAlongX ? holdSweep : holdShift;
-        this.sellHoldZ = sweepAlongX ? holdShift : holdSweep;
+        if (holdCurrentPos) {
+            this.sellHoldX = mc.player.getX();
+            this.sellHoldZ = mc.player.getZ();
+        } else {
+            // Simpan titik exact sebelum jual agar inersia Sprint-Fly tidak meluncur melewati tanaman yang belum dipanen!
+            double holdShift = (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size())
+                    ? stripCenters.get(currentStripIndex)
+                    : (sweepAlongX ? mc.player.getZ() : mc.player.getX());
+            double holdSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+            this.sellHoldX = sweepAlongX ? holdSweep : holdShift;
+            this.sellHoldZ = sweepAlongX ? holdShift : holdSweep;
+        }
 
         releaseKeys(mc, true, false);
-        mc.player.connection.sendCommand(cmd);
-        this.lastSellCommandMs = now;
-        this.sellSentMs = now;
         this.sellEmptySlotsBefore = emptySlotsBefore;
-        this.stateAfterSell = this.state;
+        this.sellCropCountBefore = countAllFarmItemsInventory(mc.player.getInventory());
+        this.lastAttemptedSellCommand = cmd;
+        this.stateAfterSell = nextStateAfterSell;
+
+        if (now < sellBackoffUntilMs || now - lastSellCommandMs < 1500L) {
+            // Tahan posisi di WAIT_SELL_SETTLE sampai cooldown selesai, lalu langsung kirim command jual!
+            this.pendingSellCommand = cmd;
+            this.sellSentMs = 0L;
+        } else {
+            this.pendingSellCommand = null;
+            mc.player.connection.sendCommand(cmd);
+            this.lastSellCommandMs = now;
+            this.sellSentMs = now;
+        }
         this.state = FarmState.WAIT_SELL_SETTLE;
         return true;
     }
@@ -2075,7 +2243,7 @@ public class AutoFarmManager {
             double errFwd = dx * fwdX + dz * fwdZ;
             double errRight = dx * rightX + dz * rightZ;
             Vec3 vel = mc.player.getDeltaMovement();
-            double brake = mc.player.getAbilities().flying ? 4.5 : 1.1;
+            double brake = getCalibratedBrakeTicks(mc, cfg) * 0.92;
             double predFwd = errFwd - (vel.x * fwdX + vel.z * fwdZ) * brake;
             double predRight = errRight - (vel.x * rightX + vel.z * rightZ) * brake;
 
@@ -2089,15 +2257,37 @@ public class AutoFarmManager {
         }
         applyFlyAltitudeControl(mc, cfg, false, now);
 
+        // Jika command jual sedang antre cooldown 1.5s / backoff, kirim begitu waktunya tiba!
+        if (pendingSellCommand != null) {
+            if (now >= sellBackoffUntilMs && (now - lastSellCommandMs) >= 1500L) {
+                if (mc.player.connection != null) {
+                    this.sellEmptySlotsBefore = countEmptySlots(mc.player.getInventory());
+                    this.sellCropCountBefore = countAllFarmItemsInventory(mc.player.getInventory());
+                    this.lastAttemptedSellCommand = pendingSellCommand;
+                    mc.player.connection.sendCommand(pendingSellCommand);
+                    this.lastSellCommandMs = now;
+                    this.sellSentMs = now;
+                    this.pendingSellCommand = null;
+                }
+            }
+            return;
+        }
+
         int emptyNow = countEmptySlots(mc.player.getInventory());
-        if (emptyNow > sellEmptySlotsBefore) {
-            // Penjualan berhasil masuk & slot kosong bertambah -> reset counter gagal & lanjut panen!
+        int cropCountNow = countAllFarmItemsInventory(mc.player.getInventory());
+        // Berhasil jika slot kosong bertambah ATAU total item hasil panen di tas berkurang
+        if (emptyNow > sellEmptySlotsBefore || cropCountNow < sellCropCountBefore) {
             this.consecutiveFailedSells = 0;
             this.sellBackoffUntilMs = 0L;
             this.sellHoldX = Double.NaN;
             this.sellHoldZ = Double.NaN;
             this.lastObservedCropInvCount = countItemInventoryAndHotbar(mc.player.getInventory(), this.activeCrop.cropItem);
             this.lastYieldTrackSweep = Double.NaN;
+            if (stateAfterSell == FarmState.ROTATE_SMOOTH) {
+                this.rotStartYaw = mc.player.getYRot();
+                this.rotStartPitch = mc.player.getXRot();
+                this.rotStartMs = now;
+            }
             this.state = stateAfterSell;
             this.lastMoveCheckX = mc.player.getX();
             this.lastMoveCheckZ = mc.player.getZ();
@@ -2107,17 +2297,29 @@ public class AutoFarmManager {
 
         if (now - sellSentMs > 2200L) {
             this.consecutiveFailedSells++;
-            if (emptyNow == 0 || this.consecutiveFailedSells >= 3) {
-                stop(mc, "§c✦ Auto Farm berhenti: Jual gagal " + consecutiveFailedSells
-                        + "x (cek command jual, cooldown server, atau item non-farm)!", true);
+            if (this.consecutiveFailedSells >= 3) {
+                stop(mc, "§c✦ Auto Farm berhenti: Jual gagal 3x berturut-turut (cek command jual / cooldown server)!", true);
+                return;
+            }
+
+            // Backoff bertahap (2s lalu 4s) — jika tas 0 slot kosong, TETAP tunggu & retry di sini (jangan stop di percobaan 1/3!)
+            long backoffMs = 2000L * this.consecutiveFailedSells;
+            this.sellBackoffUntilMs = now + backoffMs;
+            notifyFarm(mc,
+                    "§e✦ Jual kena cooldown/gagal (" + consecutiveFailedSells + "/3), coba lagi dalam "
+                            + (backoffMs / 1000L) + " detik...",
+                    0xFFFFAA44, 3500L);
+
+            if (emptyNow == 0 && lastAttemptedSellCommand != null) {
+                // Tas penuh total: tahan posisi & antrekan ulang command jual sampai cooldown selesai!
+                this.pendingSellCommand = lastAttemptedSellCommand;
+                this.sellSentMs = 0L;
             } else {
-                // Backoff bertahap (2s lalu 4s) agar tidak spam command saat kena cooldown server
-                long backoffMs = 2000L * this.consecutiveFailedSells;
-                this.sellBackoffUntilMs = now + backoffMs;
-                notifyFarm(mc,
-                        "§e✦ Jual belum berhasil (" + consecutiveFailedSells + "/3), coba lagi dalam "
-                                + (backoffMs / 1000L) + " detik...",
-                        0xFFFFAA44, 3500L);
+                if (stateAfterSell == FarmState.ROTATE_SMOOTH) {
+                    this.rotStartYaw = mc.player.getYRot();
+                    this.rotStartPitch = mc.player.getXRot();
+                    this.rotStartMs = now;
+                }
                 this.state = stateAfterSell;
                 this.lastMovedMs = now;
             }
@@ -2145,8 +2347,8 @@ public class AutoFarmManager {
                     mc.options.keyAttack.setDown(false);
                     boolean newBlock = !cropPos.equals(lastHarvestPulsePos);
                     long elapsed = now - lastHarvestPulseMs;
-                    // Interval 85ms (~2 tick = 2.16 blok saat Sprint-Fly < 3 blok Harvest 3x3 -> 0% belang!)
-                    if ((newBlock && elapsed >= 85L) || elapsed >= 150L) {
+                    long harvestIntervalMs = getCalibratedClickIntervalMs(mc, cfg, false);
+                    if ((newBlock && elapsed >= harvestIntervalMs) || elapsed >= (harvestIntervalMs + 65L)) {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
                         lastHarvestPulseMs = now;
                         lastHarvestPulsePos = cropPos;
@@ -2163,13 +2365,13 @@ public class AutoFarmManager {
             applyFlyAltitudeControl(mc, cfg, true, now);
             mc.options.keyAttack.setDown(false);
             boolean safePlantTarget = isCrosshairSafeForPlanting(mc);
-            boolean shiftReady = mc.options.keyShift.isDown();
+            boolean shiftReady = mc.options.keyShift.isDown() && mc.player.isShiftKeyDown();
 
             if (safePlantTarget && shiftReady) {
                 if (mouseGrabbed) {
                     mc.options.keyUse.setDown(false);
-                    // Interval 135ms (~3 tick = 3.24 blok saat Sprint-Fly < 5 blok Planter 5x5 -> 0% bolong!)
-                    if (now - lastPlantPulseMs >= 135L) {
+                    long plantIntervalMs = getCalibratedClickIntervalMs(mc, cfg, true);
+                    if (now - lastPlantPulseMs >= plantIntervalMs) {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_RIGHT, GLFW.GLFW_MOD_SHIFT);
                         lastPlantPulseMs = now;
                     }
@@ -2367,15 +2569,15 @@ public class AutoFarmManager {
 
         switch (calibStage) {
             case WALK_PREP -> {
-                releaseKeys(mc);
+                releaseKeys(mc, true, false);
                 if (mc.player.getAbilities().flying) {
-                    // Jika player sedang fly, langsung uji FLY dulu atau beri tahu
                     calibStage = CalibStage.FLY_PREP;
                     calibStageStartMs = now;
                     return;
                 }
                 calibStartX = mc.player.getX();
                 calibStartZ = mc.player.getZ();
+                calibPeakSpeedBps = 0.0;
                 calibStageStartMs = now;
                 calibStage = CalibStage.WALK_MOVE;
                 notifyFarm(mc, "§b[1/3] Mengukur kecepatan JALAN...", 0xFF66EEFF, 3000L);
@@ -2384,11 +2586,14 @@ public class AutoFarmManager {
                 mc.options.keyUp.setDown(true);
                 mc.options.keySprint.setDown(false);
                 keysControlled = true;
+                Vec3 v = mc.player.getDeltaMovement();
+                calibPeakSpeedBps = Math.max(calibPeakSpeedBps, Math.hypot(v.x, v.z) * 20.0);
                 double d = Math.hypot(mc.player.getX() - calibStartX, mc.player.getZ() - calibStartZ);
                 long elapsed = now - calibStageStartMs;
                 if (d >= 3.5 || elapsed >= 1500L || mc.player.horizontalCollision) {
-                    calibMeasuredSpeed = (elapsed > 100L) ? (d / (elapsed / 1000.0)) : 4.3;
-                    releaseKeys(mc);
+                    double avgSpeed = (elapsed > 100L) ? (d / (elapsed / 1000.0)) : 4.3;
+                    calibMeasuredSpeed = Math.max(avgSpeed, calibPeakSpeedBps);
+                    releaseKeys(mc, true, false);
                     calibBrakeStartX = mc.player.getX();
                     calibBrakeStartZ = mc.player.getZ();
                     calibStageStartMs = now;
@@ -2399,7 +2604,7 @@ public class AutoFarmManager {
                 if (now - calibStageStartMs >= 320L) {
                     double drift = Math.hypot(mc.player.getX() - calibBrakeStartX, mc.player.getZ() - calibBrakeStartZ);
                     cfg.presetAutoFarmWalkSpeed = Math.max(1.5, Math.min(25.0, calibMeasuredSpeed));
-                    cfg.presetAutoFarmWalkStopMargin = Math.max(0.08, Math.min(1.5, drift + 0.08));
+                    cfg.presetAutoFarmWalkStopMargin = Math.max(0.08, Math.min(2.5, drift + 0.08));
                     calibStage = CalibStage.SPRINT_PREP;
                     calibStageStartMs = now;
                 }
@@ -2410,6 +2615,7 @@ public class AutoFarmManager {
                 mc.player.setYRot(calibYaw);
                 calibStartX = mc.player.getX();
                 calibStartZ = mc.player.getZ();
+                calibPeakSpeedBps = 0.0;
                 calibStageStartMs = now;
                 calibStage = CalibStage.SPRINT_MOVE;
                 notifyFarm(mc, "§b[2/3] Mengukur kecepatan LARI (Gears/Speed)...", 0xFF66EEFF, 3000L);
@@ -2417,12 +2623,16 @@ public class AutoFarmManager {
             case SPRINT_MOVE -> {
                 mc.options.keyUp.setDown(true);
                 mc.options.keySprint.setDown(true);
+                mc.player.setSprinting(true);
                 keysControlled = true;
+                Vec3 v = mc.player.getDeltaMovement();
+                calibPeakSpeedBps = Math.max(calibPeakSpeedBps, Math.hypot(v.x, v.z) * 20.0);
                 double d = Math.hypot(mc.player.getX() - calibStartX, mc.player.getZ() - calibStartZ);
                 long elapsed = now - calibStageStartMs;
-                if (d >= 4.2 || elapsed >= 1400L || mc.player.horizontalCollision) {
-                    calibMeasuredSpeed = (elapsed > 100L) ? (d / (elapsed / 1000.0)) : 7.2;
-                    releaseKeys(mc);
+                if (d >= 4.8 || elapsed >= 1400L || mc.player.horizontalCollision) {
+                    double avgSpeed = (elapsed > 100L) ? (d / (elapsed / 1000.0)) : 7.2;
+                    calibMeasuredSpeed = Math.max(avgSpeed, calibPeakSpeedBps);
+                    releaseKeys(mc, true, false);
                     calibBrakeStartX = mc.player.getX();
                     calibBrakeStartZ = mc.player.getZ();
                     calibStageStartMs = now;
@@ -2432,8 +2642,8 @@ public class AutoFarmManager {
             case SPRINT_BRAKE -> {
                 if (now - calibStageStartMs >= 360L) {
                     double drift = Math.hypot(mc.player.getX() - calibBrakeStartX, mc.player.getZ() - calibBrakeStartZ);
-                    cfg.presetAutoFarmSprintSpeed = Math.max(2.0, Math.min(30.0, calibMeasuredSpeed));
-                    cfg.presetAutoFarmSprintStopMargin = Math.max(0.14, Math.min(2.2, drift + 0.12));
+                    cfg.presetAutoFarmSprintSpeed = Math.max(2.0, Math.min(35.0, calibMeasuredSpeed));
+                    cfg.presetAutoFarmSprintStopMargin = Math.max(0.14, Math.min(3.0, drift + 0.12));
 
                     if (mc.player.getAbilities().flying) {
                         calibStage = CalibStage.FLY_PREP;
@@ -2448,6 +2658,7 @@ public class AutoFarmManager {
                 mc.player.setYRot(calibYaw);
                 calibStartX = mc.player.getX();
                 calibStartZ = mc.player.getZ();
+                calibPeakSpeedBps = 0.0;
                 calibStageStartMs = now;
                 calibStage = CalibStage.FLY_MOVE;
                 notifyFarm(mc, "§b[3/3] Mengukur kecepatan & inersia /FLY...", 0xFF66EEFF, 3000L);
@@ -2457,10 +2668,13 @@ public class AutoFarmManager {
                 mc.options.keySprint.setDown(true);
                 mc.player.setSprinting(true);
                 keysControlled = true;
+                Vec3 v = mc.player.getDeltaMovement();
+                calibPeakSpeedBps = Math.max(calibPeakSpeedBps, Math.hypot(v.x, v.z) * 20.0);
                 double d = Math.hypot(mc.player.getX() - calibStartX, mc.player.getZ() - calibStartZ);
                 long elapsed = now - calibStageStartMs;
-                if (d >= 6.5 || elapsed >= 1000L || mc.player.horizontalCollision) {
-                    calibMeasuredSpeed = (elapsed > 100L) ? (d / (elapsed / 1000.0)) : 21.6;
+                if (d >= 7.5 || elapsed >= 1100L || mc.player.horizontalCollision) {
+                    double avgSpeed = (elapsed > 100L) ? (d / (elapsed / 1000.0)) : 21.6;
+                    calibMeasuredSpeed = Math.max(avgSpeed, calibPeakSpeedBps);
                     releaseKeys(mc, true, false);
                     calibBrakeStartX = mc.player.getX();
                     calibBrakeStartZ = mc.player.getZ();
@@ -2472,7 +2686,7 @@ public class AutoFarmManager {
                 if (now - calibStageStartMs >= 550L) {
                     double drift = Math.hypot(mc.player.getX() - calibBrakeStartX, mc.player.getZ() - calibBrakeStartZ);
                     cfg.presetAutoFarmFlySpeed = Math.max(4.0, Math.min(45.0, calibMeasuredSpeed));
-                    cfg.presetAutoFarmFlyStopMargin = Math.max(0.25, Math.min(4.0, drift + 0.15));
+                    cfg.presetAutoFarmFlyStopMargin = Math.max(0.25, Math.min(9.0, drift + 0.15));
                     finishMotionCalibration(mc, cfg, true);
                 }
             }
@@ -2643,10 +2857,70 @@ public class AutoFarmManager {
         if (mc.player.getAbilities().flying) {
             return cfg.presetAutoFarmFlyStopMargin;
         }
-        if ("SPRINT".equals(cfg.presetAutoFarmMoveMode)) {
+        if (!"WALK".equals(cfg.presetAutoFarmMoveMode)) {
             return cfg.presetAutoFarmSprintStopMargin;
         }
         return cfg.presetAutoFarmWalkStopMargin;
+    }
+
+    private double getActiveSpeedBps(Minecraft mc, ModConfig cfg) {
+        if (mc.player.getAbilities().flying) {
+            return cfg.presetAutoFarmFlySpeed;
+        }
+        if (!"WALK".equals(cfg.presetAutoFarmMoveMode)) {
+            return cfg.presetAutoFarmSprintSpeed;
+        }
+        return cfg.presetAutoFarmWalkSpeed;
+    }
+
+    /**
+     * Menghitung jumlah tick pengereman prediktif LANGSUNG dari hasil kalibrasi kecepatan & margin rem.
+     * Makin licin / makin tinggi inersia hasil kalibrasi -> rem aktif otomatis dimulai lebih awal!
+     */
+    private double getCalibratedBrakeTicks(Minecraft mc, ModConfig cfg) {
+        boolean isFlying = mc.player.getAbilities().flying;
+        if (!cfg.presetAutoFarmMotionCalibrated) {
+            return isFlying ? 4.8 : 1.25;
+        }
+        double speedBps = Math.max(1.5, getActiveSpeedBps(mc, cfg));
+        double stopMargin = getActiveStopMargin(mc, cfg);
+        double vTick = Math.max(0.15, speedBps / 20.0);
+        double coastTicks = stopMargin / vTick;
+        if (isFlying) {
+            return Math.max(2.6, Math.min(8.5, coastTicks * 0.78 + 1.2));
+        }
+        return Math.max(0.85, Math.min(3.5, coastTicks * 0.75 + 0.65));
+    }
+
+    /**
+     * Jarak aman sebelum target/ujung strip untuk melepas Sprint berdasarkan hasil kalibrasi rem.
+     */
+    private double getCalibratedSprintLead(Minecraft mc, ModConfig cfg) {
+        boolean isFlying = mc.player.getAbilities().flying;
+        double stopMargin = getActiveStopMargin(mc, cfg);
+        if (isFlying) {
+            return cfg.presetAutoFarmMotionCalibrated
+                    ? Math.max(2.2, Math.min(8.5, stopMargin * 0.95 + 1.2))
+                    : 2.8;
+        }
+        return cfg.presetAutoFarmMotionCalibrated
+                ? Math.max(1.4, Math.min(4.5, stopMargin * 1.4 + 0.9))
+                : 1.8;
+    }
+
+    /**
+     * Menghitung interval real-click pulse adaptif berdasarkan kecepatan aktual (hasil kalibrasi) dan ukuran Step CE,
+     * agar saat terbang cepat tidak pernah belang/bolong dan saat pelan tidak spam klik berlebih.
+     */
+    private long getCalibratedClickIntervalMs(Minecraft mc, ModConfig cfg, boolean isPlant) {
+        int step = isPlant ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
+        double speedBps = Math.max(4.0, getActiveSpeedBps(mc, cfg));
+        // Klik tiap ~58% lebar AoE agar selalu ada overlap aman di semua kecepatan
+        long idealMs = Math.round((step * 0.58 / speedBps) * 1000.0);
+        if (isPlant) {
+            return Math.max(80L, Math.min(140L, idealMs));
+        }
+        return Math.max(55L, Math.min(125L, idealMs));
     }
 
     private double findFloorSurfaceY(Minecraft mc, int minX, int maxX, int minZ, int maxZ) {
@@ -2783,7 +3057,8 @@ public class AutoFarmManager {
         return total;
     }
 
-    private boolean hasAnySellableFarmItem(Inventory inv) {
+    private int countAllFarmItemsInventory(Inventory inv) {
+        int total = 0;
         for (int i = 0; i < 36; i++) {
             ItemStack s = inv.getItem(i);
             if (s.isEmpty()) continue;
@@ -2792,10 +3067,14 @@ public class AutoFarmManager {
                     || it == Items.WHEAT || it == Items.WHEAT_SEEDS
                     || it == Items.BEETROOT || it == Items.BEETROOT_SEEDS
                     || it == Items.NETHER_WART) {
-                return true;
+                total += s.getCount();
             }
         }
-        return false;
+        return total;
+    }
+
+    private boolean hasAnySellableFarmItem(Inventory inv) {
+        return countAllFarmItemsInventory(inv) > 0;
     }
 
     private void checkStuck(Minecraft mc, long now, long timeoutMs) {
