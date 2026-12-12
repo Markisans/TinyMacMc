@@ -77,6 +77,7 @@ public class AutoFarmManager {
             int matureCount,
             int totalFarmSpots,
             int unloadedSpots,
+            double maxRowMatureRatio,
             double minMatureSweep,
             double maxMatureSweep
     ) {
@@ -85,7 +86,9 @@ public class AutoFarmManager {
         }
 
         StripMaturityStatus status() {
-            if (totalFarmSpots > 0 && ratio() >= 0.35) {
+            // Siap panen jika keseluruhan strip >= 35% matang ATAU minimal 1 baris penuh di dalam strip >= 35% matang
+            // (mencegah strip terakhir tiap sektor yg overlap 2/3 baris terpanen — 33.3% total — salah dianggap muda!)
+            if (totalFarmSpots > 0 && (ratio() >= 0.35 || maxRowMatureRatio >= 0.35)) {
                 return StripMaturityStatus.READY;
             }
             if (unloadedSpots > 0) {
@@ -1253,9 +1256,13 @@ public class AutoFarmManager {
      */
     private StripMatureScan scanStripMatureExact(Minecraft mc, double centerShift, int step, int floorY) {
         if (mc == null || mc.level == null) {
-            return new StripMatureScan(0, 0, 1, Double.NaN, Double.NaN);
+            return new StripMatureScan(0, 0, 1, 0.0, Double.NaN, Double.NaN);
         }
         int halfR = step / 2;
+        int rowCount = halfR * 2 + 1;
+        int[] rowFarmSpots = new int[rowCount];
+        int[] rowMatureSpots = new int[rowCount];
+
         int cShiftBlock = (int) Math.floor(centerShift);
         int sMin = (int) Math.floor(sweepMin);
         int sMax = (int) Math.floor(sweepMax) - 1;
@@ -1269,6 +1276,7 @@ public class AutoFarmManager {
 
         for (int s = sMin; s <= sMax; s++) {
             for (int off = -halfR; off <= halfR; off++) {
+                int rIdx = off + halfR;
                 int bx = sweepAlongX ? s : (cShiftBlock + off);
                 int bz = sweepAlongX ? (cShiftBlock + off) : s;
                 BlockPos floorPos = new BlockPos(bx, floorY, bz);
@@ -1280,22 +1288,35 @@ public class AutoFarmManager {
                 BlockState cropSt = mc.level.getBlockState(new BlockPos(bx, cropY, bz));
                 if (isCropState(cropSt)) {
                     totalFarmSpots++;
+                    rowFarmSpots[rIdx]++;
                     if (isMatureCropState(cropSt)) {
                         matureCount++;
+                        rowMatureSpots[rIdx]++;
                         double swCenter = s + 0.5;
                         if (swCenter < minMatSw) minMatSw = swCenter;
                         if (swCenter > maxMatSw) maxMatSw = swCenter;
                     }
                 } else if (floorSt.is(Blocks.FARMLAND) || floorSt.is(Blocks.SOUL_SAND)) {
                     totalFarmSpots++;
+                    rowFarmSpots[rIdx]++;
+                }
+            }
+        }
+
+        double maxRowRatio = 0.0;
+        for (int i = 0; i < rowCount; i++) {
+            if (rowFarmSpots[i] > 0) {
+                double rRatio = rowMatureSpots[i] / (double) rowFarmSpots[i];
+                if (rRatio > maxRowRatio) {
+                    maxRowRatio = rRatio;
                 }
             }
         }
 
         if (matureCount == 0) {
-            return new StripMatureScan(0, totalFarmSpots, unloadedSpots, Double.NaN, Double.NaN);
+            return new StripMatureScan(0, totalFarmSpots, unloadedSpots, 0.0, Double.NaN, Double.NaN);
         }
-        return new StripMatureScan(matureCount, totalFarmSpots, unloadedSpots, minMatSw, maxMatSw);
+        return new StripMatureScan(matureCount, totalFarmSpots, unloadedSpots, maxRowRatio, minMatSw, maxMatSw);
     }
 
     private void recordDeferredYoungStrip(double centerShift) {
@@ -2164,7 +2185,7 @@ public class AutoFarmManager {
             for (int i = 0; i < stripCenters.size(); i++) {
                 double c = stripCenters.get(i);
                 StripMatureScan sc = scanStripMatureExact(mc, c, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
-                if (sc.matureCount() >= 6 && (!isDeferredYoungStrip(c) || sc.ratio() >= 0.35)) {
+                if (sc.matureCount() >= 6 && (!isDeferredYoungStrip(c) || sc.status() == StripMaturityStatus.READY)) {
                     dirtyIdx = i;
                     dirtyScan = sc;
                     break;
@@ -3744,13 +3765,21 @@ public class AutoFarmManager {
      */
     private long getCalibratedClickIntervalMs(Minecraft mc, ModConfig cfg, boolean isPlant) {
         int step = isPlant ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
-        double speedBps = Math.max(4.0, getActiveSpeedBps(mc, cfg));
-        // Klik tiap ~58% lebar AoE agar selalu ada overlap aman di semua kecepatan
-        long idealMs = Math.round((step * 0.58 / speedBps) * 1000.0);
-        if (isPlant) {
-            return Math.max(80L, Math.min(140L, idealMs));
+        double calSpeed = getActiveSpeedBps(mc, cfg);
+        double liveSpeed = 0.0;
+        if (mc != null && mc.player != null) {
+            Vec3 v = mc.player.getDeltaMovement();
+            liveSpeed = Math.hypot(v.x, v.z) * 20.0;
         }
-        return Math.max(55L, Math.min(125L, idealMs));
+        double speedBps = Math.max(4.0, Math.max(calSpeed, liveSpeed));
+        if (isPlant) {
+            // Tanam 5x5: klik tiap ~55% lebar AoE (80–135 ms), stabil tanpa bolong
+            long idealPlantMs = Math.round((step * 0.55 / speedBps) * 1000.0);
+            return Math.max(80L, Math.min(135L, idealPlantMs));
+        }
+        // Panen 3x3: klik tiap ~38% lebar AoE (min 45 ms) agar 1 tick tidak pernah gagal karena cd saat Sprint-Fly!
+        long idealHarvestMs = Math.round((step * 0.38 / speedBps) * 1000.0);
+        return Math.max(45L, Math.min(105L, idealHarvestMs));
     }
 
     private double findFloorSurfaceY(Minecraft mc, int minX, int maxX, int minZ, int maxZ) {
