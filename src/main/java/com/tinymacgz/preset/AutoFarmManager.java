@@ -78,6 +78,9 @@ public class AutoFarmManager {
             int totalFarmSpots,
             int unloadedSpots,
             double maxRowMatureRatio,
+            int centerRowMatureCount,
+            int bestRowMatureCount,
+            double bestRowShift,
             double minMatureSweep,
             double maxMatureSweep
     ) {
@@ -95,6 +98,23 @@ public class AutoFarmManager {
                 return StripMaturityStatus.UNKNOWN;
             }
             return StripMaturityStatus.YOUNG;
+        }
+
+        /**
+         * Menentukan koordinat jalur terbang terbaik:
+         * - Jika baris tengah masih punya tanaman matang cukup, tetap terbang di pusat strip.
+         * - Jika baris tengah sudah kosong (misal Strip 6/6 Z=778.5 yang sudah terpanen Strip 5/6)
+         *   sementara baris sampingnya masih penuh matang (Z=777), langsung geser ke baris matang itu
+         *   agar crosshair benar-benar membidik tanaman dan memicu Harvest IX (tidak clicks=0 di farmland kosong!).
+         */
+        double recommendedFlightShift(double plannedShift) {
+            if (matureCount <= 0 || Double.isNaN(bestRowShift)) {
+                return plannedShift;
+            }
+            if (centerRowMatureCount >= 4 && bestRowMatureCount <= centerRowMatureCount * 3) {
+                return plannedShift;
+            }
+            return bestRowShift;
         }
     }
 
@@ -172,6 +192,8 @@ public class AutoFarmManager {
     private int sectorVerifyPasses = 0;
     private boolean revisitSlowMode = false;
     private double revisitEndSweep = Double.NaN;
+    private double activeFlightShift = Double.NaN;
+    private int lastExhaustedStripIndex = -1;
 
     // B & D & E. Status khusus: fallback tanam FULL, cek ulang strip muda, antrean khusus farmland kosong, & verifikasi chunk UNKNOWN
     private boolean fullModePlantOnlyFallback = false;
@@ -436,7 +458,7 @@ public class AutoFarmManager {
             String axisInfo = "";
             if (currentStripIndex >= 0 && currentStripIndex < stripCenters.size()) {
                 String ax = sweepAlongX ? "Z" : "X";
-                axisInfo = String.format(" %s=%.1f", ax, stripCenters.get(currentStripIndex));
+                axisInfo = String.format(" %s=%.1f", ax, getActiveStripShift());
             }
             return "Farm:" + secPrefix + " " + p + axisInfo;
         }
@@ -754,6 +776,8 @@ public class AutoFarmManager {
         sectorVerifyPasses = 0;
         revisitSlowMode = false;
         revisitEndSweep = Double.NaN;
+        activeFlightShift = Double.NaN;
+        lastExhaustedStripIndex = -1;
         deferredYoungStripCenters.clear();
         deferredJustHarvestedCenters.clear();
         fullModePlantOnlyFallback = false;
@@ -791,6 +815,8 @@ public class AutoFarmManager {
         sectorVerifyPasses = 0;
         revisitSlowMode = false;
         revisitEndSweep = Double.NaN;
+        activeFlightShift = Double.NaN;
+        lastExhaustedStripIndex = -1;
         deferredYoungStripCenters.clear();
         deferredJustHarvestedCenters.clear();
         fullModePlantOnlyFallback = false;
@@ -913,7 +939,7 @@ public class AutoFarmManager {
                     double pulledSw = curSw - (currentSweepDir * 1.0);
                     this.pauseSavedSweep = Math.max(sweepMin + 0.50, Math.min(sweepMax - 0.50, pulledSw));
                     this.pauseSavedShift = (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size())
-                            ? stripCenters.get(currentStripIndex)
+                            ? getActiveStripShift()
                             : (sweepAlongX ? mc.player.getZ() : mc.player.getX());
                     this.stripPauseCount++;
                 }
@@ -1082,8 +1108,10 @@ public class AutoFarmManager {
         this.earlyPlantCountInSector = 0;
         this.currentStripRevisits = 0;
         this.sectorVerifyPasses = 0;
+        this.lastExhaustedStripIndex = -1;
         this.revisitSlowMode = false;
         this.revisitEndSweep = Double.NaN;
+        this.activeFlightShift = Double.NaN;
         this.deferredYoungStripCenters.clear();
         this.deferredJustHarvestedCenters.clear();
         this.fullModePlantOnlyFallback = false;
@@ -1166,7 +1194,7 @@ public class AutoFarmManager {
         // Selalu mulai dari ujung (X/Z) TERDEKAT dari posisi pemain agar tidak pernah terbang sia-sia ke ujung seberang!
         this.currentSweepDir = chooseNearestSweepDir(mc);
         double startSweep = getStripEdgeCoord(currentSweepDir, true);
-        double startShift = stripCenters.get(currentStripIndex);
+        double startShift = resolveFlightShiftForCurrentStrip(mc, cfg);
         setTargetXZFromAxes(startSweep, startShift);
         this.lastNavSweepTarget = startSweep;
         this.navLockedYaw = getSweepYaw(currentSweepDir);
@@ -1256,7 +1284,7 @@ public class AutoFarmManager {
      */
     private StripMatureScan scanStripMatureExact(Minecraft mc, double centerShift, int step, int floorY) {
         if (mc == null || mc.level == null) {
-            return new StripMatureScan(0, 0, 1, 0.0, Double.NaN, Double.NaN);
+            return new StripMatureScan(0, 0, 1, 0.0, 0, 0, centerShift, Double.NaN, Double.NaN);
         }
         int halfR = step / 2;
         int rowCount = halfR * 2 + 1;
@@ -1304,6 +1332,10 @@ public class AutoFarmManager {
         }
 
         double maxRowRatio = 0.0;
+        int centerRowMature = rowMatureSpots[halfR];
+        int bestRowMature = centerRowMature;
+        int bestOff = 0;
+
         for (int i = 0; i < rowCount; i++) {
             if (rowFarmSpots[i] > 0) {
                 double rRatio = rowMatureSpots[i] / (double) rowFarmSpots[i];
@@ -1311,12 +1343,53 @@ public class AutoFarmManager {
                     maxRowRatio = rRatio;
                 }
             }
+            int off = i - halfR;
+            int cnt = rowMatureSpots[i];
+            if (cnt > bestRowMature || (cnt == bestRowMature && Math.abs(off) < Math.abs(bestOff))) {
+                bestRowMature = cnt;
+                bestOff = off;
+            }
         }
+        double bestRowShift = (cShiftBlock + bestOff) + 0.5;
 
         if (matureCount == 0) {
-            return new StripMatureScan(0, totalFarmSpots, unloadedSpots, 0.0, Double.NaN, Double.NaN);
+            return new StripMatureScan(0, totalFarmSpots, unloadedSpots, 0.0, 0, 0, centerShift, Double.NaN, Double.NaN);
         }
-        return new StripMatureScan(matureCount, totalFarmSpots, unloadedSpots, maxRowRatio, minMatSw, maxMatSw);
+        return new StripMatureScan(
+                matureCount, totalFarmSpots, unloadedSpots,
+                maxRowRatio, centerRowMature, bestRowMature, bestRowShift,
+                minMatSw, maxMatSw
+        );
+    }
+
+    private double getActiveStripShift() {
+        if (!Double.isNaN(activeFlightShift)) {
+            return activeFlightShift;
+        }
+        if (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size()) {
+            return stripCenters.get(currentStripIndex);
+        }
+        return 0.0;
+    }
+
+    /**
+     * Menentukan jalur terbang efektif untuk strip aktif sekarang:
+     * saat HARVEST, bila baris tengah sudah kosong sementara baris pinggir strip masih matang,
+     * langsung geser jalur ke baris matang agar crosshair menyentuh tanaman dan memicu Harvest IX!
+     */
+    private double resolveFlightShiftForCurrentStrip(Minecraft mc, ModConfig cfg) {
+        if (stripCenters.isEmpty() || currentStripIndex < 0 || currentStripIndex >= stripCenters.size()) {
+            this.activeFlightShift = Double.NaN;
+            return 0.0;
+        }
+        double planned = stripCenters.get(currentStripIndex);
+        if (phase == Phase.HARVEST) {
+            StripMatureScan sc = scanStripMatureExact(mc, planned, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
+            this.activeFlightShift = sc.recommendedFlightShift(planned);
+        } else {
+            this.activeFlightShift = planned;
+        }
+        return this.activeFlightShift;
     }
 
     private void recordDeferredYoungStrip(double centerShift) {
@@ -1478,10 +1551,10 @@ public class AutoFarmManager {
     }
 
     /**
-     * C. Menghitung pusat strip presisi dengan OVERLAP 1 BLOK (stride = max(1, step - 1))
-     * dan SELALU tepat di tengah blok (x.5) agar error lateral ±0.9 blok tetap 100% tercover tanpa celah 1 blok!
-     * - Step 3 (3x3): jarak antar strip = 2 blok (misal 787.5, 785.5, 783.5, ...)
-     * - Step 5 (5x5): jarak antar strip = 4 blok (misal 786.5, 782.5, 778.5, ...)
+     * Menghitung pusat strip presisi tepat selebar AoE (stride = step) dan SELALU tepat di tengah blok (x.5),
+     * sehingga tiap strip selalu berada di tengah 3 baris penuh (3x3) atau 5 baris penuh (5x5) tanpa menumpuk baris kosong!
+     * - Step 3 (3x3): jarak antar strip = 3 blok (misal 787.5, 784.5, 781.5, 778.5)
+     * - Step 5 (5x5): jarak antar strip = 5 blok (misal 779.5, 784.5, 786.5)
      */
     private List<Double> buildExactStripCenters(double startEdge, double endEdge, int step) {
         List<Double> centers = new ArrayList<>();
@@ -1490,7 +1563,7 @@ public class AutoFarmManager {
             return centers;
         }
         int radius = Math.max(0, step / 2);
-        int stride = Math.max(1, step - 1);
+        int stride = Math.max(1, step);
 
         if (endEdge >= startEdge) {
             int startBlk = (int) Math.floor(startEdge);
@@ -1707,8 +1780,8 @@ public class AutoFarmManager {
         double brakeTicks = getCalibratedBrakeTicks(mc, cfg);
         double sprintLead = getCalibratedSprintLead(mc, cfg);
 
-        boolean arrived = (Math.abs(errFwd) <= 0.20 && Math.abs(errRight) <= 0.15
-                && Math.abs(velFwd) <= 0.11 && Math.abs(velRight) <= 0.11)
+        boolean arrived = (Math.abs(errFwd) <= 0.20 && Math.abs(errRight) <= 0.12
+                && Math.abs(velFwd) <= 0.11 && Math.abs(velRight) <= 0.10)
                 || (mc.player.horizontalCollision && dist <= 0.65 && Math.abs(errRight) <= 0.22 && (now - moveStateStartMs) > 300L)
                 || (Math.abs(errFwd) <= 0.32 && Math.abs(errRight) <= 0.20 && (now - moveStateStartMs) > 1400L);
 
@@ -1832,7 +1905,7 @@ public class AutoFarmManager {
             double edgeSweep = Double.isNaN(revisitEndSweep)
                     ? getStripEdgeCoord(currentSweepDir, false)
                     : revisitEndSweep;
-            double desiredShift = stripCenters.get(currentStripIndex);
+            double desiredShift = getActiveStripShift();
             edgeTargetX = sweepAlongX ? edgeSweep : desiredShift;
             edgeTargetZ = sweepAlongX ? desiredShift : edgeSweep;
         }
@@ -1944,12 +2017,13 @@ public class AutoFarmManager {
         this.currentStripRevisits = 0;
         this.revisitSlowMode = false;
         this.revisitEndSweep = Double.NaN;
+        this.activeFlightShift = Double.NaN;
         resetStripTelemetry();
         currentStripIndex++;
 
         if (advanceToNextMatureStripInSector(mc, cfg) && currentStripIndex < stripCenters.size()) {
             this.currentSweepDir = chooseNearestSweepDir(mc);
-            double nextShift = stripCenters.get(currentStripIndex);
+            double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
             double nextSweep = getStripEdgeCoord(currentSweepDir, true);
             setTargetXZFromAxes(nextSweep, nextShift);
             this.lastNavSweepTarget = nextSweep;
@@ -1979,7 +2053,7 @@ public class AutoFarmManager {
             return;
         }
 
-        double desiredShift = stripCenters.get(currentStripIndex);
+        double desiredShift = getActiveStripShift();
         double endSweep = (!Double.isNaN(revisitEndSweep) && phase == Phase.HARVEST)
                 ? revisitEndSweep
                 : getStripEdgeCoord(currentSweepDir, false);
@@ -2021,7 +2095,9 @@ public class AutoFarmManager {
             // Dekat tepi awal atau tepi akhir -> menunduk curam 82° agar blok ujung pasti kena crosshair
             aimPitch = Math.max(82.0F, cfg.presetAutoFarmPitch);
         } else if (phase == Phase.PLANT && isCrosshairOnWaterCover(mc)) {
-            aimPitch = Math.max(40.0F, cfg.presetAutoFarmPitch - 10.0F);
+            aimPitch = (cfg.presetAutoFarmPitch < 48)
+                    ? Math.min(68.0F, cfg.presetAutoFarmPitch + 10.0F)
+                    : Math.max(38.0F, cfg.presetAutoFarmPitch - 10.0F);
         }
         applySmoothTrackingCamera(mc, lockedYaw, aimPitch, 0.65F);
 
@@ -2072,8 +2148,8 @@ public class AutoFarmManager {
         // Pengereman halus menjelang ujung strip supaya berhenti pas di blok terakhir tanpa kebablasan
         mc.options.keyUp.setDown(pressUp);
         mc.options.keyDown.setDown(!holdForPlantShift && predRemaining < -0.15);
-        mc.options.keyRight.setDown(predRight > 0.09);
-        mc.options.keyLeft.setDown(predRight < -0.09);
+        mc.options.keyRight.setDown(predRight > 0.06);
+        mc.options.keyLeft.setDown(predRight < -0.06);
         mc.options.keySprint.setDown(shouldSprint);
         if (shouldSprint) {
             mc.player.setSprinting(true);
@@ -2111,31 +2187,38 @@ public class AutoFarmManager {
         releaseKeys(mc, true, false);
         this.lastYieldTrackSweep = Double.NaN;
         this.revisitEndSweep = Double.NaN;
+        this.activeFlightShift = Double.NaN;
 
         // ==================== A & F: VERIFIKASI HASIL PANEN + LOG PER-STRIP ====================
+        double prevFlightShift = getActiveStripShift();
         if (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size()) {
             double finishedShift = stripCenters.get(currentStripIndex);
             if (phase == Phase.HARVEST) {
                 StripMatureScan verify = scanStripMatureExact(mc, finishedShift, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
-                boolean needRevisit = verify.matureCount() >= 4 && currentStripRevisits < MAX_STRIP_REVISITS;
-                logCompletedStrip(cfg, finishedShift, verify, needRevisit ? "REVISIT" : "NEXT");
+                double revisitShift = verify.recommendedFlightShift(finishedShift);
+                boolean shiftedToNewRow = Math.abs(revisitShift - prevFlightShift) > 0.25;
+                // Anti-loop 0 klik: bila revisit sebelumnya sudah 0 klik di baris yang sama persis, jangan ulangi sia-sia
+                boolean zeroClickStall = (currentStripRevisits > 0 && stripClicksFired == 0 && !shiftedToNewRow);
+                boolean needRevisit = verify.matureCount() >= 4 && currentStripRevisits < MAX_STRIP_REVISITS && !zeroClickStall;
+                logCompletedStrip(cfg, finishedShift, prevFlightShift, verify, needRevisit ? "REVISIT" : "NEXT");
 
                 if (needRevisit) {
                     this.currentStripRevisits++;
                     this.revisitSlowMode = true;
+                    this.activeFlightShift = revisitShift;
                     resetStripTelemetry();
 
-                    // Terbang langsung ke ujung terdekat dari petak matang yang terlewat (bukan seluruh 96 blok bila kecil!)
+                    // Terbang langsung ke baris yang masih punya tanaman matang & rentang blok matang saja!
                     double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
                     double patchLow = Math.max(sweepMin + 0.50, verify.minMatureSweep() - 1.5);
                     double patchHigh = Math.min(sweepMax - 0.50, verify.maxMatureSweep() + 1.5);
                     if (Math.abs(curSw - patchLow) <= Math.abs(curSw - patchHigh)) {
                         this.currentSweepDir = 1;
-                        setTargetXZFromAxes(patchLow, finishedShift);
+                        setTargetXZFromAxes(patchLow, revisitShift);
                         this.revisitEndSweep = patchHigh;
                     } else {
                         this.currentSweepDir = -1;
-                        setTargetXZFromAxes(patchHigh, finishedShift);
+                        setTargetXZFromAxes(patchHigh, revisitShift);
                         this.revisitEndSweep = patchLow;
                     }
                     this.navLockedYaw = getSweepYaw(currentSweepDir);
@@ -2146,15 +2229,19 @@ public class AutoFarmManager {
                     startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
                     return;
                 }
+                if (verify.matureCount() >= 4 && (currentStripRevisits >= MAX_STRIP_REVISITS || zeroClickStall)) {
+                    this.lastExhaustedStripIndex = currentStripIndex;
+                }
                 sectorHarvestedStrips++;
             } else {
-                logCompletedStrip(cfg, finishedShift, null, "NEXT");
+                logCompletedStrip(cfg, finishedShift, prevFlightShift, null, "NEXT");
             }
         }
 
         // Bersih / cap revisit tercapai -> reset counter revisit & lanjut strip berikutnya
         this.currentStripRevisits = 0;
         this.revisitSlowMode = false;
+        this.activeFlightShift = Double.NaN;
         resetStripTelemetry();
         currentStripIndex++;
 
@@ -2168,7 +2255,7 @@ public class AutoFarmManager {
         // Masih ada strip berikutnya di sektor & fase ini
         if (currentStripIndex < stripCenters.size()) {
             this.currentSweepDir = chooseNearestSweepDir(mc);
-            double nextShift = stripCenters.get(currentStripIndex);
+            double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
             double nextSweep = getStripEdgeCoord(currentSweepDir, true);
             setTargetXZFromAxes(nextSweep, nextShift);
             this.lastNavSweepTarget = nextSweep;
@@ -2183,6 +2270,9 @@ public class AutoFarmManager {
             int dirtyIdx = -1;
             StripMatureScan dirtyScan = null;
             for (int i = 0; i < stripCenters.size(); i++) {
+                if (i == lastExhaustedStripIndex) {
+                    continue;
+                }
                 double c = stripCenters.get(i);
                 StripMatureScan sc = scanStripMatureExact(mc, c, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
                 if (sc.matureCount() >= 6 && (!isDeferredYoungStrip(c) || sc.status() == StripMaturityStatus.READY)) {
@@ -2194,11 +2284,14 @@ public class AutoFarmManager {
             if (dirtyIdx >= 0 && dirtyScan != null) {
                 this.sectorVerifyPasses++;
                 this.currentStripIndex = dirtyIdx;
-                this.currentStripRevisits = 1;
+                // Batasi SECTOR_VERIFY maksimal 1 pass bersih langsung di baris matang agar tidak pernah loop!
+                this.currentStripRevisits = MAX_STRIP_REVISITS;
                 this.revisitSlowMode = true;
                 resetStripTelemetry();
 
-                double targetShift = stripCenters.get(dirtyIdx);
+                double plannedShift = stripCenters.get(dirtyIdx);
+                double targetShift = dirtyScan.recommendedFlightShift(plannedShift);
+                this.activeFlightShift = targetShift;
                 double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
                 double patchLow = Math.max(sweepMin + 0.50, dirtyScan.minMatureSweep() - 1.5);
                 double patchHigh = Math.min(sweepMax - 0.50, dirtyScan.maxMatureSweep() + 1.5);
@@ -2213,9 +2306,9 @@ public class AutoFarmManager {
                 }
                 this.navLockedYaw = getSweepYaw(currentSweepDir);
                 appendFarmLog(String.format(
-                        "[SECTOR_VERIFY] S%d/%d revisit strip %d (%s=%.1f) remainingMature=%d",
+                        "[SECTOR_VERIFY] S%d/%d revisit strip %d (%s=%.1f->%.1f) remainingMature=%d",
                         currentSectorIndex + 1, sectors.size(), dirtyIdx + 1,
-                        sweepAlongX ? "Z" : "X", targetShift, dirtyScan.matureCount()
+                        sweepAlongX ? "Z" : "X", plannedShift, targetShift, dirtyScan.matureCount()
                 ), false);
                 notifyFarm(mc,
                         "§e✦ Verifikasi Sektor " + (currentSectorIndex + 1) + ": bersihkan "
@@ -2246,7 +2339,7 @@ public class AutoFarmManager {
                 this.currentStripIndex = 0;
                 if (advanceToNextUnplantedStrip(mc, cfg)) {
                     this.currentSweepDir = chooseNearestSweepDir(mc);
-                    double nextShift = stripCenters.get(currentStripIndex);
+                    double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
                     double nextSweep = getStripEdgeCoord(currentSweepDir, true);
                     setTargetXZFromAxes(nextSweep, nextShift);
                     this.navLockedYaw = getSweepYaw(currentSweepDir);
@@ -2281,11 +2374,16 @@ public class AutoFarmManager {
             setupSectorPlan(cfg, currentSectorIndex, Phase.PLANT);
             if (advanceToNextUnplantedStrip(mc, cfg)) {
                 this.currentSweepDir = chooseNearestSweepDir(mc);
-                double nextShift = stripCenters.get(currentStripIndex);
+                double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
                 double nextSweep = getStripEdgeCoord(currentSweepDir, true);
                 setTargetXZFromAxes(nextSweep, nextShift);
                 this.navLockedYaw = getSweepYaw(currentSweepDir);
 
+                appendFarmLog(String.format(
+                        "[PHASE_CHANGE] S%d/%d HARVEST -> PLANT | strips=%d stepP=%d firstShift=%.1f",
+                        currentSectorIndex + 1, sectors.size(), stripCenters.size(),
+                        cfg.presetAutoFarmPlantStep, nextShift
+                ), false);
                 notifyFarm(mc,
                         "§b✦ Sektor " + (currentSectorIndex + 1) + "/" + sectors.size()
                                 + " selesai panen -> Mulai Tanam (" + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep + ")",
@@ -2310,7 +2408,7 @@ public class AutoFarmManager {
             this.resumeHarvestStripIndex = -1;
             this.resumeHarvestSweepCoord = Double.NaN;
 
-            double nextShift = stripCenters.get(currentStripIndex);
+            double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
             double fallbackSweep = getStripEdgeCoord(currentSweepDir, true);
             double nextSweep = Double.isNaN(savedSweep)
                     ? fallbackSweep
@@ -2377,7 +2475,7 @@ public class AutoFarmManager {
             }
 
             this.currentSweepDir = chooseNearestSweepDir(mc);
-            double nextShift = stripCenters.get(this.currentStripIndex);
+            double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
             double nextSweep = getStripEdgeCoord(currentSweepDir, true);
             setTargetXZFromAxes(nextSweep, nextShift);
             this.navLockedYaw = getSweepYaw(currentSweepDir);
@@ -2452,10 +2550,11 @@ public class AutoFarmManager {
         this.currentStripRevisits = 0;
         this.revisitSlowMode = false;
         this.revisitEndSweep = Double.NaN;
+        this.activeFlightShift = Double.NaN;
         resetStripTelemetry();
 
         this.currentSweepDir = chooseNearestSweepDir(mc);
-        double nextShift = stripCenters.get(0);
+        double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
         double nextSweep = getStripEdgeCoord(currentSweepDir, true);
         setTargetXZFromAxes(nextSweep, nextShift);
         this.navLockedYaw = getSweepYaw(currentSweepDir);
@@ -2488,7 +2587,7 @@ public class AutoFarmManager {
         }
 
         int pStep = cfg.presetAutoFarmPlantStep;
-        int minSpacing = Math.max(1, pStep - 1);
+        int minSpacing = Math.max(1, pStep);
         List<Double> centersToPlant = new ArrayList<>();
         for (double c : deferredEmptyStripCenters) {
             if (!stripHasEmptyFarmland(mc, c, pStep)) {
@@ -2519,6 +2618,7 @@ public class AutoFarmManager {
         this.currentStripRevisits = 0;
         this.revisitSlowMode = false;
         this.revisitEndSweep = Double.NaN;
+        this.activeFlightShift = Double.NaN;
         resetStripTelemetry();
 
         if (!advanceToNextUnplantedStrip(mc, cfg)) {
@@ -2527,7 +2627,7 @@ public class AutoFarmManager {
         }
 
         this.currentSweepDir = chooseNearestSweepDir(mc);
-        double nextShift = stripCenters.get(currentStripIndex);
+        double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
         double nextSweep = getStripEdgeCoord(currentSweepDir, true);
         setTargetXZFromAxes(nextSweep, nextShift);
         this.navLockedYaw = getSweepYaw(currentSweepDir);
@@ -2550,20 +2650,23 @@ public class AutoFarmManager {
         this.stripPauseCount = 0;
     }
 
-    private void logCompletedStrip(ModConfig cfg, double shiftCoord, StripMatureScan verify, String action) {
+    private void logCompletedStrip(ModConfig cfg, double plannedShift, double flightShift, StripMatureScan verify, String action) {
         String ax = sweepAlongX ? "Z" : "X";
+        String shiftStr = (Math.abs(flightShift - plannedShift) > 0.1)
+                ? String.format("%s=%.1f->%.1f", ax, plannedShift, flightShift)
+                : String.format("%s=%.1f", ax, plannedShift);
         String secTag = deferredRecheckMode
                 ? ("Recheck#" + deferredRecheckPasses)
-                : ("S" + (currentSectorIndex + 1) + "/" + sectors.size());
+                : (deferredEmptyPlantMode ? "FillEmpty" : ("S" + (currentSectorIndex + 1) + "/" + sectors.size()));
         String remPart = (verify != null)
                 ? String.format("remainingMature=%d/%d (%.1f%%)",
                     verify.matureCount(), verify.totalFarmSpots(),
                     verify.totalFarmSpots() > 0 ? (verify.ratio() * 100.0) : 0.0)
                 : "phase=PLANT";
         String line = String.format(
-                "%s Strip %d/%d %s %s=%.1f dir=%+d rev=%d -> %s | %s | clicks=%d | skips(water=%d, nonCrop=%d, cd=%d, shift=%d, planted=%d, pause=%d)",
+                "%s Strip %d/%d %s %s dir=%+d rev=%d -> %s | %s | clicks=%d | skips(water=%d, nonCrop=%d, cd=%d, shift=%d, planted=%d, pause=%d)",
                 secTag, currentStripIndex + 1, stripCenters.size(), phase.name(),
-                ax, shiftCoord, currentSweepDir, currentStripRevisits, action, remPart,
+                shiftStr, currentSweepDir, currentStripRevisits, action, remPart,
                 stripClicksFired, stripSkipWater, stripSkipNonCrop, stripSkipCooldown,
                 stripSkipShiftWait, stripSkipAlreadyPlanted, stripPauseCount
         );
@@ -2777,7 +2880,7 @@ public class AutoFarmManager {
                             setupPartialPlantPlan(cfg, currentSectorIndex, fromShift, completedBoundary);
                             if (advanceToNextUnplantedStrip(mc, cfg)) {
                                 this.currentSweepDir = chooseNearestSweepDir(mc);
-                                double nextShift = stripCenters.get(currentStripIndex);
+                                double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
                                 double nextSweep = getStripEdgeCoord(currentSweepDir, true);
 
                                 notifyFarm(mc,
@@ -2867,7 +2970,7 @@ public class AutoFarmManager {
         setupPartialPlantPlan(cfg, currentSectorIndex, fromShift, completedBoundary);
         if (advanceToNextUnplantedStrip(mc, cfg)) {
             this.currentSweepDir = chooseNearestSweepDir(mc);
-            double nextShift = stripCenters.get(currentStripIndex);
+            double nextShift = resolveFlightShiftForCurrentStrip(mc, cfg);
             double nextSweep = getStripEdgeCoord(currentSweepDir, true);
 
             notifyFarm(mc,
@@ -2919,7 +3022,7 @@ public class AutoFarmManager {
     private int computeDynamicSectorSeedNeeded(ModConfig cfg) {
         double longLen = Math.max(1.0, sweepMax - sweepMin);
         if (deferredRecheckMode) {
-            int effStride = Math.max(1, cfg.presetAutoFarmHarvestStep - 1);
+            int effStride = Math.max(1, cfg.presetAutoFarmHarvestStep);
             return (int) Math.ceil(Math.max(1, deferredJustHarvestedCenters.size()) * effStride * longLen * 1.05);
         }
         if (sectors.isEmpty() || currentSectorIndex < 0 || currentSectorIndex >= sectors.size()) {
@@ -2942,8 +3045,8 @@ public class AutoFarmManager {
         double endSweep = Double.isNaN(revisitEndSweep) ? getStripEdgeCoord(currentSweepDir, false) : revisitEndSweep;
         double remCurStrip = Math.max(0.0, Math.min(longLen, (endSweep - curSweep) * currentSweepDir));
         int futureFullStrips = Math.max(0, stripCenters.size() - 1 - currentStripIndex);
-        // Karena antar strip overlap 1 blok, tiap strip baru menghasilkan rata-rata (step - 1) baris baru
-        int effectiveNewWidth = Math.max(1, cfg.presetAutoFarmHarvestStep - 1);
+        // Tiap strip berjarak tepat selebar AoE (stride = step) tanpa menumpuk baris kosong
+        int effectiveNewWidth = Math.max(1, cfg.presetAutoFarmHarvestStep);
         double totalRemLength = remCurStrip + (futureFullStrips * longLen);
         return (int) Math.floor(totalRemLength * effectiveNewWidth);
     }
@@ -3016,7 +3119,7 @@ public class AutoFarmManager {
         } else {
             // Simpan titik exact sebelum jual agar inersia Sprint-Fly tidak meluncur melewati tanaman yang belum dipanen!
             double holdShift = (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size())
-                    ? stripCenters.get(currentStripIndex)
+                    ? getActiveStripShift()
                     : (sweepAlongX ? mc.player.getZ() : mc.player.getX());
             double holdSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
             this.sellHoldX = sweepAlongX ? holdSweep : holdShift;
