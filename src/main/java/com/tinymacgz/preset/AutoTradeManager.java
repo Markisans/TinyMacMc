@@ -230,7 +230,7 @@ public class AutoTradeManager {
             unchangedAttempts = 0;
         }
 
-        // Ambil hasil trade langsung di slot 2 dengan API native MC 26.1.2 (ContainerInput.QUICK_MOVE)
+        // Ambil hasil trade langsung di slot 2 dengan API native MC 26.2 (ContainerInput.QUICK_MOVE)
         try {
             mc.gameMode.handleContainerInput(menu.containerId, 2, 0, ContainerInput.QUICK_MOVE, mc.player);
         } catch (Exception e) {

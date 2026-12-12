@@ -1,4 +1,4 @@
-# TinyMacGz (Minecraft Java 26.1.2 - Fabric Client)
+# TinyMacGz (Minecraft Java 26.2 - Fabric Client)
 
 Mod client-side universal untuk merekam dan memutar ulang input mouse & keyboard secara presisi, dilengkapi GUI in-game & Mod Menu, Background/Minimize Mode, Natural Timing, Auto-Login, dan Auto-Resume.
 
@@ -13,5 +13,5 @@ Mod client-side universal untuk merekam dan memutar ulang input mouse & keyboard
 
 ## Cara Build di GitHub Actions
 1. Push seluruh isi folder `TinyMacGz` ke repository GitHub.
-2. Buka tab **Actions** dan jalankan workflow **Build TinyMacGz (MC 26.1.2)**.
-3. Unduh artifact `TinyMacGz-26.1.2`, ekstrak `.jar`, lalu pindahkan ke folder `.minecraft/mods/`.
+2. Buka tab **Actions** dan jalankan workflow **Build TinyMacGz (MC 26.2)**.
+3. Unduh artifact `TinyMacGz-26.2`, ekstrak `.jar`, lalu pindahkan ke folder `.minecraft/mods/`.

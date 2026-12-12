@@ -3,7 +3,7 @@
   "id": "tinymacgz",
   "version": "${version}",
   "name": "TinyMacGz",
-  "description": "Universal client-side macro recorder, natural timing player & auto-login for Minecraft 26.1.2.",
+  "description": "Universal client-side macro recorder, natural timing player, auto-login & auto-farm for Minecraft 26.2.",
   "authors": [
     "TinyMacGz"
   ],
@@ -24,7 +24,7 @@
   ],
   "depends": {
     "fabricloader": ">=0.18.4",
-    "minecraft": "~26.1",
+    "minecraft": "~26.2",
     "java": ">=25",
     "fabric-api": "*"
   }
