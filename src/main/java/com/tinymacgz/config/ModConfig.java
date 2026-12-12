@@ -116,13 +116,14 @@ public class ModConfig {
     public double presetAutoFarmWalkStopMargin = 0.14;
     public double presetAutoFarmSprintSpeed = 7.2;
     public double presetAutoFarmSprintStopMargin = 0.28;
-    public double presetAutoFarmFlySpeed = 10.8;
-    public double presetAutoFarmFlyStopMargin = 0.42;
+    public double presetAutoFarmFlySpeed = 21.6;
+    public double presetAutoFarmFlyStopMargin = 0.85;
 
     // Parameter panen, tanam, smart sell & timing
-    public int presetAutoFarmHarvestStep = 5;
-    public int presetAutoFarmPlantStep = 3;
-    public int presetAutoFarmPitch = 72;
+    public int presetAutoFarmConfigRev = 2;
+    public int presetAutoFarmHarvestStep = 3;
+    public int presetAutoFarmPlantStep = 5;
+    public int presetAutoFarmPitch = 74;
     public int presetAutoFarmSafeEmptySlots = 5;
     public int presetAutoFarmTurnDelayMs = 135;
     public String presetAutoFarmSellCommand = "/sellall inventory";
@@ -250,6 +251,14 @@ public class ModConfig {
         if (!"HOLD".equals(presetAutoFarmClickType) && !"TAP".equals(presetAutoFarmClickType)) {
             presetAutoFarmClickType = "HOLD";
         }
+        // Migrasi otomatis 1x dari versi lama (v1.6.0-v1.6.7):
+        // Harvest IX di server terbukti 3x3 & pitch optimal 72° agar tidak skip tepi kiri/ujung
+        if (presetAutoFarmConfigRev < 2) {
+            if (presetAutoFarmHarvestStep == 5) presetAutoFarmHarvestStep = 3;
+            if (presetAutoFarmPitch == 64) presetAutoFarmPitch = 72;
+            if (presetAutoFarmFlySpeed <= 11.5) presetAutoFarmFlySpeed = 21.6;
+            presetAutoFarmConfigRev = 2;
+        }
         if (presetAutoFarmHarvestStep < 1) presetAutoFarmHarvestStep = 1;
         if (presetAutoFarmHarvestStep > 9) presetAutoFarmHarvestStep = 9;
         if (presetAutoFarmPlantStep < 1) presetAutoFarmPlantStep = 1;
@@ -267,8 +276,8 @@ public class ModConfig {
         if (presetAutoFarmWalkStopMargin < 0.05 || presetAutoFarmWalkStopMargin > 2.5) presetAutoFarmWalkStopMargin = 0.14;
         if (presetAutoFarmSprintSpeed < 1.0 || presetAutoFarmSprintSpeed > 35.0) presetAutoFarmSprintSpeed = 7.2;
         if (presetAutoFarmSprintStopMargin < 0.05 || presetAutoFarmSprintStopMargin > 3.0) presetAutoFarmSprintStopMargin = 0.28;
-        if (presetAutoFarmFlySpeed < 2.0 || presetAutoFarmFlySpeed > 40.0) presetAutoFarmFlySpeed = 10.8;
-        if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 3.5) presetAutoFarmFlyStopMargin = 0.42;
+        if (presetAutoFarmFlySpeed < 2.0 || presetAutoFarmFlySpeed > 45.0) presetAutoFarmFlySpeed = 21.6;
+        if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 4.0) presetAutoFarmFlyStopMargin = 0.85;
         if (presetAutoFarmKey == 0) presetAutoFarmKey = -1;
     }
 
