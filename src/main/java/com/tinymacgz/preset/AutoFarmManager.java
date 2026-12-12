@@ -25,6 +25,11 @@ import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import org.lwjgl.glfw.GLFW;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
+import java.time.LocalTime;
+import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Random;
@@ -60,6 +65,34 @@ public class AutoFarmManager {
     }
 
     private record SectorRange(double startShift, double endShift, int widthBlocks, int estimatedBlocks) {
+    }
+
+    private enum StripMaturityStatus {
+        READY,
+        YOUNG,
+        UNKNOWN
+    }
+
+    private record StripMatureScan(
+            int matureCount,
+            int totalFarmSpots,
+            int unloadedSpots,
+            double minMatureSweep,
+            double maxMatureSweep
+    ) {
+        double ratio() {
+            return (totalFarmSpots <= 0) ? -1.0 : (matureCount / (double) totalFarmSpots);
+        }
+
+        StripMaturityStatus status() {
+            if (totalFarmSpots > 0 && ratio() >= 0.35) {
+                return StripMaturityStatus.READY;
+            }
+            if (unloadedSpots > 0) {
+                return StripMaturityStatus.UNKNOWN;
+            }
+            return StripMaturityStatus.YOUNG;
+        }
     }
 
     private enum FarmState {
@@ -127,6 +160,41 @@ public class AutoFarmManager {
     private float navLockedYaw = 0.0F;
     private long moveStateStartMs = 0L;
     private int edgeClickTicks = 0;
+    private int edgeCloseTicks = 0;
+    private int edgeClicksFired = 0;
+
+    // A. Verifikasi hasil panen per-strip & per-sektor (revisit bila masih ada sisa matang)
+    private static final int MAX_STRIP_REVISITS = 2;
+    private int currentStripRevisits = 0;
+    private int sectorVerifyPasses = 0;
+    private boolean revisitSlowMode = false;
+    private double revisitEndSweep = Double.NaN;
+
+    // B & D & E. Status khusus: fallback tanam FULL, cek ulang strip muda, antrean khusus farmland kosong, & verifikasi chunk UNKNOWN
+    private boolean fullModePlantOnlyFallback = false;
+    private boolean currentStripNeedsArrivalMaturityCheck = false;
+    private final List<Double> deferredYoungStripCenters = new ArrayList<>();
+    private final List<Double> deferredJustHarvestedCenters = new ArrayList<>();
+    private final List<Double> deferredEmptyStripCenters = new ArrayList<>();
+    private boolean deferredRecheckMode = false;
+    private int deferredRecheckPasses = 0;
+    private boolean deferredEmptyPlantMode = false;
+    private int deferredEmptyPlantPasses = 0;
+
+    // D. Pemulihan posisi jeda (Auto Eat / GUI) agar tidak meluncur melewati tanaman tanpa panen/tanam
+    private boolean wasPaused = false;
+    private double pauseSavedSweep = Double.NaN;
+    private double pauseSavedShift = Double.NaN;
+
+    // F. Log diagnostik per-strip (koordinat, sisa matang, alasan klik dilewati)
+    private static final DateTimeFormatter LOG_TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
+    private int stripClicksFired = 0;
+    private int stripSkipWater = 0;
+    private int stripSkipNonCrop = 0;
+    private int stripSkipCooldown = 0;
+    private int stripSkipShiftWait = 0;
+    private int stripSkipAlreadyPlanted = 0;
+    private int stripPauseCount = 0;
 
     // Detected crop & seed budget for current sector
     private CropKind activeCrop = CropKind.CARROT;
@@ -356,13 +424,18 @@ public class AutoFarmManager {
             return "Farm:Jual";
         }
         if (!sectors.isEmpty() && state != FarmState.IDLE) {
-            String p = (phase == Phase.PLANT) ? "Tanam" : "Panen";
+            String p = (phase == Phase.PLANT) ? "Tanam" : (revisitSlowMode ? "Ulang" : "Panen");
+            String secPrefix = deferredEmptyPlantMode
+                    ? "Isi"
+                    : (deferredRecheckMode
+                        ? "Cek"
+                        : ("S" + (currentSectorIndex + 1) + "/" + sectors.size()));
             String axisInfo = "";
             if (currentStripIndex >= 0 && currentStripIndex < stripCenters.size()) {
                 String ax = sweepAlongX ? "Z" : "X";
                 axisInfo = String.format(" %s=%.1f", ax, stripCenters.get(currentStripIndex));
             }
-            return "Farm:S" + (currentSectorIndex + 1) + "/" + sectors.size() + " " + p + axisInfo;
+            return "Farm:" + secPrefix + " " + p + axisInfo;
         }
         String mode = switch (cfg.presetAutoFarmCycleMode) {
             case "PLANT" -> "Tanam";
@@ -674,6 +747,25 @@ public class AutoFarmManager {
         partialPlantSweepBound = Double.NaN;
         sectorPlantedUpToShift = Double.NaN;
         earlyPlantCountInSector = 0;
+        currentStripRevisits = 0;
+        sectorVerifyPasses = 0;
+        revisitSlowMode = false;
+        revisitEndSweep = Double.NaN;
+        deferredYoungStripCenters.clear();
+        deferredJustHarvestedCenters.clear();
+        fullModePlantOnlyFallback = false;
+        currentStripNeedsArrivalMaturityCheck = false;
+        deferredEmptyStripCenters.clear();
+        deferredRecheckMode = false;
+        deferredRecheckPasses = 0;
+        deferredEmptyPlantMode = false;
+        deferredEmptyPlantPasses = 0;
+        edgeCloseTicks = 0;
+        edgeClicksFired = 0;
+        wasPaused = false;
+        pauseSavedSweep = Double.NaN;
+        pauseSavedShift = Double.NaN;
+        resetStripTelemetry();
         bellRingsRemaining = 0;
     }
 
@@ -692,6 +784,25 @@ public class AutoFarmManager {
         partialPlantSweepBound = Double.NaN;
         sectorPlantedUpToShift = Double.NaN;
         earlyPlantCountInSector = 0;
+        currentStripRevisits = 0;
+        sectorVerifyPasses = 0;
+        revisitSlowMode = false;
+        revisitEndSweep = Double.NaN;
+        deferredYoungStripCenters.clear();
+        deferredJustHarvestedCenters.clear();
+        fullModePlantOnlyFallback = false;
+        currentStripNeedsArrivalMaturityCheck = false;
+        deferredEmptyStripCenters.clear();
+        deferredRecheckMode = false;
+        deferredRecheckPasses = 0;
+        deferredEmptyPlantMode = false;
+        deferredEmptyPlantPasses = 0;
+        edgeCloseTicks = 0;
+        edgeClicksFired = 0;
+        wasPaused = false;
+        pauseSavedSweep = Double.NaN;
+        pauseSavedShift = Double.NaN;
+        resetStripTelemetry();
 
         ModConfig cfg = ModConfig.get();
         if (cfg.presetAutoFarmEnabled) {
@@ -787,17 +898,53 @@ public class AutoFarmManager {
             return;
         }
 
-        // Jeda aman saat buka GUI (lepas semua tombol termasuk keyUse)
-        if (mc.screen != null) {
-            releaseKeys(mc, true, false);
+        // D. Jeda aman saat buka GUI atau Auto Eat: simpan titik sweep terakhir agar tidak meluncur melewati tanaman!
+        if (mc.screen != null || pausedByEating) {
+            if (!wasPaused) {
+                wasPaused = true;
+                if (state == FarmState.SWEEP_STRIP
+                        || state == FarmState.START_EDGE_CLICK
+                        || state == FarmState.END_EDGE_CLICK) {
+                    double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                    // Mundurkan 1.0 blok berlawanan arah sapu agar tick awal jeda ikut tersapu ulang bersih
+                    double pulledSw = curSw - (currentSweepDir * 1.0);
+                    this.pauseSavedSweep = Math.max(sweepMin + 0.50, Math.min(sweepMax - 0.50, pulledSw));
+                    this.pauseSavedShift = (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size())
+                            ? stripCenters.get(currentStripIndex)
+                            : (sweepAlongX ? mc.player.getZ() : mc.player.getX());
+                    this.stripPauseCount++;
+                }
+            }
+            releaseKeys(mc, true, pausedByEating && mc.screen == null);
             lastMovedMs = now;
             return;
         }
-        // Jeda aman saat Auto Eat sedang makan: lepas tombol gerak/fly/attack, JANGAN sentuh keyUse milik Auto Eat!
-        if (pausedByEating) {
-            releaseKeys(mc, true, true);
-            lastMovedMs = now;
-            return;
+
+        // Pulihkan posisi jika karakter sempat meluncur saat jeda Auto Eat / GUI
+        if (wasPaused) {
+            wasPaused = false;
+            if (!Double.isNaN(pauseSavedSweep) && !Double.isNaN(pauseSavedShift)
+                    && (state == FarmState.SWEEP_STRIP
+                        || state == FarmState.START_EDGE_CLICK
+                        || state == FarmState.END_EDGE_CLICK)) {
+                double savedX = sweepAlongX ? pauseSavedSweep : pauseSavedShift;
+                double savedZ = sweepAlongX ? pauseSavedShift : pauseSavedSweep;
+                double coasted = Math.hypot(mc.player.getX() - savedX, mc.player.getZ() - savedZ);
+                this.pauseSavedSweep = Double.NaN;
+                this.pauseSavedShift = Double.NaN;
+                if (coasted > 0.45) {
+                    setTargetXZFromAxes(sweepAlongX ? savedX : savedZ, sweepAlongX ? savedZ : savedX);
+                    this.navLockedYaw = getSweepYaw(currentSweepDir);
+                    notifyFarm(mc,
+                            "§e✦ Kembali ke titik sebelum jeda (meluncur " + String.format("%.1f", coasted) + " blk)...",
+                            0xFFFFCC44, 3000L);
+                    startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+                    return;
+                }
+            } else {
+                this.pauseSavedSweep = Double.NaN;
+                this.pauseSavedShift = Double.NaN;
+            }
         }
 
         // Inisialisasi sesi saat baru dinyalakan
@@ -919,7 +1066,7 @@ public class AutoFarmManager {
         this.currentSweepDir = this.sweepStartDir;
 
         // Deteksi jenis tanaman di lantai ini (All Crops)
-        this.activeCrop = detectFloorCrop(mc);
+        this.activeCrop = detectFloorCrop(mc, cfg, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
 
         // Hitung pembagian sektor otomatis sesuai kapasitas tas & kebutuhan bibit
         buildSectors(mc, cfg);
@@ -930,6 +1077,25 @@ public class AutoFarmManager {
         this.partialPlantSweepBound = Double.NaN;
         this.sectorPlantedUpToShift = Double.NaN;
         this.earlyPlantCountInSector = 0;
+        this.currentStripRevisits = 0;
+        this.sectorVerifyPasses = 0;
+        this.revisitSlowMode = false;
+        this.revisitEndSweep = Double.NaN;
+        this.deferredYoungStripCenters.clear();
+        this.deferredJustHarvestedCenters.clear();
+        this.fullModePlantOnlyFallback = false;
+        this.currentStripNeedsArrivalMaturityCheck = false;
+        this.deferredEmptyStripCenters.clear();
+        this.deferredRecheckMode = false;
+        this.deferredRecheckPasses = 0;
+        this.deferredEmptyPlantMode = false;
+        this.deferredEmptyPlantPasses = 0;
+        this.edgeCloseTicks = 0;
+        this.edgeClicksFired = 0;
+        this.wasPaused = false;
+        this.pauseSavedSweep = Double.NaN;
+        this.pauseSavedShift = Double.NaN;
+        resetStripTelemetry();
         this.consecutiveFailedSells = 0;
         this.sellBackoffUntilMs = 0L;
         this.pendingSellCommand = null;
@@ -951,18 +1117,27 @@ public class AutoFarmManager {
         if (this.phase == Phase.HARVEST) {
             int skipResult = findFirstHarvestableStrip(mc, cfg, this.lockedFloorBlockY);
             if (skipResult < 0) {
-                // Seluruh lantai tidak punya strip yang matang (>=35%):
-                // Jika mode FULL dan masih ada banyak farmland kosong yang belum ditanam, langsung bantu tanam saja!
+                // B. Seluruh lantai tidak punya strip yang matang (>=35%):
+                // Jika mode FULL dan masih ada farmland kosong yang belum ditanam, jalankan mode fallback TANAM untuk SEMUA sektor!
                 if ("FULL".equals(cfg.presetAutoFarmCycleMode)) {
                     int emptyOnFloor = countEmptyFarmlandInBand(mc, shiftMin, shiftMax);
-                    if (emptyOnFloor >= 20 && countItemAllSlots(mc.player.getInventory(), activeCrop.seedItem) > 0) {
+                    if ((emptyOnFloor >= 1 || emptyOnFloor < 0) && countItemAllSlots(mc.player.getInventory(), activeCrop.seedItem) > 0) {
+                        this.fullModePlantOnlyFallback = true;
                         this.phase = Phase.PLANT;
-                        this.currentSectorIndex = 0;
                         this.sectorPlantedUpToShift = Double.NaN;
-                        setupSectorPlan(cfg, 0, Phase.PLANT);
-                        if (advanceToNextUnplantedStrip(mc, cfg)) {
-                            notifyFarm(mc, "§b✦ Tanaman masih muda — langsung menanam farmland kosong saja!", 0xFF66EEFF, 5000L);
+                        boolean foundPlantSector = false;
+                        for (int sIdx = 0; sIdx < sectors.size(); sIdx++) {
+                            this.currentSectorIndex = sIdx;
+                            setupSectorPlan(cfg, sIdx, Phase.PLANT);
+                            if (advanceToNextUnplantedStrip(mc, cfg)) {
+                                foundPlantSector = true;
+                                break;
+                            }
+                        }
+                        if (foundPlantSector) {
+                            notifyFarm(mc, "§b✦ Tanaman masih muda — langsung menanam farmland kosong di semua sektor!", 0xFF66EEFF, 5000L);
                         } else {
+                            this.fullModePlantOnlyFallback = false;
                             stop(mc, "§e✦ Lantai ini sudah dipanen & belum matang — tidak ada yang perlu dipanen!", true);
                             return;
                         }
@@ -1021,6 +1196,14 @@ public class AutoFarmManager {
         if (queuedPreSell) extra += " [Jual dulu]";
         String shiftAx = sweepAlongX ? "Z" : "X";
         int activeStep = (this.phase == Phase.PLANT) ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
+        appendFarmLog(String.format(
+                "=== SESSION START | mode=%s crop=%s P1=(%d,%d) P2=(%d,%d) stepH=%d stepP=%d sectors=%d skippedYoung=%d flyY=%.2f ===",
+                cfg.presetAutoFarmCycleMode, activeCrop.displayName,
+                cfg.presetAutoFarmP1X, cfg.presetAutoFarmP1Z,
+                cfg.presetAutoFarmP2X, cfg.presetAutoFarmP2Z,
+                cfg.presetAutoFarmHarvestStep, cfg.presetAutoFarmPlantStep,
+                sectors.size(), skippedStrips, this.lockedFlyY
+        ), true);
         notifyFarm(mc,
                 String.format("§a✦ Farm (%s • %s) | Step=%d | Strip %s=%.1f | FlyY=%.2f%s",
                         modeDesc, activeCrop.displayName, activeStep, shiftAx, startShift,
@@ -1065,27 +1248,32 @@ public class AutoFarmManager {
     }
 
     /**
-     * Menghitung rasio (0.0 .. 1.0) tanaman matang pada 1 strip di lapisan crop lantai ini saja (floorY + 1).
-     * Mengembalikan -1.0 jika tidak ada chunk termuat di strip tersebut.
+     * A & D. Memindai SELURUH blok di lapisan crop (floorY + 1) sepanjang 1 strip secara eksak,
+     * sekaligus menghitung blok di chunk yang belum dimuat (unloadedSpots) agar tidak salah menilai kematangan!
      */
-    private double getStripMatureRatio(Minecraft mc, double centerShift, int step, int floorY) {
-        if (mc == null || mc.level == null) return -1.0;
+    private StripMatureScan scanStripMatureExact(Minecraft mc, double centerShift, int step, int floorY) {
+        if (mc == null || mc.level == null) {
+            return new StripMatureScan(0, 0, 1, Double.NaN, Double.NaN);
+        }
         int halfR = step / 2;
         int cShiftBlock = (int) Math.floor(centerShift);
         int sMin = (int) Math.floor(sweepMin);
         int sMax = (int) Math.floor(sweepMax) - 1;
-        int sampleStep = Math.max(1, (sMax - sMin + 1) / 28);
         int cropY = floorY + 1;
 
         int totalFarmSpots = 0;
         int matureCount = 0;
+        int unloadedSpots = 0;
+        double minMatSw = Double.POSITIVE_INFINITY;
+        double maxMatSw = Double.NEGATIVE_INFINITY;
 
-        for (int s = sMin; s <= sMax; s += sampleStep) {
+        for (int s = sMin; s <= sMax; s++) {
             for (int off = -halfR; off <= halfR; off++) {
                 int bx = sweepAlongX ? s : (cShiftBlock + off);
                 int bz = sweepAlongX ? (cShiftBlock + off) : s;
                 BlockPos floorPos = new BlockPos(bx, floorY, bz);
                 if (!mc.level.hasChunkAt(floorPos)) {
+                    unloadedSpots++;
                     continue;
                 }
                 BlockState floorSt = mc.level.getBlockState(floorPos);
@@ -1094,46 +1282,84 @@ public class AutoFarmManager {
                     totalFarmSpots++;
                     if (isMatureCropState(cropSt)) {
                         matureCount++;
+                        double swCenter = s + 0.5;
+                        if (swCenter < minMatSw) minMatSw = swCenter;
+                        if (swCenter > maxMatSw) maxMatSw = swCenter;
                     }
                 } else if (floorSt.is(Blocks.FARMLAND) || floorSt.is(Blocks.SOUL_SAND)) {
-                    // Farmland kosong ikut dihitung sebagai belum matang
                     totalFarmSpots++;
                 }
             }
         }
-        if (totalFarmSpots == 0) {
-            return -1.0;
+
+        if (matureCount == 0) {
+            return new StripMatureScan(0, totalFarmSpots, unloadedSpots, Double.NaN, Double.NaN);
         }
-        return matureCount / (double) totalFarmSpots;
+        return new StripMatureScan(matureCount, totalFarmSpots, unloadedSpots, minMatSw, maxMatSw);
+    }
+
+    private void recordDeferredYoungStrip(double centerShift) {
+        for (double existing : deferredYoungStripCenters) {
+            if (Math.abs(existing - centerShift) < 0.25) {
+                return;
+            }
+        }
+        deferredYoungStripCenters.add(centerShift);
+    }
+
+    private void recordDeferredEmptyStrip(double centerShift) {
+        for (double existing : deferredEmptyStripCenters) {
+            if (Math.abs(existing - centerShift) < 0.25) {
+                return;
+            }
+        }
+        deferredEmptyStripCenters.add(centerShift);
+    }
+
+    private boolean isDeferredYoungStrip(double centerShift) {
+        for (double existing : deferredYoungStripCenters) {
+            if (Math.abs(existing - centerShift) < 0.25) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**
-     * Strip dianggap siap panen HANYA jika minimal 35% tanamannya matang (bukan 1 tanaman nyasar!).
-     * Jika chunk belum termuat (ratio < 0), dianggap siap panen agar tidak salah skip di lahan super panjang.
+     * E. Mencatat strip muda yang dilewati ke antrean strip muda, DAN jika masih punya farmland kosong
+     * pada mode FULL, ikut mencatat ke antrean terpisah deferredEmptyStripCenters agar pasti ditanami!
      */
-    private boolean isStripReadyToHarvest(Minecraft mc, double centerShift, int step, int floorY) {
-        double ratio = getStripMatureRatio(mc, centerShift, step, floorY);
-        return ratio < 0.0 || ratio >= 0.35;
+    private void recordSkippedYoungStrip(Minecraft mc, ModConfig cfg, double centerShift) {
+        recordDeferredYoungStrip(centerShift);
+        if ("FULL".equals(cfg.presetAutoFarmCycleMode)
+                && stripHasEmptyFarmland(mc, centerShift, cfg.presetAutoFarmHarvestStep)) {
+            recordDeferredEmptyStrip(centerShift);
+        }
     }
 
     /**
-     * Mencari strip pertama yang benar-benar siap panen (>=35% matang) sejak sektor 0.
-     * Mengembalikan jumlah strip muda/sudah dipanen yang dilewati, atau -1 jika SELURUH lantai belum matang.
+     * B, D, E. Mencari strip pertama yang siap panen (READY) atau belum termuat (UNKNOWN — akan diverifikasi saat tiba).
+     * Strip muda yang dilewati dicatat ke deferredYoungStripCenters (+ deferredEmptyStripCenters bila ada farmland kosong).
      */
     private int findFirstHarvestableStrip(Minecraft mc, ModConfig cfg, int floorY) {
         int step = cfg.presetAutoFarmHarvestStep;
         int firstMatureSec = -1;
         int firstMatureStrip = -1;
+        boolean pickedUnknown = false;
         int totalSkipped = 0;
 
         for (int sIdx = 0; sIdx < sectors.size(); sIdx++) {
             List<Double> plan = computeStripCentersForSector(cfg, sIdx, Phase.HARVEST);
             for (int stIdx = 0; stIdx < plan.size(); stIdx++) {
-                if (isStripReadyToHarvest(mc, plan.get(stIdx), step, floorY)) {
+                double c = plan.get(stIdx);
+                StripMaturityStatus st = scanStripMatureExact(mc, c, step, floorY).status();
+                if (st == StripMaturityStatus.READY || st == StripMaturityStatus.UNKNOWN) {
                     firstMatureSec = sIdx;
                     firstMatureStrip = stIdx;
+                    pickedUnknown = (st == StripMaturityStatus.UNKNOWN);
                     break;
                 }
+                recordSkippedYoungStrip(mc, cfg, c);
                 totalSkipped++;
             }
             if (firstMatureSec >= 0) {
@@ -1148,13 +1374,14 @@ public class AutoFarmManager {
         this.currentSectorIndex = firstMatureSec;
         setupSectorPlan(cfg, this.currentSectorIndex, Phase.HARVEST);
         this.currentStripIndex = Math.min(firstMatureStrip, Math.max(0, stripCenters.size() - 1));
+        this.currentStripNeedsArrivalMaturityCheck = pickedUnknown;
 
-        // Jika sebagian strip awal di sektor ini sudah terpanen & tertanam ulang, catat batasnya agar fase Tanam tidak mengulanginya
+        // Jika sebagian strip awal di sektor ini sudah terpanen & tertanam penuh (0 farmland kosong), catat batasnya
         if (this.currentStripIndex > 0) {
             double firstHarvestCenter = stripCenters.get(this.currentStripIndex);
             double skippedBoundary = firstHarvestCenter - (shiftDirection * (step / 2.0));
             int emptyInSkipped = countEmptyFarmlandInBand(mc, sectors.get(firstMatureSec).startShift(), skippedBoundary);
-            if (emptyInSkipped >= 0 && emptyInSkipped < 20) {
+            if (emptyInSkipped == 0) {
                 this.sectorPlantedUpToShift = skippedBoundary;
             }
         }
@@ -1162,19 +1389,32 @@ public class AutoFarmManager {
     }
 
     /**
-     * Melewati strip panen yang sudah dipanen / masih bibit muda (<35% matang) di dalam sektor saat ini.
+     * B, D, E. Melewati strip muda (YOUNG) di sektor saat ini sambil mencatatnya (+ mencatat farmland kosong terpisah).
+     * Strip UNKNOWN (chunk belum dimuat) didekati dulu lalu diverifikasi ulang saat tiba sebelum dipanen.
      */
     private boolean advanceToNextMatureStripInSector(Minecraft mc, ModConfig cfg) {
         if (phase != Phase.HARVEST) {
+            this.currentStripNeedsArrivalMaturityCheck = false;
             return currentStripIndex < stripCenters.size();
         }
         int step = cfg.presetAutoFarmHarvestStep;
         while (currentStripIndex < stripCenters.size()) {
-            if (isStripReadyToHarvest(mc, stripCenters.get(currentStripIndex), step, this.lockedFloorBlockY)) {
+            double c = stripCenters.get(currentStripIndex);
+            StripMaturityStatus st = scanStripMatureExact(mc, c, step, this.lockedFloorBlockY).status();
+            if (st == StripMaturityStatus.READY) {
+                this.currentStripNeedsArrivalMaturityCheck = false;
                 return true;
+            }
+            if (st == StripMaturityStatus.UNKNOWN) {
+                this.currentStripNeedsArrivalMaturityCheck = true;
+                return true;
+            }
+            if (!deferredRecheckMode) {
+                recordSkippedYoungStrip(mc, cfg, c);
             }
             currentStripIndex++;
         }
+        this.currentStripNeedsArrivalMaturityCheck = false;
         return false;
     }
 
@@ -1217,32 +1457,52 @@ public class AutoFarmManager {
     }
 
     /**
-     * Menghitung pusat strip presisi mulai tepat dari tepi awal sektor (startEdge) ke tepi akhir (endEdge):
-     * - Untuk step=5 (5x5): strip pertama SELALU tepat di tengah blok ke-3 dari tepi (cakupan blok 1,2,[3],4,5 -> 0 skip kiri!)
-     * - Untuk step=3 (3x3): strip pertama SELALU tepat di tengah blok ke-2 dari tepi (cakupan blok 1,[2],3 -> 0 skip kiri!)
+     * C. Menghitung pusat strip presisi dengan OVERLAP 1 BLOK (stride = max(1, step - 1))
+     * dan SELALU tepat di tengah blok (x.5) agar error lateral ±0.9 blok tetap 100% tercover tanpa celah 1 blok!
+     * - Step 3 (3x3): jarak antar strip = 2 blok (misal 787.5, 785.5, 783.5, ...)
+     * - Step 5 (5x5): jarak antar strip = 4 blok (misal 786.5, 782.5, 778.5, ...)
      */
     private List<Double> buildExactStripCenters(double startEdge, double endEdge, int step) {
         List<Double> centers = new ArrayList<>();
         double span = Math.abs(endEdge - startEdge);
-        double dir = (endEdge >= startEdge) ? 1.0 : -1.0;
-        double half = step / 2.0;
-
-        if (span <= step + 0.05) {
-            centers.add((startEdge + endEdge) / 2.0);
+        if (span < 0.5) {
             return centers;
         }
+        int radius = Math.max(0, step / 2);
+        int stride = Math.max(1, step - 1);
 
-        double covered = 0.0;
-        while (covered + step < span - 0.05) {
-            double center = startEdge + dir * (covered + half);
-            centers.add(center);
-            covered += step;
-        }
-
-        // Strip terakhir: selalu di-clamp tepat half blok dari endEdge agar tepi ujung juga 100% terjangkau!
-        double lastCenter = endEdge - dir * half;
-        if (centers.isEmpty() || Math.abs(lastCenter - centers.get(centers.size() - 1)) > 0.4) {
-            centers.add(lastCenter);
+        if (endEdge >= startEdge) {
+            int startBlk = (int) Math.floor(startEdge);
+            int endBlk = (int) Math.ceil(endEdge) - 1;
+            if (endBlk < startBlk) {
+                return centers;
+            }
+            int firstBlk = Math.min(endBlk, startBlk + radius);
+            int lastBlk = Math.max(startBlk, endBlk - radius);
+            int b = firstBlk;
+            while (b < lastBlk) {
+                centers.add(b + 0.5);
+                b += stride;
+            }
+            if (centers.isEmpty() || Math.abs((lastBlk + 0.5) - centers.get(centers.size() - 1)) > 0.1) {
+                centers.add(lastBlk + 0.5);
+            }
+        } else {
+            int startBlk = (int) Math.ceil(startEdge) - 1;
+            int endBlk = (int) Math.floor(endEdge);
+            if (startBlk < endBlk) {
+                return centers;
+            }
+            int firstBlk = Math.max(endBlk, startBlk - radius);
+            int lastBlk = Math.min(startBlk, endBlk + radius);
+            int b = firstBlk;
+            while (b > lastBlk) {
+                centers.add(b + 0.5);
+                b -= stride;
+            }
+            if (centers.isEmpty() || Math.abs((lastBlk + 0.5) - centers.get(centers.size() - 1)) > 0.1) {
+                centers.add(lastBlk + 0.5);
+            }
         }
         return centers;
     }
@@ -1296,73 +1556,75 @@ public class AutoFarmManager {
     }
 
     /**
-     * Menghitung jumlah blok farmland kosong (tanpa tanaman di atasnya) dalam pita [shiftA .. shiftB].
-     * Mengembalikan estimasi total blok kosong di pita tersebut (atau -1 jika chunk tidak termuat).
+     * A. Menghitung jumlah blok farmland kosong secara MENYELURUH (setiap blok, tanpa sampling!) dalam pita [shiftA .. shiftB].
+     * Mengembalikan jumlah eksak bila seluruh chunk termuat, estimasi proporsional bila sebagian belum dimuat, atau -1 bila 0 chunk termuat.
      */
     private int countEmptyFarmlandInBand(Minecraft mc, double shiftA, double shiftB) {
         if (mc == null || mc.level == null) return -1;
-        int floorY = (int) Math.floor(this.lockedFloorY - 0.5);
+        int floorY = this.lockedFloorBlockY;
         int shMin = (int) Math.floor(Math.min(shiftA, shiftB));
         int shMax = (int) Math.ceil(Math.max(shiftA, shiftB)) - 1;
         int swMin = (int) Math.floor(sweepMin);
         int swMax = (int) Math.floor(sweepMax) - 1;
         if (shMax < shMin || swMax < swMin) return 0;
 
-        int swStep = Math.max(1, (swMax - swMin + 1) / 32);
-        int sampledTotal = 0;
-        int sampledEmpty = 0;
+        int loadedTotal = 0;
+        int unloadedTotal = 0;
+        int emptyCount = 0;
 
         for (int sh = shMin; sh <= shMax; sh++) {
-            for (int sw = swMin; sw <= swMax; sw += swStep) {
+            for (int sw = swMin; sw <= swMax; sw++) {
                 int bx = sweepAlongX ? sw : sh;
                 int bz = sweepAlongX ? sh : sw;
                 BlockPos base = new BlockPos(bx, floorY, bz);
                 if (!mc.level.hasChunkAt(base)) {
+                    unloadedTotal++;
                     continue;
                 }
-                sampledTotal++;
+                loadedTotal++;
                 if (isEmptyFarmlandColumn(mc, bx, bz, floorY)) {
-                    sampledEmpty++;
+                    emptyCount++;
                 }
             }
         }
 
-        if (sampledTotal == 0) {
+        if (loadedTotal == 0) {
             return -1;
         }
-        int totalBandBlocks = (shMax - shMin + 1) * (swMax - swMin + 1);
-        return (int) Math.round((sampledEmpty / (double) sampledTotal) * totalBandBlocks);
+        if (unloadedTotal == 0) {
+            return emptyCount;
+        }
+        return (int) Math.round((emptyCount / (double) loadedTotal) * (loadedTotal + unloadedTotal));
     }
 
     /**
-     * Cek apakah 1 strip tanam (berpusat di centerShift selebar step) masih memiliki farmland kosong.
-     * Jika chunk belum termuat, kembalikan true (aman, jangan skip).
+     * A. Pemeriksaan MENYELURUH (setiap blok, tanpa sampling!) apakah 1 strip tanam masih memiliki farmland kosong.
+     * Jika masih ada 1 blok kosong saja atau ada chunk yang belum dimuat, mengembalikan true agar strip TIDAK pernah salah dilewati!
      */
     private boolean stripHasEmptyFarmland(Minecraft mc, double centerShift, int step) {
         if (mc == null || mc.level == null) return true;
-        int floorY = (int) Math.floor(this.lockedFloorY - 0.5);
+        int floorY = this.lockedFloorBlockY;
         int halfR = step / 2;
         int cShiftBlock = (int) Math.floor(centerShift);
         int swMin = (int) Math.floor(sweepMin);
         int swMax = (int) Math.floor(sweepMax) - 1;
-        int swStep = Math.max(1, (swMax - swMin + 1) / 32);
 
-        boolean anyChunkLoaded = false;
-        for (int sw = swMin; sw <= swMax; sw += swStep) {
+        boolean anyUnloaded = false;
+        for (int sw = swMin; sw <= swMax; sw++) {
             for (int off = -halfR; off <= halfR; off++) {
                 int bx = sweepAlongX ? sw : (cShiftBlock + off);
                 int bz = sweepAlongX ? (cShiftBlock + off) : sw;
                 BlockPos p = new BlockPos(bx, floorY, bz);
                 if (!mc.level.hasChunkAt(p)) {
+                    anyUnloaded = true;
                     continue;
                 }
-                anyChunkLoaded = true;
                 if (isEmptyFarmlandColumn(mc, bx, bz, floorY)) {
                     return true;
                 }
             }
         }
-        return !anyChunkLoaded;
+        return anyUnloaded;
     }
 
     private boolean isEmptyFarmlandColumn(Minecraft mc, int bx, int bz, int floorY) {
@@ -1431,7 +1693,29 @@ public class AutoFarmManager {
 
         if (arrived) {
             releaseKeys(mc, true, false);
+            // D. Jika strip ini sebelumnya berstatus UNKNOWN (chunk belum termuat saat jauh),
+            // verifikasi ulang sekarang setelah karakter tiba & chunk termuat sebelum mulai mengklik!
+            if (phase == Phase.HARVEST && currentStripNeedsArrivalMaturityCheck
+                    && !stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size()) {
+                this.currentStripNeedsArrivalMaturityCheck = false;
+                double curShiftC = stripCenters.get(currentStripIndex);
+                StripMatureScan arrivalScan = scanStripMatureExact(mc, curShiftC, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
+                if (arrivalScan.status() == StripMaturityStatus.YOUNG) {
+                    appendFarmLog(String.format(
+                            "[ARRIVAL_SKIP_YOUNG] Strip %d (%s=%.1f) terkonfirmasi muda (%.1f%%) setelah chunk dimuat",
+                            currentStripIndex + 1, sweepAlongX ? "Z" : "X", curShiftC,
+                            arrivalScan.totalFarmSpots() > 0 ? arrivalScan.ratio() * 100.0 : 0.0
+                    ), false);
+                    if (!deferredRecheckMode) {
+                        recordSkippedYoungStrip(mc, cfg, curShiftC);
+                    }
+                    skipConfirmedYoungStripOnArrival(mc, cfg, now);
+                    return;
+                }
+            }
             this.edgeClickTicks = 0;
+            this.edgeCloseTicks = 0;
+            this.edgeClicksFired = 0;
             this.lastMoveCheckX = mc.player.getX();
             this.lastMoveCheckZ = mc.player.getZ();
             this.lastMovedMs = now;
@@ -1524,7 +1808,9 @@ public class AutoFarmManager {
                 onStripCompleted(mc, cfg, now);
                 return;
             }
-            double edgeSweep = getStripEdgeCoord(currentSweepDir, false);
+            double edgeSweep = Double.isNaN(revisitEndSweep)
+                    ? getStripEdgeCoord(currentSweepDir, false)
+                    : revisitEndSweep;
             double desiredShift = stripCenters.get(currentStripIndex);
             edgeTargetX = sweepAlongX ? edgeSweep : desiredShift;
             edgeTargetZ = sweepAlongX ? desiredShift : edgeSweep;
@@ -1552,27 +1838,39 @@ public class AutoFarmManager {
         mc.options.keyLeft.setDown(predRight < -0.12);
         mc.options.keySprint.setDown(false);
 
-        applySafeCropClickKeys(mc, cfg, isFlying, now);
+        boolean clickedThisTick = applySafeCropClickKeys(mc, cfg, isFlying, now);
         keysControlled = true;
 
-        // Panen instant-break cukup 3 tick (150ms); Tanam wajib tunggu Shift aktif (guard 550ms anti-double-tap) dulu!
+        // #8. Validasi penyelesaian klik di tepi strip:
+        // Hitung edgeCloseTicks hanya saat posisi sudah dekat tepi & Shift sinkron, dan pastikan minimal 1 klik nyata
+        // benar-benar terpicu (atau blok tepi terkonfirmasi sudah bersih/tertanam di world) sebelum keluar dari tepi!
         boolean closeToEdge = Math.abs(errFwd) <= 0.38 && Math.abs(errRight) <= 0.25;
         boolean plantSneakSynced = (phase != Phase.PLANT) || (mc.options.keyShift.isDown() && mc.player.isShiftKeyDown());
-        if (plantSneakSynced || edgeClickTicks >= 16) {
-            edgeClickTicks++;
-        } else {
-            // Masih menunggu Space+Shift siap setelah lepas tombol -> tahan diam di tepi tanpa maju dulu
-            edgeClickTicks = Math.min(edgeClickTicks, 15);
-            if ((now - lastMovedMs) > 900L) {
-                edgeClickTicks = 16;
+        edgeClickTicks++;
+        if (closeToEdge && plantSneakSynced) {
+            edgeCloseTicks++;
+            if (clickedThisTick) {
+                edgeClicksFired++;
             }
         }
-        int neededTicks = (phase == Phase.HARVEST) ? 3 : 5;
-        int maxTicks = (phase == Phase.HARVEST) ? 8 : 22;
-        boolean minDone = (closeToEdge && plantSneakSynced && edgeClickTicks >= neededTicks) || edgeClickTicks >= maxTicks;
 
-        if (minDone) {
+        boolean edgeVerifiedDone;
+        if (phase == Phase.HARVEST) {
+            boolean worldClear = (edgeCloseTicks >= 2)
+                    && !edgeAreaHasMatureCrop(mc, edgeTargetX, edgeTargetZ, cfg.presetAutoFarmHarvestStep);
+            edgeVerifiedDone = (closeToEdge && edgeCloseTicks >= 2 && (edgeClicksFired >= 1 || worldClear))
+                    || edgeClickTicks >= 12;
+        } else {
+            boolean worldPlanted = (edgeCloseTicks >= 2)
+                    && !edgeAreaHasEmptyFarmland(mc, edgeTargetX, edgeTargetZ, cfg.presetAutoFarmPlantStep);
+            edgeVerifiedDone = (closeToEdge && plantSneakSynced && edgeCloseTicks >= 2 && (edgeClicksFired >= 1 || worldPlanted))
+                    || edgeClickTicks >= 24;
+        }
+
+        if (edgeVerifiedDone) {
             edgeClickTicks = 0;
+            edgeCloseTicks = 0;
+            edgeClicksFired = 0;
             if (isStartEdge) {
                 this.state = FarmState.SWEEP_STRIP;
                 this.lastMoveCheckX = mc.player.getX();
@@ -1582,6 +1880,64 @@ public class AutoFarmManager {
                 onStripCompleted(mc, cfg, now);
             }
         }
+    }
+
+    private boolean edgeAreaHasMatureCrop(Minecraft mc, double cx, double cz, int step) {
+        if (mc == null || mc.level == null) return false;
+        int r = Math.min(2, Math.max(1, step / 2));
+        int cbx = (int) Math.floor(cx);
+        int cbz = (int) Math.floor(cz);
+        int cropY = this.lockedFloorBlockY + 1;
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                BlockPos p = new BlockPos(cbx + dx, cropY, cbz + dz);
+                if (mc.level.hasChunkAt(p) && isMatureCropState(mc.level.getBlockState(p))) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean edgeAreaHasEmptyFarmland(Minecraft mc, double cx, double cz, int step) {
+        if (mc == null || mc.level == null) return false;
+        int r = Math.min(2, Math.max(1, step / 2));
+        int cbx = (int) Math.floor(cx);
+        int cbz = (int) Math.floor(cz);
+        for (int dx = -r; dx <= r; dx++) {
+            for (int dz = -r; dz <= r; dz++) {
+                BlockPos p = new BlockPos(cbx + dx, this.lockedFloorBlockY, cbz + dz);
+                if (mc.level.hasChunkAt(p) && isEmptyFarmlandColumn(mc, cbx + dx, cbz + dz, this.lockedFloorBlockY)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /**
+     * D. Dipanggil saat strip UNKNOWN ternyata terkonfirmasi YOUNG setelah karakter mendekat & chunk termuat:
+     * langsung lewati strip ini tanpa mengklik tanaman muda.
+     */
+    private void skipConfirmedYoungStripOnArrival(Minecraft mc, ModConfig cfg, long now) {
+        this.currentStripRevisits = 0;
+        this.revisitSlowMode = false;
+        this.revisitEndSweep = Double.NaN;
+        resetStripTelemetry();
+        currentStripIndex++;
+
+        if (advanceToNextMatureStripInSector(mc, cfg) && currentStripIndex < stripCenters.size()) {
+            this.currentSweepDir = chooseNearestSweepDir(mc);
+            double nextShift = stripCenters.get(currentStripIndex);
+            double nextSweep = getStripEdgeCoord(currentSweepDir, true);
+            setTargetXZFromAxes(nextSweep, nextShift);
+            this.lastNavSweepTarget = nextSweep;
+            this.navLockedYaw = getSweepYaw(currentSweepDir);
+            startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+            return;
+        }
+        // Tidak ada strip matang tersisa di sektor ini -> lanjut transisi sektor/fase normal
+        onStripCompleted(mc, cfg, now);
     }
 
     private void tickSweepStrip(Minecraft mc, ModConfig cfg, long now) {
@@ -1603,7 +1959,9 @@ public class AutoFarmManager {
         }
 
         double desiredShift = stripCenters.get(currentStripIndex);
-        double endSweep = getStripEdgeCoord(currentSweepDir, false);
+        double endSweep = (!Double.isNaN(revisitEndSweep) && phase == Phase.HARVEST)
+                ? revisitEndSweep
+                : getStripEdgeCoord(currentSweepDir, false);
         if (phase == Phase.PLANT && !Double.isNaN(partialPlantSweepBound)) {
             if (currentSweepDir > 0) {
                 endSweep = Math.min(endSweep, partialPlantSweepBound);
@@ -1629,6 +1987,8 @@ public class AutoFarmManager {
         // Masuk END_EDGE_CLICK hanya ketika sudah benar-benar dekat blok ujung & kecepatan sudah teredam
         if (remainingSweep <= 0.40 && Math.abs(velSweep) <= 0.35) {
             this.edgeClickTicks = 0;
+            this.edgeCloseTicks = 0;
+            this.edgeClicksFired = 0;
             this.state = FarmState.END_EDGE_CLICK;
             return;
         }
@@ -1660,15 +2020,17 @@ public class AutoFarmManager {
         boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
         boolean shouldSprint;
         if (isFlying) {
-            boolean canSprintPhase = (phase == Phase.HARVEST)
+            // Saat revisit pembersihan sisa matang, matikan Sprint-Fly agar 100% akurat membersihkan sisa!
+            boolean canSprintPhase = !revisitSlowMode && ((phase == Phase.HARVEST)
                     ? (mouseGrabbed || cfg.presetAutoFarmHarvestStep >= 5)
-                    : (cfg.presetAutoFarmPlantStep >= 5);
+                    : (cfg.presetAutoFarmPlantStep >= 5));
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
                     && predRemaining > sprintLead;
         } else {
             shouldSprint = pressUp
+                    && !revisitSlowMode
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && phase == Phase.HARVEST
                     && predRemaining > sprintLead;
@@ -1716,6 +2078,8 @@ public class AutoFarmManager {
             lastMovedMs = now;
         } else if (mc.player.horizontalCollision && (now - lastMovedMs) > 300L && remainingSweep < 2.2) {
             this.edgeClickTicks = 0;
+            this.edgeCloseTicks = 0;
+            this.edgeClicksFired = 0;
             this.state = FarmState.END_EDGE_CLICK;
         } else if ((now - lastMovedMs) > 3500L) {
             stop(mc, "§c✦ Auto Farm berhenti: Karakter tertahan terlalu lama!", true);
@@ -1724,14 +2088,56 @@ public class AutoFarmManager {
 
     private void onStripCompleted(Minecraft mc, ModConfig cfg, long now) {
         releaseKeys(mc, true, false);
-        if (phase == Phase.HARVEST) {
-            sectorHarvestedStrips++;
+        this.lastYieldTrackSweep = Double.NaN;
+        this.revisitEndSweep = Double.NaN;
+
+        // ==================== A & F: VERIFIKASI HASIL PANEN + LOG PER-STRIP ====================
+        if (!stripCenters.isEmpty() && currentStripIndex >= 0 && currentStripIndex < stripCenters.size()) {
+            double finishedShift = stripCenters.get(currentStripIndex);
+            if (phase == Phase.HARVEST) {
+                StripMatureScan verify = scanStripMatureExact(mc, finishedShift, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
+                boolean needRevisit = verify.matureCount() >= 4 && currentStripRevisits < MAX_STRIP_REVISITS;
+                logCompletedStrip(cfg, finishedShift, verify, needRevisit ? "REVISIT" : "NEXT");
+
+                if (needRevisit) {
+                    this.currentStripRevisits++;
+                    this.revisitSlowMode = true;
+                    resetStripTelemetry();
+
+                    // Terbang langsung ke ujung terdekat dari petak matang yang terlewat (bukan seluruh 96 blok bila kecil!)
+                    double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                    double patchLow = Math.max(sweepMin + 0.50, verify.minMatureSweep() - 1.5);
+                    double patchHigh = Math.min(sweepMax - 0.50, verify.maxMatureSweep() + 1.5);
+                    if (Math.abs(curSw - patchLow) <= Math.abs(curSw - patchHigh)) {
+                        this.currentSweepDir = 1;
+                        setTargetXZFromAxes(patchLow, finishedShift);
+                        this.revisitEndSweep = patchHigh;
+                    } else {
+                        this.currentSweepDir = -1;
+                        setTargetXZFromAxes(patchHigh, finishedShift);
+                        this.revisitEndSweep = patchLow;
+                    }
+                    this.navLockedYaw = getSweepYaw(currentSweepDir);
+                    notifyFarm(mc,
+                            "§e✦ Verifikasi Strip " + (currentStripIndex + 1) + ": sisa "
+                                    + verify.matureCount() + " matang — ulangi sapu (" + currentStripRevisits + "/" + MAX_STRIP_REVISITS + ")",
+                            0xFFFFCC44, 3500L);
+                    startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+                    return;
+                }
+                sectorHarvestedStrips++;
+            } else {
+                logCompletedStrip(cfg, finishedShift, null, "NEXT");
+            }
         }
 
-        this.lastYieldTrackSweep = Double.NaN;
+        // Bersih / cap revisit tercapai -> reset counter revisit & lanjut strip berikutnya
+        this.currentStripRevisits = 0;
+        this.revisitSlowMode = false;
+        resetStripTelemetry();
         currentStripIndex++;
 
-        // Pada fase TANAM lewati strip yang sudah penuh; pada fase PANEN lewati strip yang masih bibit muda (<35% matang)!
+        // Pada fase TANAM lewati strip yang sudah penuh; pada fase PANEN lewati strip muda & catat untuk dicek ulang!
         if (phase == Phase.PLANT) {
             advanceToNextUnplantedStrip(mc, cfg);
         } else {
@@ -1747,18 +2153,111 @@ public class AutoFarmManager {
             this.lastNavSweepTarget = nextSweep;
             this.navLockedYaw = getSweepYaw(currentSweepDir);
 
-            // Putar kamera 180° halus sekali saja, lalu geser menyamping (A/D) tanpa muter kamera!
             startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
             return;
         }
 
-        // Sektor saat ini selesai pada fase saat ini!
+        // ==================== A. VERIFIKASI AKHIR SEKTOR SEBELUM PINDAH FASE TANAM ====================
+        if (!deferredRecheckMode && phase == Phase.HARVEST && sectorVerifyPasses < 1) {
+            int dirtyIdx = -1;
+            StripMatureScan dirtyScan = null;
+            for (int i = 0; i < stripCenters.size(); i++) {
+                double c = stripCenters.get(i);
+                StripMatureScan sc = scanStripMatureExact(mc, c, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
+                if (sc.matureCount() >= 6 && (!isDeferredYoungStrip(c) || sc.ratio() >= 0.35)) {
+                    dirtyIdx = i;
+                    dirtyScan = sc;
+                    break;
+                }
+            }
+            if (dirtyIdx >= 0 && dirtyScan != null) {
+                this.sectorVerifyPasses++;
+                this.currentStripIndex = dirtyIdx;
+                this.currentStripRevisits = 1;
+                this.revisitSlowMode = true;
+                resetStripTelemetry();
+
+                double targetShift = stripCenters.get(dirtyIdx);
+                double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                double patchLow = Math.max(sweepMin + 0.50, dirtyScan.minMatureSweep() - 1.5);
+                double patchHigh = Math.min(sweepMax - 0.50, dirtyScan.maxMatureSweep() + 1.5);
+                if (Math.abs(curSw - patchLow) <= Math.abs(curSw - patchHigh)) {
+                    this.currentSweepDir = 1;
+                    setTargetXZFromAxes(patchLow, targetShift);
+                    this.revisitEndSweep = patchHigh;
+                } else {
+                    this.currentSweepDir = -1;
+                    setTargetXZFromAxes(patchHigh, targetShift);
+                    this.revisitEndSweep = patchLow;
+                }
+                this.navLockedYaw = getSweepYaw(currentSweepDir);
+                appendFarmLog(String.format(
+                        "[SECTOR_VERIFY] S%d/%d revisit strip %d (%s=%.1f) remainingMature=%d",
+                        currentSectorIndex + 1, sectors.size(), dirtyIdx + 1,
+                        sweepAlongX ? "Z" : "X", targetShift, dirtyScan.matureCount()
+                ), false);
+                notifyFarm(mc,
+                        "§e✦ Verifikasi Sektor " + (currentSectorIndex + 1) + ": bersihkan "
+                                + dirtyScan.matureCount() + " sisa matang di strip " + (dirtyIdx + 1),
+                        0xFFFFCC44, 4000L);
+                startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+                return;
+            }
+        }
+
+        // ==================== E. SELESAI PASS TANAM FARMLAND KOSONG DARI SEKTOR YANG DILEWATI ====================
+        if (deferredEmptyPlantMode) {
+            this.deferredEmptyPlantMode = false;
+            String youngNote = deferredYoungStripCenters.isEmpty()
+                    ? ""
+                    : " (" + deferredYoungStripCenters.size() + " strip masih muda)";
+            appendFarmLog("=== SESSION COMPLETE (after deferred empty-farmland plant pass)" + youngNote + " ===", false);
+            stop(mc, "§a✔ Auto Farm selesai 1 lantai penuh (termasuk farmland kosong)!" + youngNote, true);
+            return;
+        }
+
+        // ==================== B. TRANSISI FASE KHUSUS PASS CEK-ULANG STRIP MUDA ====================
+        if (deferredRecheckMode) {
+            if ("FULL".equals(cfg.presetAutoFarmCycleMode) && phase == Phase.HARVEST && !deferredJustHarvestedCenters.isEmpty()) {
+                this.phase = Phase.PLANT;
+                this.stripCenters.clear();
+                this.stripCenters.addAll(deferredJustHarvestedCenters);
+                this.currentStripIndex = 0;
+                if (advanceToNextUnplantedStrip(mc, cfg)) {
+                    this.currentSweepDir = chooseNearestSweepDir(mc);
+                    double nextShift = stripCenters.get(currentStripIndex);
+                    double nextSweep = getStripEdgeCoord(currentSweepDir, true);
+                    setTargetXZFromAxes(nextSweep, nextShift);
+                    this.navLockedYaw = getSweepYaw(currentSweepDir);
+                    notifyFarm(mc, "§b✦ Tanam ulang " + deferredJustHarvestedCenters.size() + " strip cek-ulang...", 0xFF66EEFF, 3500L);
+                    startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+                    return;
+                }
+            }
+            this.deferredRecheckMode = false;
+            this.deferredJustHarvestedCenters.clear();
+            // Cek apakah masih ada strip muda lain yang ikut matang sambil tadi memanen
+            if (tryStartDeferredRecheckPass(mc, cfg, now)) {
+                return;
+            }
+            // E. Setelah cek ulang strip muda selesai, tanam semua farmland kosong dari sektor awal yang sempat dilewati!
+            if (tryStartDeferredEmptyPlantPass(mc, cfg, now)) {
+                return;
+            }
+            String youngNote = deferredYoungStripCenters.isEmpty()
+                    ? ""
+                    : " (" + deferredYoungStripCenters.size() + " strip masih muda)";
+            appendFarmLog("=== SESSION COMPLETE (after deferred recheck)" + youngNote + " ===", false);
+            stop(mc, "§a✔ Auto Farm selesai 1 lantai penuh!" + youngNote, true);
+            return;
+        }
+
+        // Sektor saat ini selesai pada fase saat ini -> masuk fase TANAM sektor ini
         if ("FULL".equals(cfg.presetAutoFarmCycleMode) && phase == Phase.HARVEST) {
             this.phase = Phase.PLANT;
             this.earlyPlantTriggered = false;
             this.resumeHarvestStripIndex = -1;
             setupSectorPlan(cfg, currentSectorIndex, Phase.PLANT);
-            // Lewati strip tanam yang sudah terisi penuh wortel & langsung belok dari ujung tempat pemain berada!
             if (advanceToNextUnplantedStrip(mc, cfg)) {
                 this.currentSweepDir = chooseNearestSweepDir(mc);
                 double nextShift = stripCenters.get(currentStripIndex);
@@ -1774,11 +2273,9 @@ public class AutoFarmManager {
                 startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
                 return;
             }
-            // Jika seluruh sektor ternyata sudah tertanam penuh, langsung lanjut ke sektor berikutnya!
         }
 
-        // Jika tadi pindah ke Fase Tanam di tengah panen (karena tas penuh saat kunci bibit),
-        // kembali langsung ke titik berhenti terakhir di strip yang sama (tanpa menyapu ulang bibit baru)!
+        // Jika tadi pindah ke Fase Tanam di tengah panen (early plant), kembali tepat ke titik berhenti terakhir!
         if ("FULL".equals(cfg.presetAutoFarmCycleMode) && phase == Phase.PLANT && earlyPlantTriggered && resumeHarvestStripIndex >= 0) {
             this.earlyPlantTriggered = false;
             this.partialPlantSweepBound = Double.NaN;
@@ -1796,7 +2293,7 @@ public class AutoFarmManager {
             double fallbackSweep = getStripEdgeCoord(currentSweepDir, true);
             double nextSweep = Double.isNaN(savedSweep)
                     ? fallbackSweep
-                    : Math.max(sweepMin + 0.42, Math.min(sweepMax - 0.42, savedSweep));
+                    : Math.max(sweepMin + 0.50, Math.min(sweepMax - 0.50, savedSweep));
             setTargetXZFromAxes(nextSweep, nextShift);
             this.navLockedYaw = getSweepYaw(currentSweepDir);
 
@@ -1807,8 +2304,6 @@ public class AutoFarmManager {
 
             startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
 
-            // Jika setelah tanam tas masih penuh:
-            // - Jual otomatis jika sisa panen masih cukup mengganti bibit, ATAU tas kritis (<= 1 slot kosong)!
             int emptyAfterEarly = countEmptySlots(mc.player.getInventory());
             if (emptyAfterEarly <= cfg.presetAutoFarmSafeEmptySlots) {
                 int dynNeed = computeDynamicSectorSeedNeeded(cfg);
@@ -1816,7 +2311,7 @@ public class AutoFarmManager {
                 int offBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
                 boolean safeSellNow = (estRem + offBackup) >= dynNeed;
                 if (safeSellNow || emptyAfterEarly <= 1) {
-                    String sellCmd = pickBestSellCommandForInventory(mc, cfg);
+                    String sellCmd = pickBestSellCommandForInventory(mc, cfg, safeSellNow);
                     if (sellCmd != null) {
                         notifyFarm(mc, "§e✦ Tas penuh setelah tanam — jual dulu sebelum lanjut panen!", 0xFFFFCC44, 3500L);
                         queueSmartSell(mc, sellCmd, emptyAfterEarly, now, FarmState.ROTATE_SMOOTH, true);
@@ -1826,7 +2321,7 @@ public class AutoFarmManager {
             return;
         }
 
-        // Lanjut ke sektor berikutnya (lewati sektor yang seluruh stripnya sudah dipanen/masih muda!)
+        // Lanjut ke sektor berikutnya (lewati sektor yang seluruh stripnya muda — sambil catat ke deferredYoungStripCenters!)
         Phase finishedPhase = this.phase;
         while (++currentSectorIndex < sectors.size()) {
             this.earlyPlantCountInSector = 0;
@@ -1835,7 +2330,13 @@ public class AutoFarmManager {
             this.resumeHarvestSweepCoord = Double.NaN;
             this.partialPlantSweepBound = Double.NaN;
             this.sectorPlantedUpToShift = Double.NaN;
-            this.phase = "PLANT".equals(cfg.presetAutoFarmCycleMode) ? Phase.PLANT : Phase.HARVEST;
+            this.sectorVerifyPasses = 0;
+            this.currentStripRevisits = 0;
+            this.revisitSlowMode = false;
+            this.currentStripNeedsArrivalMaturityCheck = false;
+            // B. Pertahankan fase PLANT untuk SEMUA sektor jika sedang dalam fallback penanaman mode FULL!
+            boolean stayPlantPhase = "PLANT".equals(cfg.presetAutoFarmCycleMode) || fullModePlantOnlyFallback;
+            this.phase = stayPlantPhase ? Phase.PLANT : Phase.HARVEST;
             setupSectorPlan(cfg, currentSectorIndex, this.phase);
 
             boolean hasWork = (this.phase == Phase.PLANT)
@@ -1849,7 +2350,7 @@ public class AutoFarmManager {
                 double firstHarvestCenter = stripCenters.get(this.currentStripIndex);
                 double skippedBoundary = firstHarvestCenter - (shiftDirection * (cfg.presetAutoFarmHarvestStep / 2.0));
                 int emptyInSkipped = countEmptyFarmlandInBand(mc, sectors.get(currentSectorIndex).startShift(), skippedBoundary);
-                if (emptyInSkipped >= 0 && emptyInSkipped < 20) {
+                if (emptyInSkipped == 0) {
                     this.sectorPlantedUpToShift = skippedBoundary;
                 }
             }
@@ -1861,15 +2362,16 @@ public class AutoFarmManager {
             this.navLockedYaw = getSweepYaw(currentSweepDir);
 
             notifyFarm(mc,
-                    "§a✦ Lanjut Sektor " + (currentSectorIndex + 1) + "/" + sectors.size(),
+                    "§a✦ Lanjut Sektor " + (currentSectorIndex + 1) + "/" + sectors.size()
+                            + (fullModePlantOnlyFallback ? " (Tanam)" : ""),
                     0xFF44FF66, 3500L);
 
             startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
 
-            // Sektor sebelumnya SUDAH SELESAI DITANAM -> JUAL DULU semua sisa hasil panen di tas sebelum panen sektor baru!
+            // Sektor sebelumnya sudah selesai ditanam -> jual dulu sisa hasil panen sebelum panen sektor baru!
             if (this.phase == Phase.HARVEST && (finishedPhase == Phase.PLANT || countEmptySlots(mc.player.getInventory()) <= cfg.presetAutoFarmSafeEmptySlots)) {
                 int emptyNow = countEmptySlots(mc.player.getInventory());
-                String sellCmd = pickBestSellCommandForInventory(mc, cfg);
+                String sellCmd = pickBestSellCommandForInventory(mc, cfg, !activeCrop.separateSeed);
                 if (sellCmd != null) {
                     notifyFarm(mc, "§e✦ Jual sisa panen dulu sebelum lanjut Sektor " + (currentSectorIndex + 1) + "!", 0xFFFFCC44, 3500L);
                     queueSmartSell(mc, sellCmd, emptyNow, now, FarmState.ROTATE_SMOOTH, true);
@@ -1878,8 +2380,191 @@ public class AutoFarmManager {
             return;
         }
 
+        // ==================== B. CEK ULANG STRIP MUDA YANG DITUNDA DI AKHIR SESI ====================
+        if (!"PLANT".equals(cfg.presetAutoFarmCycleMode) && !fullModePlantOnlyFallback
+                && tryStartDeferredRecheckPass(mc, cfg, now)) {
+            return;
+        }
+
+        // ==================== E. TANAM FARMLAND KOSONG DARI SEKTOR AWAL YANG SEMPAT DILEWATI ====================
+        if ("FULL".equals(cfg.presetAutoFarmCycleMode) && !fullModePlantOnlyFallback
+                && tryStartDeferredEmptyPlantPass(mc, cfg, now)) {
+            return;
+        }
+
         // SEMUA SEKTOR 1 LANTAI SELESAI -> BERHENTI & BUNYIKAN BEL KENCANG 1 DETIK!
-        stop(mc, "§a✔ Auto Farm selesai 1 lantai penuh (" + sectors.size() + " sektor)!", true);
+        String youngNote = deferredYoungStripCenters.isEmpty()
+                ? ""
+                : " (" + deferredYoungStripCenters.size() + " strip masih muda)";
+        appendFarmLog("=== SESSION COMPLETE | sectors=" + sectors.size() + youngNote + " ===", false);
+        stop(mc, "§a✔ Auto Farm selesai 1 lantai penuh (" + sectors.size() + " sektor)!" + youngNote, true);
+    }
+
+    /**
+     * B. Mengecek ulang strip-strip yang sebelumnya dilewati karena muda (<35% matang).
+     * Jika selama sesi berjalan ada yang sudah matang (>=35%), langsung dipanen (& ditanam ulang di mode FULL)!
+     */
+    private boolean tryStartDeferredRecheckPass(Minecraft mc, ModConfig cfg, long now) {
+        if (deferredRecheckPasses >= 2 || deferredYoungStripCenters.isEmpty()) {
+            return false;
+        }
+        List<Double> newlyReady = new ArrayList<>();
+        for (double c : deferredYoungStripCenters) {
+            StripMatureScan sc = scanStripMatureExact(mc, c, cfg.presetAutoFarmHarvestStep, this.lockedFloorBlockY);
+            if (sc.status() == StripMaturityStatus.READY) {
+                newlyReady.add(c);
+            }
+        }
+        if (newlyReady.isEmpty()) {
+            return false;
+        }
+
+        deferredYoungStripCenters.removeAll(newlyReady);
+        this.deferredRecheckMode = true;
+        this.deferredRecheckPasses++;
+        this.phase = Phase.HARVEST;
+        this.stripCenters.clear();
+        this.stripCenters.addAll(newlyReady);
+        this.deferredJustHarvestedCenters.clear();
+        this.deferredJustHarvestedCenters.addAll(newlyReady);
+        this.currentStripIndex = 0;
+        this.currentStripRevisits = 0;
+        this.revisitSlowMode = false;
+        this.revisitEndSweep = Double.NaN;
+        resetStripTelemetry();
+
+        this.currentSweepDir = chooseNearestSweepDir(mc);
+        double nextShift = stripCenters.get(0);
+        double nextSweep = getStripEdgeCoord(currentSweepDir, true);
+        setTargetXZFromAxes(nextSweep, nextShift);
+        this.navLockedYaw = getSweepYaw(currentSweepDir);
+
+        appendFarmLog("[DEFERRED_RECHECK] pass=" + deferredRecheckPasses + " readyStrips=" + newlyReady.size(), false);
+        notifyFarm(mc,
+                "§b✦ Cek ulang akhir sesi: " + newlyReady.size() + " strip muda kini matang — panen sekarang!",
+                0xFF66EEFF, 4500L);
+        startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+
+        int emptyNow = countEmptySlots(mc.player.getInventory());
+        if (emptyNow <= cfg.presetAutoFarmSafeEmptySlots) {
+            String sellCmd = pickBestSellCommandForInventory(mc, cfg);
+            if (sellCmd != null) {
+                queueSmartSell(mc, sellCmd, emptyNow, now, FarmState.ROTATE_SMOOTH, true);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * E. Menanam semua farmland kosong dari sektor/strip muda yang sempat dilewati di awal sesi FULL.
+     */
+    private boolean tryStartDeferredEmptyPlantPass(Minecraft mc, ModConfig cfg, long now) {
+        if (deferredEmptyPlantPasses >= 1 || deferredEmptyStripCenters.isEmpty()) {
+            return false;
+        }
+        if (countItemAllSlots(mc.player.getInventory(), activeCrop.seedItem) <= 0) {
+            return false;
+        }
+
+        int pStep = cfg.presetAutoFarmPlantStep;
+        int minSpacing = Math.max(1, pStep - 1);
+        List<Double> centersToPlant = new ArrayList<>();
+        for (double c : deferredEmptyStripCenters) {
+            if (!stripHasEmptyFarmland(mc, c, pStep)) {
+                continue;
+            }
+            boolean alreadyCovered = false;
+            for (double chosen : centersToPlant) {
+                if (Math.abs(chosen - c) < (minSpacing - 0.1)) {
+                    alreadyCovered = true;
+                    break;
+                }
+            }
+            if (!alreadyCovered) {
+                centersToPlant.add(c);
+            }
+        }
+        deferredEmptyStripCenters.clear();
+        if (centersToPlant.isEmpty()) {
+            return false;
+        }
+
+        this.deferredEmptyPlantMode = true;
+        this.deferredEmptyPlantPasses++;
+        this.phase = Phase.PLANT;
+        this.stripCenters.clear();
+        this.stripCenters.addAll(centersToPlant);
+        this.currentStripIndex = 0;
+        this.currentStripRevisits = 0;
+        this.revisitSlowMode = false;
+        this.revisitEndSweep = Double.NaN;
+        resetStripTelemetry();
+
+        if (!advanceToNextUnplantedStrip(mc, cfg)) {
+            this.deferredEmptyPlantMode = false;
+            return false;
+        }
+
+        this.currentSweepDir = chooseNearestSweepDir(mc);
+        double nextShift = stripCenters.get(currentStripIndex);
+        double nextSweep = getStripEdgeCoord(currentSweepDir, true);
+        setTargetXZFromAxes(nextSweep, nextShift);
+        this.navLockedYaw = getSweepYaw(currentSweepDir);
+
+        appendFarmLog("[DEFERRED_EMPTY_PLANT] strips=" + centersToPlant.size(), false);
+        notifyFarm(mc,
+                "§b✦ Menanam " + centersToPlant.size() + " strip farmland kosong dari sektor yang dilewati...",
+                0xFF66EEFF, 4500L);
+        startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+        return true;
+    }
+
+    private void resetStripTelemetry() {
+        this.stripClicksFired = 0;
+        this.stripSkipWater = 0;
+        this.stripSkipNonCrop = 0;
+        this.stripSkipCooldown = 0;
+        this.stripSkipShiftWait = 0;
+        this.stripSkipAlreadyPlanted = 0;
+        this.stripPauseCount = 0;
+    }
+
+    private void logCompletedStrip(ModConfig cfg, double shiftCoord, StripMatureScan verify, String action) {
+        String ax = sweepAlongX ? "Z" : "X";
+        String secTag = deferredRecheckMode
+                ? ("Recheck#" + deferredRecheckPasses)
+                : ("S" + (currentSectorIndex + 1) + "/" + sectors.size());
+        String remPart = (verify != null)
+                ? String.format("remainingMature=%d/%d (%.1f%%)",
+                    verify.matureCount(), verify.totalFarmSpots(),
+                    verify.totalFarmSpots() > 0 ? (verify.ratio() * 100.0) : 0.0)
+                : "phase=PLANT";
+        String line = String.format(
+                "%s Strip %d/%d %s %s=%.1f dir=%+d rev=%d -> %s | %s | clicks=%d | skips(water=%d, nonCrop=%d, cd=%d, shift=%d, planted=%d, pause=%d)",
+                secTag, currentStripIndex + 1, stripCenters.size(), phase.name(),
+                ax, shiftCoord, currentSweepDir, currentStripRevisits, action, remPart,
+                stripClicksFired, stripSkipWater, stripSkipNonCrop, stripSkipCooldown,
+                stripSkipShiftWait, stripSkipAlreadyPlanted, stripPauseCount
+        );
+        appendFarmLog(line, false);
+    }
+
+    private void appendFarmLog(String message, boolean isSessionStart) {
+        String ts = LocalTime.now().format(LOG_TIME_FMT);
+        String formatted = "[" + ts + "] " + message;
+        System.out.println("[TinyMacGz][AutoFarm] " + formatted);
+        try {
+            Path logFile = ModConfig.getConfigDir().resolve("autofarm.log");
+            Files.createDirectories(logFile.getParent());
+            if (isSessionStart && Files.exists(logFile) && Files.size(logFile) > 262144L) {
+                Files.writeString(logFile, formatted + System.lineSeparator(),
+                        StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING);
+            } else {
+                Files.writeString(logFile, formatted + System.lineSeparator(),
+                        StandardOpenOption.CREATE, StandardOpenOption.APPEND);
+            }
+        } catch (Exception ignored) {
+        }
     }
 
     // ==================== SMART SELL + SEED RETENTION ====================
@@ -1887,22 +2572,64 @@ public class AutoFarmManager {
      * Memilih command jual paling tepat untuk isi tas saat ini (mengembalikan null jika tidak ada item panen di tas).
      */
     private String pickBestSellCommandForInventory(Minecraft mc, ModConfig cfg) {
+        return pickBestSellCommandForInventory(mc, cfg, true);
+    }
+
+    private String pickBestSellCommandForInventory(Minecraft mc, ModConfig cfg, boolean allowSellingSeeds) {
         if (mc == null || mc.player == null) return null;
         Inventory inv = mc.player.getInventory();
         if (activeCrop.separateSeed) {
+            if (!isSellCommandItemSafe(cfg.presetAutoFarmSellCommand)) {
+                return null;
+            }
             if (countItemInventoryAndHotbar(inv, activeCrop.cropItem) > 0) {
                 return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
             }
-            if (countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
+            String otherNonSeed = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+            if (otherNonSeed != null) {
+                return otherNonSeed;
+            }
+            if (allowSellingSeeds && countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
                 return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
             }
-        } else {
-            if (countItemInventoryAndHotbar(inv, activeCrop.cropItem) > 0) {
-                return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
-            }
+            return null;
         }
-        if (hasAnySellableFarmItem(inv)) {
+        if (countItemInventoryAndHotbar(inv, activeCrop.cropItem) > 0) {
+            return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+        }
+        String otherNonSeed = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+        if (otherNonSeed != null) {
+            return otherNonSeed;
+        }
+        if (allowSellingSeeds && hasAnySellableFarmItem(inv)) {
             return cfg.presetAutoFarmSellCommand;
+        }
+        return null;
+    }
+
+    /**
+     * C. Mencari item hasil panen lain (BUKAN cadangan bibit aktif!) yang bisa dijual spesifik
+     * agar tidak pernah mengirim command jual kosong yang menyapu bersih cadangan bibit.
+     */
+    private String pickOtherNonSeedFarmSellCommand(Inventory inv, ModConfig cfg, Item protectedSeed) {
+        if (!isSellCommandItemSafe(cfg.presetAutoFarmSellCommand)) {
+            return null;
+        }
+        Item[] candidates = {
+                Items.POISONOUS_POTATO, Items.WHEAT, Items.BEETROOT,
+                Items.CARROT, Items.POTATO, Items.NETHER_WART,
+                Items.WHEAT_SEEDS, Items.BEETROOT_SEEDS
+        };
+        String[] tokens = {
+                "poisonous_potato", "wheat", "beetroot",
+                "carrot", "potato", "nether_wart",
+                "wheat_seeds", "beetroot_seeds"
+        };
+        for (int i = 0; i < candidates.length; i++) {
+            if (candidates[i] == protectedSeed) continue;
+            if (countItemInventoryAndHotbar(inv, candidates[i]) > 0) {
+                return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, tokens[i]);
+            }
         }
         return null;
     }
@@ -1918,7 +2645,7 @@ public class AutoFarmManager {
 
         // Mode HARVEST saja: langsung jual otomatis begitu slot kosong <= safeSlots (tanpa wajib nyalakan Auto Sell terpisah!)
         if ("HARVEST".equals(cfg.presetAutoFarmCycleMode)) {
-            String cmd = pickBestSellCommandForInventory(mc, cfg);
+            String cmd = pickBestSellCommandForInventory(mc, cfg, true);
             if (cmd != null) {
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
@@ -1939,23 +2666,45 @@ public class AutoFarmManager {
                 }
                 return false;
             }
-            // Wheat / Beetroot: jual hasil panen utama dulu (/sellall inventory wheat atau beetroot)
+            // 1. Selalu jual hasil panen utama dulu (/sellall inventory wheat atau beetroot) — seeds 100% aman!
             int mainCropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
             if (mainCropCount > 0) {
                 String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
-            // Jika tas masih penuh oleh kelebihan seed (wheat_seeds / beetroot_seeds)
+            // 2. Jual item farm sampingan lain (bukan bibit aktif) jika ada
+            String otherNonSeedCmd = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+            if (otherNonSeedCmd != null) {
+                return triggerSmartSell(mc, otherNonSeedCmd, emptySlots, now);
+            }
+
+            // 3. C. Lindungi cadangan bibit Wheat/Beetroot!
+            // HANYA jual bibit jika estimasi hasil panen sisa sektor + offhand BENAR-BENAR cukup mengganti seluruh kebutuhan tanam!
             int seedCount = countItemInventoryAndHotbar(inv, activeCrop.seedItem);
-            int remainingStrips = Math.max(0, stripCenters.size() - currentStripIndex);
-            boolean canRegenerateSeeds = estimateRemainingSeeds(remainingStrips) >= sectorSeedNeeded;
-            if (seedCount > 0 && (canRegenerateSeeds || emptySlots <= 1)) {
+            int dynamicSeedNeeded = computeDynamicSectorSeedNeeded(cfg);
+            int estFutureSeeds = estimateRemainingSeeds(mc, cfg);
+            int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
+            boolean safeToSellSeeds = (estFutureSeeds + offhandBackup) >= dynamicSeedNeeded;
+
+            if (seedCount > 0 && safeToSellSeeds) {
                 String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
-            if (emptySlots <= 1 && hasAnySellableFarmItem(inv)) {
-                return triggerSmartSell(mc, cfg.presetAutoFarmSellCommand, emptySlots, now);
+
+            // Jika tas kritis (<=1 slot kosong) dan bibit TIDAK boleh dijual -> tanam pita kosong di belakang dulu untuk mengosongkan tas!
+            if (emptySlots <= 1 && !safeToSellSeeds && seedCount >= 64) {
+                if (tryTriggerEarlyPlantBehind(mc, cfg, now)) {
+                    return true;
+                }
             }
+
+            // Jangan pernah jual cadangan bibit wajib! Jika tas benar-benar 0 slot kosong, berhenti aman dengan pesan jelas.
+            if (emptySlots == 0) {
+                stop(mc, "§e✦ Auto Farm berhenti: Tas penuh bibit " + activeCrop.displayName
+                        + " (ditahan agar cadangan bibit tidak terjual)!", true);
+                return true;
+            }
+            return false;
         } else {
             // Carrot / Potato / Nether Wart (crop == seed):
             int cropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
@@ -1987,7 +2736,7 @@ public class AutoFarmManager {
                 double halfH = cfg.presetAutoFarmHarvestStep / 2.0;
 
                 // Opsi 1: Jika ada pita BARU di belakang yang belum ditanam & punya farmland kosong, tanam dulu utk kosongkan tas
-                if (cropCount >= 64 && currentStripIndex > 0) {
+                if (!deferredRecheckMode && cropCount >= 64 && currentStripIndex > 0) {
                     double completedBoundary = curStripCenter - (shiftDirection * halfH);
                     double newUnplantedWidth = (completedBoundary - fromShift) * shiftDirection;
 
@@ -2038,23 +2787,8 @@ public class AutoFarmManager {
                     }
                 }
 
-                // Opsi 2: Jika di strip terakhir sektor ini dan bibit di tas sudah penuh (>= kebutuhan kosong sektor),
-                // prioritaskan langsung masuk TANAM daripada menjual bibit yang sedang dibutuhkan!
-                boolean onLastStrip = (currentStripIndex >= stripCenters.size() - 1);
-                double curSweepPos = sweepAlongX ? mc.player.getX() : mc.player.getZ();
-                double endSweep = getStripEdgeCoord(currentSweepDir, false);
-                double remToEnd = (endSweep - curSweepPos) * currentSweepDir;
-                if (onLastStrip && cropCount >= 64) {
-                    int emptyInSector = countEmptyFarmlandInBand(mc, fromShift, sec.endShift());
-                    boolean closeEnoughToFinish = (remToEnd <= 14.0)
-                            || (remToEnd <= 32.0 && emptyInSector >= 20 && cropCount >= emptyInSector);
-                    if (closeEnoughToFinish && (emptyInSector >= 20 || emptyInSector < 0)) {
-                        onStripCompleted(mc, cfg, now);
-                        return true;
-                    }
-                }
-
-                // Opsi 3 (ANTI-STOP): Jika tidak ada pita kosong yg bisa ditanam dulu dan tas penuh hasil panen,
+                // E. Jangan pernah loncat ke fase Tanam sebelum strip terakhir selesai 100%!
+                // Opsi 2 (ANTI-STOP): Jika tidak ada pita kosong yg bisa ditanam dulu dan tas penuh hasil panen,
                 // jual dulu agar slot terbuka dan panen tidak berhenti (cadangan bibit di Offhand tetap aman!).
                 if (cropCount > 0) {
                     String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
@@ -2071,6 +2805,66 @@ public class AutoFarmManager {
             stop(mc, "§e✦ Auto Farm berhenti: Tas penuh oleh item non-farm!", true);
             return true;
         }
+        return false;
+    }
+
+    /**
+     * C. Memicu tanam awal pada pita baru [fromShift .. completedBoundary] di belakang karakter
+     * untuk mengosongkan slot tas yang penuh bibit tanpa menjual cadangan bibit wajib.
+     */
+    private boolean tryTriggerEarlyPlantBehind(Minecraft mc, ModConfig cfg, long now) {
+        if (deferredRecheckMode || sectors.isEmpty() || currentSectorIndex < 0
+                || currentSectorIndex >= sectors.size() || stripCenters.isEmpty() || currentStripIndex <= 0) {
+            return false;
+        }
+        SectorRange sec = sectors.get(currentSectorIndex);
+        double fromShift = Double.isNaN(sectorPlantedUpToShift) ? sec.startShift() : sectorPlantedUpToShift;
+        int safeIdx = Math.max(0, Math.min(currentStripIndex, stripCenters.size() - 1));
+        double curStripCenter = stripCenters.get(safeIdx);
+        double halfH = cfg.presetAutoFarmHarvestStep / 2.0;
+        double completedBoundary = curStripCenter - (shiftDirection * halfH);
+        double newUnplantedWidth = (completedBoundary - fromShift) * shiftDirection;
+        if (newUnplantedWidth < 2.5) {
+            return false;
+        }
+        int actualEmptyInBand = countEmptyFarmlandInBand(mc, fromShift, completedBoundary);
+        if (actualEmptyInBand >= 0 && actualEmptyInBand < 24) {
+            this.sectorPlantedUpToShift = completedBoundary;
+            return false;
+        }
+
+        double curSweepPos = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+        this.resumeHarvestStripIndex = currentStripIndex;
+        this.resumeHarvestSweepDir = currentSweepDir;
+        this.resumeHarvestSweepCoord = curSweepPos;
+        this.earlyPlantTriggered = true;
+        this.earlyPlantCountInSector++;
+        this.sectorPlantedUpToShift = completedBoundary;
+        this.partialPlantSweepBound = Double.NaN;
+
+        this.phase = Phase.PLANT;
+        setupPartialPlantPlan(cfg, currentSectorIndex, fromShift, completedBoundary);
+        if (advanceToNextUnplantedStrip(mc, cfg)) {
+            this.currentSweepDir = chooseNearestSweepDir(mc);
+            double nextShift = stripCenters.get(currentStripIndex);
+            double nextSweep = getStripEdgeCoord(currentSweepDir, true);
+
+            notifyFarm(mc,
+                    "§e✦ Tas penuh bibit — tanam pita kosong dulu, lalu lanjut strip "
+                            + (resumeHarvestStripIndex + 1) + "!",
+                    0xFFFFCC44, 4500L);
+            releaseKeys(mc, true, false);
+            setTargetXZFromAxes(nextSweep, nextShift);
+            this.navLockedYaw = getSweepYaw(currentSweepDir);
+            startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, FarmState.MOVE_TO_STRIP_START, now);
+            return true;
+        }
+
+        this.earlyPlantTriggered = false;
+        this.resumeHarvestStripIndex = -1;
+        this.phase = Phase.HARVEST;
+        setupSectorPlan(cfg, currentSectorIndex, Phase.HARVEST);
+        this.currentStripIndex = Math.min(safeIdx, Math.max(0, stripCenters.size() - 1));
         return false;
     }
 
@@ -2102,29 +2896,35 @@ public class AutoFarmManager {
     }
 
     private int computeDynamicSectorSeedNeeded(ModConfig cfg) {
-        if (sectors.isEmpty() || currentSectorIndex >= sectors.size()) {
+        double longLen = Math.max(1.0, sweepMax - sweepMin);
+        if (deferredRecheckMode) {
+            int effStride = Math.max(1, cfg.presetAutoFarmHarvestStep - 1);
+            return (int) Math.ceil(Math.max(1, deferredJustHarvestedCenters.size()) * effStride * longLen * 1.05);
+        }
+        if (sectors.isEmpty() || currentSectorIndex < 0 || currentSectorIndex >= sectors.size()) {
             return sectorSeedNeeded;
         }
         SectorRange sec = sectors.get(currentSectorIndex);
         double fromShift = Double.isNaN(sectorPlantedUpToShift) ? sec.startShift() : sectorPlantedUpToShift;
         double unplantedWidth = Math.abs(sec.endShift() - fromShift);
-        double longLen = Math.max(1.0, sweepMax - sweepMin);
         return (int) Math.ceil(unplantedWidth * longLen * 1.03);
     }
 
     private int computeRemainingHarvestBlocksInSector(Minecraft mc, ModConfig cfg) {
-        if (sectors.isEmpty() || currentSectorIndex >= sectors.size() || stripCenters.isEmpty()) {
+        if (stripCenters.isEmpty()) {
             return 0;
         }
         double longLen = Math.max(1.0, sweepMax - sweepMin);
         double curSweep = (mc != null && mc.player != null)
                 ? (sweepAlongX ? mc.player.getX() : mc.player.getZ())
                 : getStripEdgeCoord(currentSweepDir, true);
-        double endSweep = getStripEdgeCoord(currentSweepDir, false);
+        double endSweep = Double.isNaN(revisitEndSweep) ? getStripEdgeCoord(currentSweepDir, false) : revisitEndSweep;
         double remCurStrip = Math.max(0.0, Math.min(longLen, (endSweep - curSweep) * currentSweepDir));
         int futureFullStrips = Math.max(0, stripCenters.size() - 1 - currentStripIndex);
+        // Karena antar strip overlap 1 blok, tiap strip baru menghasilkan rata-rata (step - 1) baris baru
+        int effectiveNewWidth = Math.max(1, cfg.presetAutoFarmHarvestStep - 1);
         double totalRemLength = remCurStrip + (futureFullStrips * longLen);
-        return (int) Math.floor(totalRemLength * cfg.presetAutoFarmHarvestStep);
+        return (int) Math.floor(totalRemLength * effectiveNewWidth);
     }
 
     private int estimateRemainingSeeds(Minecraft mc, ModConfig cfg) {
@@ -2327,7 +3127,7 @@ public class AutoFarmManager {
     }
 
     // ==================== SAFE CLICKING & WATER-COVER PROTECTION ====================
-    private void applySafeCropClickKeys(Minecraft mc, ModConfig cfg, boolean isFlying, long now) {
+    private boolean applySafeCropClickKeys(Minecraft mc, ModConfig cfg, boolean isFlying, long now) {
         boolean isTap = "TAP".equals(cfg.presetAutoFarmClickType);
         boolean pulseOn = true;
         if (isTap) {
@@ -2352,13 +3152,27 @@ public class AutoFarmManager {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
                         lastHarvestPulseMs = now;
                         lastHarvestPulsePos = cropPos;
+                        stripClicksFired++;
+                        return true;
+                    } else {
+                        stripSkipCooldown++;
                     }
                 } else {
                     mc.options.keyAttack.setDown(pulseOn);
+                    if (pulseOn) {
+                        stripClicksFired++;
+                        return true;
+                    }
                 }
             } else {
                 mc.options.keyAttack.setDown(false);
+                if (isCrosshairOnWaterCover(mc)) {
+                    stripSkipWater++;
+                } else {
+                    stripSkipNonCrop++;
+                }
             }
+            return false;
         } else {
             // PLANTER III: Shift + Klik Kanan, HANYA jika crosshair di farmland/tanaman yg masih punya blok kosong
             // DAN keyShift benar-benar aktif (tidak sedang menaikkan ketinggian / menunggu guard anti-double-tap Space)
@@ -2374,13 +3188,29 @@ public class AutoFarmManager {
                     if (now - lastPlantPulseMs >= plantIntervalMs) {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_RIGHT, GLFW.GLFW_MOD_SHIFT);
                         lastPlantPulseMs = now;
+                        stripClicksFired++;
+                        return true;
+                    } else {
+                        stripSkipCooldown++;
                     }
                 } else {
                     mc.options.keyUse.setDown(pulseOn);
+                    if (pulseOn) {
+                        stripClicksFired++;
+                        return true;
+                    }
                 }
             } else {
                 mc.options.keyUse.setDown(false);
+                if (!shiftReady) {
+                    stripSkipShiftWait++;
+                } else if (isCrosshairOnWaterCover(mc)) {
+                    stripSkipWater++;
+                } else {
+                    stripSkipAlreadyPlanted++;
+                }
             }
+            return false;
         }
     }
 
@@ -2755,7 +3585,7 @@ public class AutoFarmManager {
                                     + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep + ") dipertahankan!",
                             0xFFFFAA44, 5500L);
                 } else {
-                    radiusDetectedHarvest = Math.min(9, maxDist * 2 + 1);
+                    radiusDetectedHarvest = ModConfig.normalizeOddStep(maxDist * 2 + 1);
                     cfg.presetAutoFarmHarvestStep = radiusDetectedHarvest;
                     ModConfig.save();
                     notifyFarm(mc,
@@ -2794,7 +3624,7 @@ public class AutoFarmManager {
                                     + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep + ") dipertahankan!",
                             0xFFFFAA44, 5500L);
                 } else {
-                    radiusDetectedPlant = Math.min(9, maxDist * 2 + 1);
+                    radiusDetectedPlant = ModConfig.normalizeOddStep(maxDist * 2 + 1);
                     cfg.presetAutoFarmPlantStep = radiusDetectedPlant;
                     ModConfig.save();
                     notifyFarm(mc,
@@ -2977,29 +3807,81 @@ public class AutoFarmManager {
         return lowestCeiling;
     }
 
-    private CropKind detectFloorCrop(Minecraft mc) {
-        BlockPos base = mc.player.blockPosition();
-        for (int r = 0; r <= 5; r++) {
-            for (int dx = -r; dx <= r; dx++) {
-                for (int dz = -r; dz <= r; dz++) {
-                    for (int dy = 1; dy >= -2; dy--) {
-                        Block b = mc.level.getBlockState(base.offset(dx, dy, dz)).getBlock();
-                        CropKind k = identifyCropBlock(b);
-                        if (k != null) {
-                            return k;
-                        }
-                    }
+    /**
+     * G. Menentukan jenis tanaman berdasarkan:
+     * 1. Pilihan manual pengguna di GUI (jika tidak diset ke AUTO),
+     * 2. Mayoritas blok tanaman di seluruh area P1–P2 pada lapisan lantai aktif (floorBlockY + 1),
+     * 3. Fallback bila lahan 100% kosong: bibit di Offhand -> Hotbar -> jumlah bibit terbanyak di tas.
+     */
+    private CropKind detectFloorCrop(Minecraft mc, ModConfig cfg, int minX, int maxX, int minZ, int maxZ, int floorBlockY) {
+        if (cfg != null && cfg.presetAutoFarmCropOverride != null && !"AUTO".equals(cfg.presetAutoFarmCropOverride)) {
+            for (CropKind k : CropKind.values()) {
+                if (k.name().equals(cfg.presetAutoFarmCropOverride)) {
+                    return k;
                 }
             }
         }
-        // Fallback: cek bibit yang dibawa di inventory/offhand
-        Inventory inv = mc.player.getInventory();
-        for (CropKind k : CropKind.values()) {
-            if (countItemAllSlots(inv, k.seedItem) > 0) {
-                return k;
+
+        CropKind[] kinds = CropKind.values();
+        int[] counts = new int[kinds.length];
+        int stepX = Math.max(1, (maxX - minX + 1) / 24);
+        int stepZ = Math.max(1, (maxZ - minZ + 1) / 24);
+        int cropY = floorBlockY + 1;
+
+        for (int x = minX; x <= maxX; x += stepX) {
+            for (int z = minZ; z <= maxZ; z += stepZ) {
+                BlockPos p = new BlockPos(x, cropY, z);
+                if (!mc.level.hasChunkAt(p)) {
+                    continue;
+                }
+                CropKind k = identifyCropBlock(mc.level.getBlockState(p).getBlock());
+                if (k != null) {
+                    counts[k.ordinal()]++;
+                }
             }
         }
-        return CropKind.CARROT;
+
+        CropKind majorityKind = null;
+        int bestCount = 0;
+        for (int i = 0; i < kinds.length; i++) {
+            if (counts[i] > bestCount) {
+                bestCount = counts[i];
+                majorityKind = kinds[i];
+            }
+        }
+        if (majorityKind != null) {
+            return majorityKind;
+        }
+
+        // Fallback bila 100% farmland kosong: cek Offhand dulu, lalu Hotbar, lalu total bibit terbanyak di tas
+        ItemStack off = mc.player.getOffhandItem();
+        if (!off.isEmpty()) {
+            for (CropKind k : kinds) {
+                if (off.is(k.seedItem)) {
+                    return k;
+                }
+            }
+        }
+        Inventory inv = mc.player.getInventory();
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = inv.getItem(i);
+            if (st.isEmpty()) continue;
+            for (CropKind k : kinds) {
+                if (st.is(k.seedItem)) {
+                    return k;
+                }
+            }
+        }
+        CropKind bestSeedKind = CropKind.CARROT;
+        int bestSeedQty = 0;
+        for (CropKind k : kinds) {
+            int qty = countItemAllSlots(inv, k.seedItem);
+            if (qty > bestSeedQty) {
+                bestSeedQty = qty;
+                bestSeedKind = k;
+            }
+        }
+        return bestSeedKind;
     }
 
     private CropKind identifyCropBlock(Block b) {

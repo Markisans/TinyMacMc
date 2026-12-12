@@ -11,8 +11,6 @@ import net.minecraft.network.chat.Component;
 public class AutoFarmConfigScreen extends Screen {
     private final Screen parent;
 
-    private EditBox harvestStepBox;
-    private EditBox plantStepBox;
     private EditBox pitchBox;
     private EditBox safeSlotsBox;
     private EditBox turnDelayBox;
@@ -128,38 +126,66 @@ public class AutoFarmConfigScreen extends Screen {
         ).bounds(leftX, bottomY, leftW, 20).build());
 
         // ================= KOLOM KANAN: PARAMETER LANJUTAN =================
-        int ry = panelTop + 34;
+        int ry = panelTop + 28;
+        int halfR = (rightW - 4) / 2;
 
-        this.harvestStepBox = new EditBox(this.font, rightX + 76, ry, 28, 18, Component.literal("Panen"));
-        this.harvestStepBox.setMaxLength(1);
-        this.harvestStepBox.setValue(String.valueOf(cfg.presetAutoFarmHarvestStep));
-        this.addRenderableWidget(this.harvestStepBox);
+        // F. Step Panen & Tanam: hanya angka ganjil valid (1, 3, 5, 7, 9) sesuai AoE ganjil
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Panen: " + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmHarvestStep = ModConfig.nextOddStep(cfg.presetAutoFarmHarvestStep);
+                    ModConfig.save();
+                    feedbackText = "Step Panen diubah ke " + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep;
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightX, ry, halfR, 19).build());
 
-        this.plantStepBox = new EditBox(this.font, rightX + rightW - 30, ry, 28, 18, Component.literal("Tanam"));
-        this.plantStepBox.setMaxLength(1);
-        this.plantStepBox.setValue(String.valueOf(cfg.presetAutoFarmPlantStep));
-        this.addRenderableWidget(this.plantStepBox);
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Tanam: " + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmPlantStep = ModConfig.nextOddStep(cfg.presetAutoFarmPlantStep);
+                    ModConfig.save();
+                    feedbackText = "Step Tanam diubah ke " + cfg.presetAutoFarmPlantStep + "×" + cfg.presetAutoFarmPlantStep;
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightX + halfR + 4, ry, halfR, 19).build());
 
-        ry += 26;
+        ry += 22;
 
-        this.pitchBox = new EditBox(this.font, rightX + 76, ry, 32, 18, Component.literal("Pitch"));
+        // G. Pilihan jenis tanaman (Auto mayoritas area P1-P2 atau pilih manual)
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Tanaman: " + formatCropOverride(cfg.presetAutoFarmCropOverride)),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmCropOverride = nextCropOverride(cfg.presetAutoFarmCropOverride);
+                    ModConfig.save();
+                    feedbackText = "Mode tanaman: " + formatCropOverride(cfg.presetAutoFarmCropOverride);
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightX, ry, rightW, 19).build());
+
+        ry += 24;
+
+        this.pitchBox = new EditBox(this.font, rightX + 64, ry, 32, 18, Component.literal("Pitch"));
         this.pitchBox.setMaxLength(2);
         this.pitchBox.setValue(String.valueOf(cfg.presetAutoFarmPitch));
         this.addRenderableWidget(this.pitchBox);
 
-        this.safeSlotsBox = new EditBox(this.font, rightX + rightW - 30, ry, 28, 18, Component.literal("Slot"));
+        this.safeSlotsBox = new EditBox(this.font, rightX + rightW - 28, ry, 28, 18, Component.literal("Slot"));
         this.safeSlotsBox.setMaxLength(2);
         this.safeSlotsBox.setValue(String.valueOf(cfg.presetAutoFarmSafeEmptySlots));
         this.addRenderableWidget(this.safeSlotsBox);
 
-        ry += 26;
+        ry += 23;
 
-        this.turnDelayBox = new EditBox(this.font, rightX + 76, ry, 48, 18, Component.literal("Jeda"));
+        this.turnDelayBox = new EditBox(this.font, rightX + 64, ry, 48, 18, Component.literal("Jeda"));
         this.turnDelayBox.setMaxLength(4);
         this.turnDelayBox.setValue(String.valueOf(cfg.presetAutoFarmTurnDelayMs));
         this.addRenderableWidget(this.turnDelayBox);
 
-        ry += 30;
+        ry += 25;
 
         this.sellCmdBox = new EditBox(this.font, rightX, ry + 11, rightW, 18, Component.literal("SellCmd"));
         this.sellCmdBox.setMaxLength(128);
@@ -175,10 +201,32 @@ public class AutoFarmConfigScreen extends Screen {
         ).bounds(rightX, bottomY, rightW, 20).build());
     }
 
+    private String formatCropOverride(String code) {
+        if (code == null) return "Auto (P1-P2)";
+        return switch (code) {
+            case "CARROT" -> "Carrot";
+            case "POTATO" -> "Potato";
+            case "WHEAT" -> "Wheat";
+            case "BEETROOT" -> "Beetroot";
+            case "NETHER_WART" -> "Nether Wart";
+            default -> "Auto (P1-P2)";
+        };
+    }
+
+    private String nextCropOverride(String cur) {
+        if (cur == null) return "CARROT";
+        return switch (cur) {
+            case "AUTO" -> "CARROT";
+            case "CARROT" -> "POTATO";
+            case "POTATO" -> "WHEAT";
+            case "WHEAT" -> "BEETROOT";
+            case "BEETROOT" -> "NETHER_WART";
+            default -> "AUTO";
+        };
+    }
+
     private void saveFields() {
         ModConfig cfg = ModConfig.get();
-        if (harvestStepBox != null) cfg.presetAutoFarmHarvestStep = parseIntSafe(harvestStepBox.getValue(), cfg.presetAutoFarmHarvestStep);
-        if (plantStepBox != null) cfg.presetAutoFarmPlantStep = parseIntSafe(plantStepBox.getValue(), cfg.presetAutoFarmPlantStep);
         if (pitchBox != null) cfg.presetAutoFarmPitch = parseIntSafe(pitchBox.getValue(), cfg.presetAutoFarmPitch);
         if (safeSlotsBox != null) cfg.presetAutoFarmSafeEmptySlots = parseIntSafe(safeSlotsBox.getValue(), cfg.presetAutoFarmSafeEmptySlots);
         if (turnDelayBox != null) cfg.presetAutoFarmTurnDelayMs = parseIntSafe(turnDelayBox.getValue(), cfg.presetAutoFarmTurnDelayMs);
@@ -244,27 +292,23 @@ public class AutoFarmConfigScreen extends Screen {
         graphics.text(this.font, Component.literal("Start bebas dari 4 sudut mana saja."), leftX, panelTop + 213, 0xFF8899AA);
 
         // Label kolom kanan
-        int ry = panelTop + 39;
-        graphics.text(this.font, Component.literal("Step Panen:"), rightX, ry, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("Tanam:"), rightX + rightW - 70, ry, 0xFFDDDDDD);
-
-        ry += 26;
+        int ry = panelTop + 79;
         graphics.text(this.font, Component.literal("Pitch (°):"), rightX, ry, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("Slot Aman:"), rightX + rightW - 86, ry, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Slot Aman:"), rightX + rightW - 84, ry, 0xFFDDDDDD);
 
-        ry += 26;
+        ry += 23;
         graphics.text(this.font, Component.literal("Jeda Belok:"), rightX, ry, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("ms"), rightX + 128, ry, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal("ms"), rightX + 116, ry, 0xFFBBBBBB);
 
-        ry += 26;
+        ry += 20;
         graphics.text(this.font, Component.literal("Sell Command (bisa pakai {item}):"), rightX, ry, 0xFFDDDDDD);
         String curSellCmd = (sellCmdBox != null) ? sellCmdBox.getValue() : cfg.presetAutoFarmSellCommand;
         if (AutoFarmManager.isSellCommandItemSafe(curSellCmd)) {
-            graphics.text(this.font, Component.literal("Auto isi nama crop/seed (bibit aman)."), rightX, ry + 34, 0xFF8899AA);
+            graphics.text(this.font, Component.literal("Auto isi nama crop/seed (bibit aman)."), rightX, ry + 33, 0xFF8899AA);
         } else {
-            graphics.text(this.font, Component.literal("⚠ Tambah {item} agar bibit tak terjual!"), rightX, ry + 34, 0xFFFFAA44);
+            graphics.text(this.font, Component.literal("⚠ Tambah {item} agar bibit tak terjual!"), rightX, ry + 33, 0xFFFFAA44);
         }
-        graphics.text(this.font, Component.literal("Selesai 1 lantai: Stop + Bel 1 detik."), rightX, ry + 46, 0xFF8899AA);
+        graphics.text(this.font, Component.literal("Selesai 1 lantai: Stop + Bel 1 detik."), rightX, ry + 45, 0xFF8899AA);
 
         if (!feedbackText.isEmpty()) {
             graphics.text(this.font, Component.literal(feedbackText), rightX, panelTop + panelHeight - 44, 0xFF55FF77);

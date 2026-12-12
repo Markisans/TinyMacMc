@@ -123,6 +123,8 @@ public class ModConfig {
     public int presetAutoFarmConfigRev = 0;
     public int presetAutoFarmHarvestStep = 3;
     public int presetAutoFarmPlantStep = 5;
+    // Override jenis tanaman: "AUTO", "CARROT", "POTATO", "WHEAT", "BEETROOT", "NETHER_WART"
+    public String presetAutoFarmCropOverride = "AUTO";
     public int presetAutoFarmPitch = 74;
     public int presetAutoFarmSafeEmptySlots = 5;
     public int presetAutoFarmTurnDelayMs = 135;
@@ -263,10 +265,16 @@ public class ModConfig {
             if (presetAutoFarmFlySpeed <= 11.5) presetAutoFarmFlySpeed = 21.6;
             presetAutoFarmConfigRev = 2;
         }
-        if (presetAutoFarmHarvestStep < 1) presetAutoFarmHarvestStep = 1;
-        if (presetAutoFarmHarvestStep > 9) presetAutoFarmHarvestStep = 9;
-        if (presetAutoFarmPlantStep < 1) presetAutoFarmPlantStep = 1;
-        if (presetAutoFarmPlantStep > 9) presetAutoFarmPlantStep = 9;
+        presetAutoFarmHarvestStep = normalizeOddStep(presetAutoFarmHarvestStep);
+        presetAutoFarmPlantStep = normalizeOddStep(presetAutoFarmPlantStep);
+        if (!"AUTO".equals(presetAutoFarmCropOverride)
+                && !"CARROT".equals(presetAutoFarmCropOverride)
+                && !"POTATO".equals(presetAutoFarmCropOverride)
+                && !"WHEAT".equals(presetAutoFarmCropOverride)
+                && !"BEETROOT".equals(presetAutoFarmCropOverride)
+                && !"NETHER_WART".equals(presetAutoFarmCropOverride)) {
+            presetAutoFarmCropOverride = "AUTO";
+        }
         if (presetAutoFarmPitch < 25) presetAutoFarmPitch = 25;
         if (presetAutoFarmPitch > 88) presetAutoFarmPitch = 88;
         if (presetAutoFarmSafeEmptySlots < 1) presetAutoFarmSafeEmptySlots = 1;
@@ -285,6 +293,19 @@ public class ModConfig {
         if (presetAutoFarmKey == 0) presetAutoFarmKey = -1;
     }
 
+
+    public static int normalizeOddStep(int raw) {
+        int clamped = Math.max(1, Math.min(9, raw));
+        if ((clamped & 1) == 0) {
+            clamped = Math.min(9, clamped + 1);
+        }
+        return clamped;
+    }
+
+    public static int nextOddStep(int current) {
+        int norm = normalizeOddStep(current);
+        return (norm >= 9) ? 1 : (norm + 2);
+    }
 
     public boolean hasAutoFarmArea() {
         return presetAutoFarmHasP1 && presetAutoFarmHasP2;
