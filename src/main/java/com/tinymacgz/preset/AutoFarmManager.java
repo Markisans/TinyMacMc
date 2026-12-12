@@ -17,7 +17,9 @@ import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CropBlock;
 import net.minecraft.world.level.block.NetherWartBlock;
+import net.minecraft.world.level.block.CarpetBlock;
 import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
@@ -159,6 +161,7 @@ public class AutoFarmManager {
         MID_STRIP_RECOVER,
         END_EDGE_CLICK,
         WAIT_SELL_SETTLE,
+        FINAL_SELL_COMPLETE,
         CALIBRATING_MOTION,
         TESTING_RADIUS
     }
@@ -232,10 +235,24 @@ public class AutoFarmManager {
     private long midRecoverCooldownUntilMs = 0L;
     private int midScanTickCounter = 0;
 
-    // #5. Audit Menyeluruh 1 Layer di akhir sesi (panen sisa + isi semua farmland kosong + cek bibit)
+    // #5. Audit Menyeluruh 1 Layer di akhir sesi + auto-jual sisa panen setelah 100% tertanam
     private boolean layerAuditMode = false;
     private int layerAuditPasses = 0;
     private final List<Double> layerAuditJustHarvestedCenters = new ArrayList<>();
+    private boolean pendingFinalSellBeforeStop = false;
+    private boolean finalSellSucceeded = false;
+
+    // Peta grid lantai P1-P2: membedakan farmland vs air/slab/stair/trapdoor/obstacle secara eksak O(1)!
+    private static final byte CELL_UNKNOWN = 0;
+    private static final byte CELL_FARMLAND = 1;
+    private static final byte CELL_OBSTACLE = 2;
+    private byte[][] floorGrid = null;
+    private int floorGridOriginX = 0;
+    private int floorGridOriginZ = 0;
+    private int floorGridWidthX = 0;
+    private int floorGridLengthZ = 0;
+    private int mappedFarmlandCount = 0;
+    private int mappedObstacleCount = 0;
 
     // A. Verifikasi hasil panen per-strip & per-sektor (revisit bila masih ada sisa matang)
     private static final int MAX_STRIP_REVISITS = 2;
@@ -266,6 +283,7 @@ public class AutoFarmManager {
     private static final DateTimeFormatter LOG_TIME_FMT = DateTimeFormatter.ofPattern("HH:mm:ss");
     private int stripClicksFired = 0;
     private int stripSkipWater = 0;
+    private int stripSkipYoung = 0;
     private int stripSkipNonCrop = 0;
     private int stripSkipCooldown = 0;
     private int stripSkipShiftWait = 0;
@@ -851,6 +869,9 @@ public class AutoFarmManager {
         layerAuditMode = false;
         layerAuditPasses = 0;
         layerAuditJustHarvestedCenters.clear();
+        pendingFinalSellBeforeStop = false;
+        finalSellSucceeded = false;
+        floorGrid = null;
         edgeCloseTicks = 0;
         edgeClicksFired = 0;
         wasPaused = false;
@@ -899,6 +920,9 @@ public class AutoFarmManager {
         layerAuditMode = false;
         layerAuditPasses = 0;
         layerAuditJustHarvestedCenters.clear();
+        pendingFinalSellBeforeStop = false;
+        finalSellSucceeded = false;
+        floorGrid = null;
         edgeCloseTicks = 0;
         edgeClicksFired = 0;
         wasPaused = false;
@@ -1084,6 +1108,7 @@ public class AutoFarmManager {
             case MID_STRIP_RECOVER -> tickMidStripRecover(mc, cfg, now);
             case END_EDGE_CLICK -> tickEdgeClick(mc, cfg, now, false);
             case WAIT_SELL_SETTLE -> tickWaitSellSettle(mc, cfg, now);
+            case FINAL_SELL_COMPLETE -> finishWithLayerAuditSummary(mc, cfg, now);
             default -> {
             }
         }
@@ -1119,6 +1144,9 @@ public class AutoFarmManager {
         // Deteksi Y permukaan farmland akurat di dalam area P1-P2 (tetap akurat meski Start dari pinggiran stone brick!)
         this.lockedFloorY = findFloorSurfaceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ);
         this.lockedFloorBlockY = (int) Math.floor(this.lockedFloorY - 0.5);
+
+        // Pemetaan awal 1 layer penuh: bedakan farmland vs blok air/slab/stair/trapdoor/obstacle agar tidak pernah salah hit air!
+        buildFloorObstacleMap(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
 
         // Deteksi tinggi langit-langit lantai ini (misal sea lantern / lantai atas) agar tidak mentok & memantul naik-turun!
         double ceilingY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
@@ -1224,6 +1252,8 @@ public class AutoFarmManager {
         this.layerAuditMode = false;
         this.layerAuditPasses = 0;
         this.layerAuditJustHarvestedCenters.clear();
+        this.pendingFinalSellBeforeStop = false;
+        this.finalSellSucceeded = false;
         this.edgeCloseTicks = 0;
         this.edgeClicksFired = 0;
         this.wasPaused = false;
@@ -1346,13 +1376,14 @@ public class AutoFarmManager {
         String shiftAx = sweepAlongX ? "Z" : "X";
         int activeStep = (this.phase == Phase.PLANT) ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
         appendFarmLog(String.format(
-                "=== SESSION START | mode=%s crop=%s P1=(%d,%d) P2=(%d,%d) stepH=%d stepP=%d sectors=%d skippedYoung=%d flyY=%.2f(%s) | Layer(farmland=%d mature=%d young=%d empty=%d seeds=%d unloaded=%d) ===",
+                "=== SESSION START | mode=%s crop=%s P1=(%d,%d) P2=(%d,%d) stepH=%d stepP=%d sectors=%d skippedYoung=%d flyY=%.2f(%s) | Map(farm=%d waterObs=%d) | Layer(farmland=%d mature=%d young=%d empty=%d seeds=%d unloaded=%d) ===",
                 cfg.presetAutoFarmCycleMode, activeCrop.displayName,
                 cfg.presetAutoFarmP1X, cfg.presetAutoFarmP1Z,
                 cfg.presetAutoFarmP2X, cfg.presetAutoFarmP2Z,
                 cfg.presetAutoFarmHarvestStep, cfg.presetAutoFarmPlantStep,
                 sectors.size(), skippedStrips, this.lockedFlyY,
                 cfg.presetAutoFarmOptimalFlyHeight ? "OPT" : "MAN",
+                mappedFarmlandCount, mappedObstacleCount,
                 startAudit.totalFarmland(), startAudit.matureCrops(), startAudit.youngCrops(),
                 startAudit.emptyFarmland(), startAudit.seedsInInventory(), startAudit.unloadedBlocks()
         ), true);
@@ -2074,6 +2105,139 @@ public class AutoFarmManager {
         startSmoothRotate(mc, cfg, this.navLockedYaw, cfg.presetAutoFarmPitch, moveState, now);
     }
 
+    /**
+     * Memetakan seluruh kotak P1-P2 pada lantai aktif (floorY) untuk memisahkan blok farmland valid
+     * vs blok air / waterlogged / slab / stair / trapdoor / carpet / obstacle lainnya secara eksak.
+     */
+    private void buildFloorObstacleMap(Minecraft mc, int minX, int maxX, int minZ, int maxZ, int floorY) {
+        this.floorGridOriginX = minX;
+        this.floorGridOriginZ = minZ;
+        this.floorGridWidthX = Math.max(1, maxX - minX + 1);
+        this.floorGridLengthZ = Math.max(1, maxZ - minZ + 1);
+        this.floorGrid = new byte[floorGridWidthX][floorGridLengthZ];
+        this.mappedFarmlandCount = 0;
+        this.mappedObstacleCount = 0;
+
+        if (mc == null || mc.level == null) {
+            return;
+        }
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                byte cell = classifyFloorCell(mc, x, z, floorY);
+                floorGrid[x - minX][z - minZ] = cell;
+                if (cell == CELL_FARMLAND) {
+                    mappedFarmlandCount++;
+                } else if (cell == CELL_OBSTACLE) {
+                    mappedObstacleCount++;
+                }
+            }
+        }
+    }
+
+    private byte classifyFloorCell(Minecraft mc, int bx, int bz, int floorY) {
+        BlockPos fp = new BlockPos(bx, floorY, bz);
+        if (mc == null || mc.level == null || !mc.level.hasChunkAt(fp)) {
+            return CELL_UNKNOWN;
+        }
+        BlockState floorSt = mc.level.getBlockState(fp);
+        BlockState aboveSt = mc.level.getBlockState(fp.above());
+        if (isWaterCoverState(floorSt) || isWaterCoverState(aboveSt)) {
+            return CELL_OBSTACLE;
+        }
+        if (floorSt.is(Blocks.FARMLAND) || floorSt.is(Blocks.SOUL_SAND)) {
+            return CELL_FARMLAND;
+        }
+        return CELL_OBSTACLE;
+    }
+
+    /**
+     * Lookup O(1) tipe tile di (bx, bz) dari peta lantai (otomatis resolve jika chunk baru saja dimuat).
+     */
+    private byte getFloorCell(Minecraft mc, int bx, int bz) {
+        if (floorGrid == null) {
+            return classifyFloorCell(mc, bx, bz, this.lockedFloorBlockY);
+        }
+        int ix = bx - floorGridOriginX;
+        int iz = bz - floorGridOriginZ;
+        if (ix < 0 || ix >= floorGridWidthX || iz < 0 || iz >= floorGridLengthZ) {
+            return CELL_OBSTACLE;
+        }
+        byte cell = floorGrid[ix][iz];
+        if (cell == CELL_UNKNOWN) {
+            cell = classifyFloorCell(mc, bx, bz, this.lockedFloorBlockY);
+            floorGrid[ix][iz] = cell;
+        }
+        return cell;
+    }
+
+    private boolean isObstacleTile(Minecraft mc, int bx, int bz) {
+        return getFloorCell(mc, bx, bz) == CELL_OBSTACLE;
+    }
+
+    /**
+     * Mengecek apakah ada blok air/slab/stair/obstacle pada baris tengah jalur terbang
+     * dalam jarak [minAhead .. maxAhead] blok di depan karakter.
+     */
+    private boolean hasObstacleAheadOnCenterRow(Minecraft mc, double curSweep, double centerShift, double minAhead, double maxAhead) {
+        int cShiftBlk = (int) Math.floor(centerShift);
+        int sFrom = (int) Math.floor(curSweep + currentSweepDir * minAhead);
+        int sTo = (int) Math.floor(curSweep + currentSweepDir * maxAhead);
+        int sLow = Math.max((int) Math.floor(sweepMin), Math.min(sFrom, sTo));
+        int sHigh = Math.min((int) Math.floor(sweepMax) - 1, Math.max(sFrom, sTo));
+        for (int s = sLow; s <= sHigh; s++) {
+            int bx = sweepAlongX ? s : cShiftBlk;
+            int bz = sweepAlongX ? cShiftBlk : s;
+            if (isObstacleTile(mc, bx, bz)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Jika crosshair sedang mengarah ke blok air/slab/stair (atau di atas obstacle),
+     * cari blok tanaman MATANG terdekat yang masih berada di depan karakter di strip ini agar kamera
+     * menoleh halus langsung ke tanaman matang (bukan memukul air/slab sia-sia!).
+     */
+    private BlockPos findNearbyMatureBypassForObstacle(Minecraft mc, ModConfig cfg, double curSweep, double plannedShift) {
+        if (mc == null || mc.level == null) return null;
+        int halfR = cfg.presetAutoFarmHarvestStep / 2;
+        int cShiftBlk = (int) Math.floor(plannedShift);
+        int cropY = this.lockedFloorBlockY + 1;
+
+        double eyeX = mc.player.getX();
+        double eyeY = mc.player.getEyeY();
+        double eyeZ = mc.player.getZ();
+
+        int sNear = (int) Math.floor(curSweep + currentSweepDir * 0.5);
+        int sFar = (int) Math.floor(curSweep + currentSweepDir * 3.6);
+        int sLow = Math.max((int) Math.floor(sweepMin), Math.min(sNear, sFar));
+        int sHigh = Math.min((int) Math.floor(sweepMax) - 1, Math.max(sNear, sFar));
+
+        BlockPos best = null;
+        double bestDistSq = Double.POSITIVE_INFINITY;
+        for (int s = sLow; s <= sHigh; s++) {
+            for (int off = -halfR; off <= halfR; off++) {
+                int shBlk = cShiftBlk + off;
+                int bx = sweepAlongX ? s : shBlk;
+                int bz = sweepAlongX ? shBlk : s;
+                if (isObstacleTile(mc, bx, bz)) continue;
+                BlockPos cp = new BlockPos(bx, cropY, bz);
+                if (!mc.level.hasChunkAt(cp)) continue;
+                if (!isMatureCropState(mc.level.getBlockState(cp))) continue;
+                double ddx = (bx + 0.5) - eyeX;
+                double ddy = (cropY + 0.25) - eyeY;
+                double ddz = (bz + 0.5) - eyeZ;
+                double dSq = ddx * ddx + ddy * ddy + ddz * ddz;
+                if (dSq <= 3.8 * 3.8 && dSq < bestDistSq) {
+                    bestDistSq = dSq;
+                    best = cp;
+                }
+            }
+        }
+        return best;
+    }
+
     private boolean isEmptyFarmlandColumn(Minecraft mc, int bx, int bz, int floorY) {
         for (int dy = -1; dy <= 1; dy++) {
             BlockPos fp = new BlockPos(bx, floorY + dy, bz);
@@ -2460,18 +2624,31 @@ public class AutoFarmManager {
             return;
         }
 
-        // Kamera SELALU terkunci lurus sejajar baris dengan transisi Pitch halus di tepi awal & akhir
-        // sehingga saat Pitch landai (misal 30°) crosshair TIDAK melompati 1-3 blok tepi dan TIDAK menabrak dinding ujung!
+        // Kamera terkunci sejajar baris + sadari peta air/slab/stair agar tidak memukul air & pasti kena wortel di samping air!
         float lockedYaw = getSweepYaw(currentSweepDir);
+        float aimYaw = lockedYaw;
         float aimPitch = computeSmoothEdgePitch(mc, cfg, distFromStart, remainingSweep);
-        if (phase == Phase.PLANT && distFromStart >= 2.2 && remainingSweep >= 2.5 && isCrosshairOnWaterCover(mc)) {
+        boolean obstacleAheadOnCenter = hasObstacleAheadOnCenterRow(mc, curSweep, desiredShift, 0.8, 4.2);
+
+        if (phase == Phase.HARVEST && (isCrosshairOnWaterCover(mc) || isCrosshairOnMappedObstacle(mc))) {
+            // Crosshair menyentuh air/slab/stair -> arahkan langsung ke wortel matang di sebelah/depannya!
+            BlockPos bypassCrop = findNearbyMatureBypassForObstacle(mc, cfg, curSweep, stripCenters.get(currentStripIndex));
+            if (bypassCrop != null) {
+                double bdx = (bypassCrop.getX() + 0.5) - mc.player.getX();
+                double bdy = (bypassCrop.getY() + 0.25) - mc.player.getEyeY();
+                double bdz = (bypassCrop.getZ() + 0.5) - mc.player.getZ();
+                aimYaw = (float) Math.toDegrees(Math.atan2(-bdx, bdz));
+                aimPitch = (float) Math.max(25.0, Math.min(84.0, Math.toDegrees(-Math.atan2(bdy, Math.max(0.05, Math.hypot(bdx, bdz))))));
+            }
+        } else if (phase == Phase.PLANT && distFromStart >= 2.2 && remainingSweep >= 2.5
+                && (isCrosshairOnWaterCover(mc) || isCrosshairOnMappedObstacle(mc))) {
             aimPitch = (cfg.presetAutoFarmPitch < 48)
-                    ? Math.min(68.0F, aimPitch + 10.0F)
+                    ? Math.min(68.0F, aimPitch + 12.0F)
                     : Math.max(38.0F, aimPitch - 10.0F);
         }
-        applySmoothTrackingCamera(mc, lockedYaw, aimPitch, 0.72F);
+        applySmoothTrackingCamera(mc, aimYaw, aimPitch, 0.78F);
 
-        // Koreksi rel kiri/kanan pakai tombol strafe (A/D), BUKAN membelokkan kamera!
+        // Koreksi rel kiri/kanan pakai tombol strafe (A/D) diproyeksikan pada lockedYaw agar lintasan tetap lurus!
         double yawRad = Math.toRadians(lockedYaw);
         double rightX = -Math.cos(yawRad);
         double rightZ = -Math.sin(yawRad);
@@ -2483,14 +2660,16 @@ public class AutoFarmManager {
 
         boolean pressUp = predRemaining > 0.12;
 
-        // FULL SPRINT-FLY saat Panen & saat Tanam step>=5; fallback saat /fly OFF otomatis memakai Sprint (Lari)!
+        // FULL SPRINT-FLY saat Panen & saat Tanam step>=5; perlambat sebentar tepat sebelum blok air/slab/stair
+        // agar klik pasti mendarat di blok tepat sebelum & sesudah air (langsung menyapu wortel kiri & kanan air!)
         boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
         boolean shouldSprint;
         if (isFlying) {
-            // Saat revisit pembersihan sisa matang, matikan Sprint-Fly agar 100% akurat membersihkan sisa!
-            boolean canSprintPhase = !revisitSlowMode && ((phase == Phase.HARVEST)
-                    ? (mouseGrabbed || cfg.presetAutoFarmHarvestStep >= 5)
-                    : (cfg.presetAutoFarmPlantStep >= 5));
+            boolean canSprintPhase = !revisitSlowMode
+                    && !(phase == Phase.HARVEST && obstacleAheadOnCenter)
+                    && ((phase == Phase.HARVEST)
+                        ? (mouseGrabbed || cfg.presetAutoFarmHarvestStep >= 5)
+                        : (cfg.presetAutoFarmPlantStep >= 5));
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
@@ -2624,8 +2803,9 @@ public class AutoFarmManager {
             shBoundMax = Math.min(shBoundMax, (int) Math.ceil(Math.max(sec.startShift(), sec.endShift())) - 1);
         }
 
-        double nearSw = curSweep - (currentSweepDir * 2.4);
-        double farSw = curSweep - (currentSweepDir * 5.6);
+        // Jendela 3.5..7.5 blok di belakang -> cukup jauh untuk bebas false-positive ping/MSPT (~250-350ms)!
+        double nearSw = curSweep - (currentSweepDir * 3.5);
+        double farSw = curSweep - (currentSweepDir * 7.5);
         int sLow = Math.max((int) Math.floor(sweepMin), (int) Math.floor(Math.min(nearSw, farSw)));
         int sHigh = Math.min((int) Math.floor(sweepMax) - 1, (int) Math.floor(Math.max(nearSw, farSw)));
         if (sHigh < sLow) {
@@ -2646,6 +2826,9 @@ public class AutoFarmManager {
                 }
                 int bx = sweepAlongX ? s : shBlk;
                 int bz = sweepAlongX ? shBlk : s;
+                if (isObstacleTile(mc, bx, bz)) {
+                    continue;
+                }
                 BlockPos fp = new BlockPos(bx, floorY, bz);
                 if (!mc.level.hasChunkAt(fp)) {
                     continue;
@@ -2705,73 +2888,171 @@ public class AutoFarmManager {
             return;
         }
 
-        float lockedYaw = getSweepYaw(currentSweepDir);
-        mc.player.setYRot(lockedYaw);
-        mc.player.setXRot(82.0F);
-
         double tgtX = sweepAlongX ? midRecoverTargetSweep : midRecoverTargetShift;
         double tgtZ = sweepAlongX ? midRecoverTargetShift : midRecoverTargetSweep;
-        double dx = tgtX - mc.player.getX();
-        double dz = tgtZ - mc.player.getZ();
+        int tbx = (int) Math.floor(tgtX);
+        int tbz = (int) Math.floor(tgtZ);
+        double tgtY = (phase == Phase.HARVEST) ? (this.lockedFloorBlockY + 1.25) : (this.lockedFloorBlockY + 0.94);
 
-        double yawRad = Math.toRadians(lockedYaw);
+        // Cek langsung di world apakah blok target sudah terpanen / tertanam (atau ternyata obstacle)
+        boolean stillMissed;
+        if (isObstacleTile(mc, tbx, tbz)) {
+            stillMissed = false;
+        } else if (phase == Phase.HARVEST) {
+            stillMissed = isMatureCropState(mc.level.getBlockState(new BlockPos(tbx, this.lockedFloorBlockY + 1, tbz)));
+        } else {
+            stillMissed = isEmptyFarmlandColumn(mc, tbx, tbz, this.lockedFloorBlockY);
+        }
+
+        if (!stillMissed) {
+            // Sebelum lanjut maju, cek apakah ada blok terlewat lain tepat di dekat sini (<= 3.8 blok)
+            // agar semua sisa di sekitar blok air dibereskan dalam 1 kali berhenti (anti bolak-balik!)
+            if (midRecoverTicks < 34 && retargetNextNearbyMissedBlock(mc, cfg)) {
+                this.midRecoverCloseTicks = 0;
+                this.midRecoverClicks = 0;
+                return;
+            }
+            exitMidStripRecover(mc, now);
+            return;
+        }
+
+        // Bidik 3D tepat ke pusat blok target (tbx+0.5, tgtY, tbz+0.5) -> tidak meleset ke air atau bibit Replanter I!
+        double dx = (tbx + 0.5) - mc.player.getX();
+        double dy = tgtY - mc.player.getEyeY();
+        double dz = (tbz + 0.5) - mc.player.getZ();
+        double horizDist = Math.hypot(dx, dz);
+        double dist3D = Math.hypot(horizDist, dy);
+
+        float aimYaw = (horizDist > 0.08)
+                ? (float) Math.toDegrees(Math.atan2(-dx, dz))
+                : getSweepYaw(currentSweepDir);
+        float aimPitch = (float) Math.max(25.0, Math.min(86.0, Math.toDegrees(-Math.atan2(dy, Math.max(0.05, horizDist)))));
+        mc.player.setYRot(aimYaw);
+        mc.player.setXRot(aimPitch);
+
+        boolean isFlying = mc.player.getAbilities().flying;
+        boolean crosshairOnValidTarget = (phase == Phase.HARVEST)
+                ? (getCrosshairCropPos(mc) != null)
+                : isCrosshairSafeForPlanting(mc);
+
+        // Jika target sudah dalam jangkauan & crosshair tepat mengunci target -> rem diam & klik langsung!
+        // Jika belum (terlalu jauh atau terhalang sudut) -> dekati tepat ke atas target menggunakan aimYaw!
+        double yawRad = Math.toRadians(aimYaw);
         double fwdX = -Math.sin(yawRad);
         double fwdZ = Math.cos(yawRad);
         double rightX = -Math.cos(yawRad);
         double rightZ = -Math.sin(yawRad);
 
-        double errFwd = dx * fwdX + dz * fwdZ;
-        double errRight = dx * rightX + dz * rightZ;
-
         Vec3 vel = mc.player.getDeltaMovement();
-        boolean isFlying = mc.player.getAbilities().flying;
+        double velFwd = vel.x * fwdX + vel.z * fwdZ;
+        double velRight = vel.x * rightX + vel.z * rightZ;
         double brake = getCalibratedBrakeTicks(mc, cfg) * 0.85;
-        double predFwd = errFwd - (vel.x * fwdX + vel.z * fwdZ) * brake;
-        double predRight = errRight - (vel.x * rightX + vel.z * rightZ) * brake;
 
-        boolean closeEnough = Math.abs(errFwd) <= 0.42 && Math.abs(errRight) <= 0.30;
+        boolean canClickHere = (dist3D <= 3.7 && crosshairOnValidTarget);
+        if (canClickHere) {
+            // Sudah masuk jangkauan & crosshair tepat di target -> redam kecepatan saja agar tidak kebablasan
+            mc.options.keyUp.setDown(velFwd < -0.14);
+            mc.options.keyDown.setDown(velFwd > 0.14);
+            mc.options.keyRight.setDown(velRight < -0.12);
+            mc.options.keyLeft.setDown(velRight > 0.12);
+        } else {
+            double errFwd = dx * fwdX + dz * fwdZ;
+            double errRight = dx * rightX + dz * rightZ;
+            double predFwd = errFwd - velFwd * brake;
+            double predRight = errRight - velRight * brake;
+            mc.options.keyUp.setDown(predFwd > 0.15);
+            mc.options.keyDown.setDown(predFwd < -0.15);
+            mc.options.keyRight.setDown(predRight > 0.10);
+            mc.options.keyLeft.setDown(predRight < -0.10);
+        }
+        mc.options.keySprint.setDown(false);
+
         boolean clicked = applySafeCropClickKeys(mc, cfg, isFlying, now);
         boolean plantShiftReady = (phase != Phase.PLANT) || (mc.options.keyShift.isDown() && mc.player.isShiftKeyDown());
-
-        mc.options.keyUp.setDown(predFwd > 0.12);
-        mc.options.keyDown.setDown(predFwd < -0.12);
-        mc.options.keyRight.setDown(predRight > 0.08);
-        mc.options.keyLeft.setDown(predRight < -0.08);
-        mc.options.keySprint.setDown(false);
         keysControlled = true;
 
         midRecoverTicks++;
-        if (closeEnough && plantShiftReady) {
+        if (canClickHere && plantShiftReady) {
             midRecoverCloseTicks++;
             if (clicked) {
                 midRecoverClicks++;
             }
         }
 
-        // Cek langsung di world apakah blok target sudah terpanen / tertanam
-        int tbx = (int) Math.floor(tgtX);
-        int tbz = (int) Math.floor(tgtZ);
-        boolean stillMissed;
-        if (phase == Phase.HARVEST) {
-            stillMissed = isMatureCropState(mc.level.getBlockState(new BlockPos(tbx, this.lockedFloorBlockY + 1, tbz)));
-        } else {
-            stillMissed = isEmptyFarmlandColumn(mc, tbx, tbz, this.lockedFloorBlockY);
+        // Batas failsafe agar mustahil macet di 1 blok (maks 26 tick / 1.3 detik)
+        if ((canClickHere && midRecoverClicks >= 2 && midRecoverCloseTicks >= 4) || midRecoverTicks >= 26) {
+            exitMidStripRecover(mc, now);
+        }
+    }
+
+    private boolean retargetNextNearbyMissedBlock(Minecraft mc, ModConfig cfg) {
+        if (stripCenters.isEmpty() || currentStripIndex < 0 || currentStripIndex >= stripCenters.size()) {
+            return false;
+        }
+        double plannedShift = stripCenters.get(currentStripIndex);
+        int step = (phase == Phase.PLANT) ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
+        int halfR = step / 2;
+        int cShiftBlk = (int) Math.floor(plannedShift);
+
+        int shBoundMin = (int) Math.floor(shiftMin);
+        int shBoundMax = (int) Math.ceil(shiftMax) - 1;
+        if (!layerAuditMode && !deferredRecheckMode && !deferredEmptyPlantMode
+                && !sectors.isEmpty() && currentSectorIndex >= 0 && currentSectorIndex < sectors.size()) {
+            SectorRange sec = sectors.get(currentSectorIndex);
+            shBoundMin = Math.max(shBoundMin, (int) Math.floor(Math.min(sec.startShift(), sec.endShift())));
+            shBoundMax = Math.min(shBoundMax, (int) Math.ceil(Math.max(sec.startShift(), sec.endShift())) - 1);
         }
 
-        boolean done = (!stillMissed && midRecoverTicks >= 2)
-                || (closeEnough && midRecoverClicks >= 2 && midRecoverCloseTicks >= 4)
-                || midRecoverTicks >= 28;
+        double curSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+        int sLow = Math.max((int) Math.floor(sweepMin), (int) Math.floor(curSweep - 3.6));
+        int sHigh = Math.min((int) Math.floor(sweepMax) - 1, (int) Math.floor(curSweep + 3.6));
+        int floorY = this.lockedFloorBlockY;
+        int cropY = floorY + 1;
 
-        if (done) {
-            this.activeFlightShift = this.midRecoverResumeShift;
-            this.midRecoverTargetSweep = Double.NaN;
-            this.midRecoverTargetShift = Double.NaN;
-            this.midRecoverCooldownUntilMs = now + 350L;
-            this.state = FarmState.SWEEP_STRIP;
-            this.lastMoveCheckX = mc.player.getX();
-            this.lastMoveCheckZ = mc.player.getZ();
-            this.lastMovedMs = now;
+        double bestSweep = Double.NaN;
+        double bestShift = Double.NaN;
+        double bestDist = Double.POSITIVE_INFINITY;
+
+        for (int s = sLow; s <= sHigh; s++) {
+            for (int off = -halfR; off <= halfR; off++) {
+                int shBlk = cShiftBlk + off;
+                if (shBlk < shBoundMin || shBlk > shBoundMax) continue;
+                int bx = sweepAlongX ? s : shBlk;
+                int bz = sweepAlongX ? shBlk : s;
+                if (isObstacleTile(mc, bx, bz)) continue;
+                BlockPos fp = new BlockPos(bx, floorY, bz);
+                if (!mc.level.hasChunkAt(fp)) continue;
+
+                boolean missed = (phase == Phase.HARVEST)
+                        ? isMatureCropState(mc.level.getBlockState(new BlockPos(bx, cropY, bz)))
+                        : isEmptyFarmlandColumn(mc, bx, bz, floorY);
+                if (missed) {
+                    double d = Math.hypot((bx + 0.5) - mc.player.getX(), (bz + 0.5) - mc.player.getZ());
+                    if (d <= 3.8 && d < bestDist) {
+                        bestDist = d;
+                        bestSweep = s + 0.5;
+                        bestShift = shBlk + 0.5;
+                    }
+                }
+            }
         }
+        if (Double.isNaN(bestSweep)) {
+            return false;
+        }
+        this.midRecoverTargetSweep = bestSweep;
+        this.midRecoverTargetShift = bestShift;
+        return true;
+    }
+
+    private void exitMidStripRecover(Minecraft mc, long now) {
+        this.activeFlightShift = this.midRecoverResumeShift;
+        this.midRecoverTargetSweep = Double.NaN;
+        this.midRecoverTargetShift = Double.NaN;
+        this.midRecoverCooldownUntilMs = now + 450L;
+        this.state = FarmState.SWEEP_STRIP;
+        this.lastMoveCheckX = mc.player.getX();
+        this.lastMoveCheckZ = mc.player.getZ();
+        this.lastMovedMs = now;
     }
 
     private void onStripCompleted(Minecraft mc, ModConfig cfg, long now) {
@@ -2967,7 +3248,7 @@ public class AutoFarmManager {
             if (tryRunFullLayerFinalAuditAndAction(mc, cfg, now)) {
                 return;
             }
-            finishWithLayerAuditSummary(mc);
+            finishWithLayerAuditSummary(mc, cfg, now);
             return;
         }
 
@@ -2977,7 +3258,7 @@ public class AutoFarmManager {
             if (tryRunFullLayerFinalAuditAndAction(mc, cfg, now)) {
                 return;
             }
-            finishWithLayerAuditSummary(mc);
+            finishWithLayerAuditSummary(mc, cfg, now);
             return;
         }
 
@@ -3011,7 +3292,7 @@ public class AutoFarmManager {
             if (tryRunFullLayerFinalAuditAndAction(mc, cfg, now)) {
                 return;
             }
-            finishWithLayerAuditSummary(mc);
+            finishWithLayerAuditSummary(mc, cfg, now);
             return;
         }
 
@@ -3162,7 +3443,7 @@ public class AutoFarmManager {
         }
 
         // SEMUA SEKTOR 1 LANTAI SELESAI & TERVERIFIKASI -> BERHENTI & BUNYIKAN BEL KENCANG 1 DETIK!
-        finishWithLayerAuditSummary(mc);
+        finishWithLayerAuditSummary(mc, cfg, now);
     }
 
     /**
@@ -3296,9 +3577,34 @@ public class AutoFarmManager {
         return false;
     }
 
-    private void finishWithLayerAuditSummary(Minecraft mc) {
+    private void finishWithLayerAuditSummary(Minecraft mc, ModConfig cfg, long now) {
         LayerAuditResult finalAudit = auditFullLayer(mc);
+
+        // #3. Setelah 100% farmland terverifikasi sudah ditanami ulang (empty == 0), langsung jual sisa hasil panen di tas!
+        if (!pendingFinalSellBeforeStop
+                && finalAudit.emptyFarmland() == 0
+                && !"PLANT".equals(cfg.presetAutoFarmCycleMode)) {
+            String finalSellCmd = pickBestSellCommandForInventory(mc, cfg, !activeCrop.separateSeed);
+            if (finalSellCmd != null) {
+                this.pendingFinalSellBeforeStop = true;
+                this.finalSellSucceeded = false;
+                int emptyNow = countEmptySlots(mc.player.getInventory());
+                appendFarmLog(String.format(
+                        "[FINAL_LAYER_SELL] empty=0 -> jual sisa hasil panen (%d item) via /%s",
+                        finalAudit.seedsInInventory(), finalSellCmd
+                ), false);
+                notifyFarm(mc,
+                        "§e✦ Semua farmland 100% tertanam — menjual sisa hasil panen di tas...",
+                        0xFFFFCC44, 3500L);
+                queueSmartSell(mc, finalSellCmd, emptyNow, now, FarmState.FINAL_SELL_COMPLETE, true);
+                return;
+            }
+        }
+
         StringBuilder note = new StringBuilder();
+        if (finalSellSucceeded) {
+            note.append(" + sisa panen terjual");
+        }
         if (finalAudit.emptyFarmland() > 0 && finalAudit.seedsInInventory() <= 0) {
             note.append(" (sisa ").append(finalAudit.emptyFarmland()).append(" kosong: bibit habis)");
         } else if (finalAudit.emptyFarmland() > 0) {
@@ -3437,6 +3743,7 @@ public class AutoFarmManager {
     private void resetStripTelemetry() {
         this.stripClicksFired = 0;
         this.stripSkipWater = 0;
+        this.stripSkipYoung = 0;
         this.stripSkipNonCrop = 0;
         this.stripSkipCooldown = 0;
         this.stripSkipShiftWait = 0;
@@ -3458,10 +3765,10 @@ public class AutoFarmManager {
                     verify.totalFarmSpots() > 0 ? (verify.ratio() * 100.0) : 0.0)
                 : "phase=PLANT";
         String line = String.format(
-                "%s Strip %d/%d %s %s dir=%+d rev=%d -> %s | %s | clicks=%d | skips(water=%d, nonCrop=%d, cd=%d, shift=%d, planted=%d, pause=%d)",
+                "%s Strip %d/%d %s %s dir=%+d rev=%d -> %s | %s | clicks=%d | midFix=%d | skips(water=%d, young=%d, nonCrop=%d, cd=%d, shift=%d, planted=%d, pause=%d)",
                 secTag, currentStripIndex + 1, stripCenters.size(), phase.name(),
                 shiftStr, currentSweepDir, currentStripRevisits, action, remPart,
-                stripClicksFired, stripSkipWater, stripSkipNonCrop, stripSkipCooldown,
+                stripClicksFired, midRecoverCountInStrip, stripSkipWater, stripSkipYoung, stripSkipNonCrop, stripSkipCooldown,
                 stripSkipShiftWait, stripSkipAlreadyPlanted, stripPauseCount
         );
         appendFarmLog(line, false);
@@ -4124,6 +4431,9 @@ public class AutoFarmManager {
             this.sellHoldZ = Double.NaN;
             this.lastObservedCropInvCount = countItemInventoryAndHotbar(mc.player.getInventory(), this.activeCrop.cropItem);
             this.lastYieldTrackSweep = Double.NaN;
+            if (stateAfterSell == FarmState.FINAL_SELL_COMPLETE) {
+                this.finalSellSucceeded = true;
+            }
             if (stateAfterSell == FarmState.ROTATE_SMOOTH) {
                 this.rotStartYaw = mc.player.getYRot();
                 this.rotStartPitch = mc.player.getXRot();
@@ -4139,11 +4449,16 @@ public class AutoFarmManager {
         if (now - sellSentMs > 2200L) {
             this.consecutiveFailedSells++;
             if (this.consecutiveFailedSells >= 3) {
+                if (stateAfterSell == FarmState.FINAL_SELL_COMPLETE) {
+                    // Jika jual akhir gagal 3x (misal cooldown/item tidak bisa dijual), tetap akhiri sesi dengan bersih
+                    this.state = FarmState.FINAL_SELL_COMPLETE;
+                    return;
+                }
                 stop(mc, "§c✦ Auto Farm berhenti: Jual gagal 3x berturut-turut (cek command jual / cooldown server)!", true);
                 return;
             }
 
-            // Backoff bertahap (2s lalu 4s) — jika tas 0 slot kosong, TETAP tunggu & retry di sini (jangan stop di percobaan 1/3!)
+            // Backoff bertahap (2s lalu 4s) — saat tas 0 slot ATAU jual akhir, tetap tunggu & retry di sini!
             long backoffMs = 2000L * this.consecutiveFailedSells;
             this.sellBackoffUntilMs = now + backoffMs;
             notifyFarm(mc,
@@ -4151,7 +4466,7 @@ public class AutoFarmManager {
                             + (backoffMs / 1000L) + " detik...",
                     0xFFFFAA44, 3500L);
 
-            if (emptyNow == 0 && lastAttemptedSellCommand != null) {
+            if ((emptyNow == 0 || stateAfterSell == FarmState.FINAL_SELL_COMPLETE) && lastAttemptedSellCommand != null) {
                 // Tas penuh total: tahan posisi & antrekan ulang command jual sampai cooldown selesai!
                 this.pendingSellCommand = lastAttemptedSellCommand;
                 this.sellSentMs = 0L;
@@ -4207,8 +4522,10 @@ public class AutoFarmManager {
                 }
             } else {
                 mc.options.keyAttack.setDown(false);
-                if (isCrosshairOnWaterCover(mc)) {
+                if (isCrosshairOnWaterCover(mc) || isCrosshairOnMappedObstacle(mc)) {
                     stripSkipWater++;
+                } else if (isCrosshairOnImmatureCrop(mc)) {
+                    stripSkipYoung++;
                 } else {
                     stripSkipNonCrop++;
                 }
@@ -4255,12 +4572,38 @@ public class AutoFarmManager {
         }
     }
 
+    /**
+     * #1. Mengembalikan posisi crop di crosshair HANYA jika:
+     * - Bukan air / waterlogged / slab / stair / trapdoor / obstacle di floorGrid, DAN
+     * - Benar-benar tanaman MATANG (isMatureCropState == true)!
+     * Otomatis melewatkan 100% bibit muda hasil CE Replanter I maupun air/slab!
+     */
     private BlockPos getCrosshairCropPos(Minecraft mc) {
         if (!(mc.hitResult instanceof BlockHitResult bhr) || bhr.getType() != HitResult.Type.BLOCK) {
             return null;
         }
         BlockPos pos = bhr.getBlockPos();
-        return isCropState(mc.level.getBlockState(pos)) ? pos : null;
+        BlockState st = mc.level.getBlockState(pos);
+        if (isWaterCoverState(st) || isObstacleTile(mc, pos.getX(), pos.getZ())) {
+            return null;
+        }
+        return isMatureCropState(st) ? pos : null;
+    }
+
+    private boolean isCrosshairOnImmatureCrop(Minecraft mc) {
+        if (!(mc.hitResult instanceof BlockHitResult bhr) || bhr.getType() != HitResult.Type.BLOCK) {
+            return false;
+        }
+        BlockState st = mc.level.getBlockState(bhr.getBlockPos());
+        return isCropState(st) && !isMatureCropState(st);
+    }
+
+    private boolean isCrosshairOnMappedObstacle(Minecraft mc) {
+        if (!(mc.hitResult instanceof BlockHitResult bhr) || bhr.getType() != HitResult.Type.BLOCK) {
+            return false;
+        }
+        BlockPos pos = bhr.getBlockPos();
+        return isObstacleTile(mc, pos.getX(), pos.getZ());
     }
 
     private void pulseRealMouseClick(Minecraft mc, int glfwButton, int modifiers) {
@@ -4378,7 +4721,7 @@ public class AutoFarmManager {
         }
         BlockPos pos = bhr.getBlockPos();
         BlockState st = mc.level.getBlockState(pos);
-        if (isWaterCoverState(st)) {
+        if (isWaterCoverState(st) || isObstacleTile(mc, pos.getX(), pos.getZ())) {
             return false;
         }
         int plantRadius = Math.max(1, ModConfig.get().presetAutoFarmPlantStep / 2);
@@ -4427,6 +4770,9 @@ public class AutoFarmManager {
         Block b = st.getBlock();
         return b instanceof TrapDoorBlock
                 || b instanceof SlabBlock
+                || b instanceof StairBlock
+                || b instanceof CarpetBlock
+                || st.is(Blocks.LILY_PAD)
                 || !st.getFluidState().isEmpty()
                 || st.is(Blocks.WATER);
     }
