@@ -298,4 +298,154 @@ public final class AutoFarmLogic {
         return String.format(java.util.Locale.US, "%s$%,.0f", sign, abs);
     }
 
+
+    // ==================== CHANGED: MULTI-FARM AUTO-DETECT & 24/7 AUTO-LOOP PURE LOGIC ====================
+
+    /**
+     * Auto-detects which saved FarmProfile matches the player's current dimension and (px, pz).
+     * Prefers an exact inside match (smallest area if nested), then falls back to near-perimeter
+     * match within tolerance margin (closest center). Returns -1 if no profile matches.
+     */
+    public static int findMatchingFarmProfileIndex(
+            double px,
+            double pz,
+            String currentDimensionKey,
+            String[] profileDims,
+            int[] minXs,
+            int[] maxXs,
+            int[] minZs,
+            int[] maxZs,
+            double perimeterMargin
+    ) {
+        if (minXs == null || minXs.length == 0) {
+            return -1;
+        }
+        int bestExactIdx = -1;
+        long bestExactArea = Long.MAX_VALUE;
+        int bestNearIdx = -1;
+        double bestNearDistSq = Double.POSITIVE_INFINITY;
+
+        for (int i = 0; i < minXs.length; i++) {
+            String pDim = (profileDims != null && i < profileDims.length && profileDims[i] != null) ? profileDims[i] : "";
+            if (!pDim.isEmpty() && currentDimensionKey != null && !currentDimensionKey.isEmpty()
+                    && !pDim.equals(currentDimensionKey)) {
+                continue;
+            }
+            double xLo = minXs[i];
+            double xHi = maxXs[i] + 1.0;
+            double zLo = minZs[i];
+            double zHi = maxZs[i] + 1.0;
+
+            if (px >= xLo && px <= xHi && pz >= zLo && pz <= zHi) {
+                long area = (long) (maxXs[i] - minXs[i] + 1) * (long) (maxZs[i] - minZs[i] + 1);
+                if (area < bestExactArea) {
+                    bestExactArea = area;
+                    bestExactIdx = i;
+                }
+            } else if (px >= xLo - perimeterMargin && px <= xHi + perimeterMargin
+                    && pz >= zLo - perimeterMargin && pz <= zHi + perimeterMargin) {
+                double cx = (xLo + xHi) * 0.5;
+                double cz = (zLo + zHi) * 0.5;
+                double dSq = (px - cx) * (px - cx) + (pz - cz) * (pz - cz);
+                if (dSq < bestNearDistSq) {
+                    bestNearDistSq = dSq;
+                    bestNearIdx = i;
+                }
+            }
+        }
+        return (bestExactIdx >= 0) ? bestExactIdx : bestNearIdx;
+    }
+
+    /**
+     * Computes integer maturity percentage [0..100] safely.
+     */
+    public static int computeMaturityPercent(int matureSamples, int farmlandSamples) {
+        if (farmlandSamples <= 0 || matureSamples <= 0) {
+            return 0;
+        }
+        return Math.min(100, (int) Math.round((matureSamples * 100.0) / farmlandSamples));
+    }
+
+    /**
+     * Pure readiness trigger for 24/7 Auto-Loop Smart Regrow Wait.
+     */
+    public static boolean isRegrowReadyForNextCycle(
+            String cycleMode,
+            int matureSamples,
+            int emptySamples,
+            int farmlandSamples,
+            int minMaturePct,
+            boolean hasSeeds
+    ) {
+        if (farmlandSamples <= 0) {
+            return false;
+        }
+        if ("PLANT".equals(cycleMode)) {
+            return emptySamples >= 3 && hasSeeds;
+        }
+        int pct = computeMaturityPercent(matureSamples, farmlandSamples);
+        return pct >= Math.max(40, Math.min(100, minMaturePct));
+    }
+
+
+    // ==================== CHANGED: ANTI-STUCK EXCLUDE LIST, EXACT SEED BUDGET & BOTTOM-UP REGROW ====================
+
+    public static boolean isBlockExcludedFromBreaking(String blockIdOrDesc, String excludeCsv) {
+        if (blockIdOrDesc == null || blockIdOrDesc.isBlank()) {
+            return true;
+        }
+        String low = blockIdOrDesc.toLowerCase(java.util.Locale.ROOT);
+        if (low.contains("bedrock") || low.contains("farmland") || low.contains("soul_sand")
+                || low.contains("spawner") || low.contains("chest") || low.contains("water")) {
+            return true;
+        }
+        if (excludeCsv == null || excludeCsv.isBlank()) {
+            return false;
+        }
+        for (String tok : excludeCsv.split("[,;\\n\\r]+")) {
+            String t = tok.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!t.isEmpty() && low.contains(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static boolean isSafeToSellActiveSeed(
+            int standingMatureCount,
+            int curEmptyFarmland,
+            int offhandSeedCount,
+            double conservativeYieldPerBlock
+    ) {
+        if (curEmptyFarmland <= 0 && standingMatureCount <= 0) {
+            return true;
+        }
+        if (standingMatureCount <= 0 && curEmptyFarmland > 0) {
+            return false;
+        }
+        int guaranteedFutureSeeds = (int) Math.floor(standingMatureCount * Math.max(1.25, conservativeYieldPerBlock));
+        int exactNeeded = (int) Math.ceil((curEmptyFarmland + standingMatureCount) * 1.15) + 96;
+        return (guaranteedFutureSeeds + offhandSeedCount) >= exactNeeded;
+    }
+
+    public static int chooseBottomUpReadyFloorY(
+            List<Integer> floorYs,
+            Map<Integer, Integer> maturityPctByY,
+            int minMaturePct
+    ) {
+        if (floorYs == null || floorYs.isEmpty() || maturityPctByY == null) {
+            return Integer.MIN_VALUE;
+        }
+        int threshold = Math.max(40, Math.min(100, minMaturePct));
+        List<Integer> sorted = new ArrayList<>(floorYs);
+        Collections.sort(sorted);
+        for (int y : sorted) {
+            int pct = maturityPctByY.getOrDefault(y, 0);
+            if (pct >= threshold) {
+                return y;
+            }
+        }
+        return Integer.MIN_VALUE;
+    }
+
 }

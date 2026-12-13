@@ -1,6 +1,7 @@
 package com.tinymacgz.gui;
 
 import com.tinymacgz.blackjack.BlackjackManager;
+import com.tinymacgz.guard.AfkGuardManager;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.macro.MacroData;
 import com.tinymacgz.macro.MacroManager;
@@ -30,6 +31,8 @@ public class TinyMacGzScreen extends Screen {
     private EditBox pixelJitterBox;
 
     private Button autoLoginButton;
+    // CHANGED: Dedicated Multiplayer AFK Guard button in main GUI
+    private Button afkGuardButton;
     private Button presetMacroButton;
     // CHANGED: Dedicated Auto Farm main menu button placed below Preset Macro and above BJ Mode
     private Button autoFarmButton;
@@ -113,6 +116,7 @@ public class TinyMacGzScreen extends Screen {
                     applyTextFieldsToConfig();
                     mgr.emergencyStop(true);
                     AutoFarmManager.getInstance().stop(this.minecraft, "✦ Auto Farm dihentikan.", false);
+                    AfkGuardManager.getInstance().clearAlert(this.minecraft);
                     BlackjackManager.getInstance().stopSession(this.minecraft, "✦ BJ Mode dihentikan.", 0xFFFFCC44);
                     setFeedback("Dihentikan.", "", 0xFFFFCC44);
                     this.rebuildWidgets();
@@ -228,7 +232,8 @@ public class TinyMacGzScreen extends Screen {
 
         y += 19;
 
-        // CHANGED: Compact spacing for 4 main modules: AutoLogin -> Preset Macro -> Auto Farm -> BJ Mode
+        // CHANGED: Top row splits cleanly into [AutoLogin •] and [AFK Guard •]
+        int halfBtnW = (leftColW - 4) / 2;
         this.autoLoginButton = Button.builder(
                 Component.literal("AutoLogin"),
                 b -> {
@@ -237,8 +242,19 @@ public class TinyMacGzScreen extends Screen {
                         this.minecraft.setScreen(new AutoLoginScreen(this));
                     }
                 }
-        ).bounds(leftColX, y, leftColW, 18).build();
+        ).bounds(leftColX, y, halfBtnW, 18).build();
         this.addRenderableWidget(this.autoLoginButton);
+
+        this.afkGuardButton = Button.builder(
+                Component.literal("AFK Guard"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(new AfkGuardConfigScreen(this));
+                    }
+                }
+        ).bounds(leftColX + halfBtnW + 4, y, leftColW - halfBtnW - 4, 18).build();
+        this.addRenderableWidget(this.afkGuardButton);
 
         y += 20;
 
@@ -489,13 +505,22 @@ public class TinyMacGzScreen extends Screen {
         graphics.text(this.font, Component.literal("Keys"), keysBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("HUD"), hudBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
 
-        // Indikator status kecil (hijau = ON, merah = OFF) di dalam tombol AutoLogin
+        // Indikator status kecil (hijau = ON, merah = OFF) di dalam tombol AutoLogin & AFK Guard
         if (autoLoginButton != null) {
             int dotColor = ModConfig.get().autoLoginEnabled ? 0xFF44FF66 : 0xFFFF4444;
-            int dotX = autoLoginButton.getX() + autoLoginButton.getWidth() - 14;
+            int dotX = autoLoginButton.getX() + autoLoginButton.getWidth() - 10;
             int dotY = autoLoginButton.getY() + 6;
-            graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
-            graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
+            graphics.fill(dotX - 1, dotY - 1, dotX + 6, dotY + 6, 0xCC0D1018);
+            graphics.fill(dotX, dotY, dotX + 5, dotY + 5, dotColor);
+        }
+        if (afkGuardButton != null) {
+            int dotColor = AfkGuardManager.getInstance().isAlertActive()
+                    ? 0xFFFFAA22
+                    : (ModConfig.get().afkGuardEnabled ? 0xFF44FF66 : 0xFFFF4444);
+            int dotX = afkGuardButton.getX() + afkGuardButton.getWidth() - 10;
+            int dotY = afkGuardButton.getY() + 6;
+            graphics.fill(dotX - 1, dotY - 1, dotX + 6, dotY + 6, 0xCC0D1018);
+            graphics.fill(dotX, dotY, dotX + 5, dotY + 5, dotColor);
         }
 
         // CHANGED: Preset Macro status dot checks only standard presets (excluding standalone Auto Farm)

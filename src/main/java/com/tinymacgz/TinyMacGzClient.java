@@ -2,6 +2,7 @@ package com.tinymacgz;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.tinymacgz.auth.AutoLoginManager;
+import com.tinymacgz.guard.AfkGuardManager;
 import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.StatusHudOverlay;
@@ -74,6 +75,7 @@ public class TinyMacGzClient implements ClientModInitializer {
         // CHANGED: Forward overlay flag so chat shop earnings never double-count with actionbar/title banners
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
             AutoFarmManager.getInstance().onServerGameMessage(message, overlay);
+            AfkGuardManager.getInstance().onServerGameMessage(net.minecraft.client.Minecraft.getInstance(), message, overlay);
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
@@ -83,12 +85,16 @@ public class TinyMacGzClient implements ClientModInitializer {
             if (client.player == null || client.level == null) {
                 MacroManager.getInstance().onClientDisconnected();
                 PresetMacroManager.getInstance().onDisconnected(client);
+                AfkGuardManager.getInstance().onDisconnected(client);
                 BlackjackManager.getInstance().onDisconnected();
                 return;
             }
 
             // Cek apakah ada makro tertunda yang perlu dilanjutkan otomatis setelah masuk world
             MacroManager.getInstance().tickAutoResume(client);
+
+            // CHANGED: Run Multiplayer AFK Guard sentinel before automations
+            AfkGuardManager.getInstance().tick(client);
 
             // Jalankan semua Preset Macro & BJ Mode yang aktif
             PresetMacroManager.getInstance().tick(client);

@@ -5,6 +5,7 @@ import com.tinymacgz.auth.AutoLoginManager;
 import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.AutoFarmManager;
+import com.tinymacgz.preset.AutoGachaManager;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
@@ -30,6 +31,7 @@ public class WindowMixin {
                 || mgr.isReplayingInput()
                 || AutoLoginManager.getInstance().isInjectingInput()
                 || AutoFarmManager.getInstance().isRunning()
+                || AutoGachaManager.getInstance().isActive()
                 || BlackjackManager.getInstance().isSessionActive();
     }
 

@@ -4,6 +4,7 @@ import com.mojang.blaze3d.platform.Window;
 import com.tinymacgz.gui.BlackjackOverlay;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.AutoFarmManager;
+import com.tinymacgz.preset.AutoGachaManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import net.minecraft.client.input.MouseButtonInfo;
@@ -23,7 +24,7 @@ public class MouseHandlerMixin {
 
     @Inject(method = "onButton", at = @At("HEAD"), cancellable = true)
     private void tinymacgz$onButton(long window, MouseButtonInfo buttonInfo, int action, CallbackInfo ci) {
-        if (AutoFarmManager.getInstance().isInjectingClick()) {
+        if (AutoFarmManager.getInstance().isInjectingClick() || AutoGachaManager.getInstance().isInjectingClick()) {
             return;
         }
         if (action == GLFW.GLFW_PRESS) {

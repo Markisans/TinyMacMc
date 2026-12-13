@@ -2,6 +2,7 @@ package com.tinymacgz.gui;
 
 import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.guard.AfkGuardManager;
 import com.tinymacgz.macro.MacroData;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.AutoFarmManager;
@@ -30,13 +31,15 @@ public class StatusHudOverlay {
         String farmToast = farmMgr.getActiveHudToast();
         String bjBanner = bjMgr.getHudBanner();
         String bjToast = bjMgr.getActiveHudToast();
+        String guardBanner = AfkGuardManager.getInstance().getHudBanner();
 
         boolean showSetupBanner = !setupBanner.isEmpty();
         boolean showFarmToast = !farmToast.isEmpty();
         boolean showBjBanner = !bjBanner.isEmpty();
         boolean showBjToast = !bjToast.isEmpty();
+        boolean showGuardBanner = !guardBanner.isEmpty();
 
-        if (!showMacroBar && !showPresetBar && !showSetupBanner && !showFarmToast && !showBjBanner && !showBjToast) {
+        if (!showMacroBar && !showPresetBar && !showSetupBanner && !showFarmToast && !showBjBanner && !showBjToast && !showGuardBanner) {
             return;
         }
 
@@ -97,6 +100,11 @@ public class StatusHudOverlay {
 
         if (showBjToast) {
             drawHudPill(graphics, mc, x, y, padX, padY, bjToast, bjMgr.getActiveHudToastAccent(), 0xFFFFFFFF);
+            y += 22;
+        }
+
+        if (showGuardBanner) {
+            drawHudPill(graphics, mc, x, y, padX, padY, guardBanner, 0xFFFF4444, 0xFFFFE6E6);
         }
     }
 

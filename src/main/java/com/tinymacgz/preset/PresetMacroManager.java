@@ -63,8 +63,8 @@ public class PresetMacroManager {
             stopEatingFood(mc);
         }
 
-        // 4. Auto Hold Click (otomatis mengalah saat Auto Farm aktif agar tidak bentrok tombol klik)
-        if (cfg.presetAutoHoldEnabled && !eatingFood && !cfg.presetAutoFarmEnabled) {
+        // CHANGED: Auto Hold Click yields to both Auto Farm and Auto Gacha Villager
+        if (cfg.presetAutoHoldEnabled && !eatingFood && !cfg.presetAutoFarmEnabled && !cfg.presetAutoGachaEnabled) {
             tickAutoHold(mc, cfg);
         } else {
             releaseHoldButtons(mc);
@@ -75,10 +75,15 @@ public class PresetMacroManager {
             tickAutoCommand(mc, cfg, now);
         }
 
-        // 6. Auto Trade Villager Vanilla
-        AutoTradeManager.getInstance().tick(mc);
+        // 6. Auto Trade Villager Vanilla (yields when Auto Gacha Villager is actively rolling!)
+        if (!AutoGachaManager.getInstance().isActive()) {
+            AutoTradeManager.getInstance().tick(mc);
+        }
 
-        // 7. Auto Farm (Panen 5x5 & Tanam 3x3)
+        // CHANGED: 7. Auto Gacha Villager (inside Preset Macro)
+        AutoGachaManager.getInstance().tick(mc, eatingFood);
+
+        // 8. Standalone Auto Farm
         AutoFarmManager.getInstance().tick(mc, eatingFood);
     }
 
@@ -285,6 +290,7 @@ public class PresetMacroManager {
         }
         releaseHoldButtons(mc);
         AutoTradeManager.getInstance().onDisconnected();
+        AutoGachaManager.getInstance().onDisconnected(mc);
         AutoFarmManager.getInstance().onDisconnected(mc);
         lastAutoCmdMs = 0L;
     }
@@ -298,12 +304,14 @@ public class PresetMacroManager {
         cfg.presetAutoHoldEnabled = false;
         cfg.presetAutoCmdEnabled = false;
         cfg.presetAutoTradeEnabled = false;
+        cfg.presetAutoGachaEnabled = false;
         ModConfig.save();
         if (eatingFood) {
             stopEatingFood(mc);
         }
         releaseHoldButtons(mc);
         AutoTradeManager.getInstance().onDisconnected();
+        AutoGachaManager.getInstance().onDisconnected(mc);
     }
 
     public void disableAll(Minecraft mc) {
@@ -365,6 +373,15 @@ public class PresetMacroManager {
             notifyToggle(mc, "Auto Trade", cfg.presetAutoTradeEnabled);
             matched = true;
         }
+        // CHANGED: Keybind toggle for Auto Gacha Villager
+        if (matchesBind(key, mods, cfg.presetAutoGachaKey, cfg.presetAutoGachaMods)) {
+            cfg.presetAutoGachaEnabled = !cfg.presetAutoGachaEnabled;
+            if (!cfg.presetAutoGachaEnabled) {
+                AutoGachaManager.getInstance().onDisconnected(mc);
+            }
+            notifyToggle(mc, "Auto Gacha", cfg.presetAutoGachaEnabled);
+            matched = true;
+        }
         if (matchesBind(key, mods, cfg.presetAutoFarmKey, cfg.presetAutoFarmMods)) {
             cfg.presetAutoFarmEnabled = !cfg.presetAutoFarmEnabled;
             if (!cfg.presetAutoFarmEnabled) {
@@ -405,6 +422,7 @@ public class PresetMacroManager {
         if (cfg.presetAutoHoldEnabled) active.add("Hold");
         if (cfg.presetAutoCmdEnabled) active.add("Cmd");
         if (cfg.presetAutoTradeEnabled) active.add("Trade");
+        if (cfg.presetAutoGachaEnabled) active.add(AutoGachaManager.getInstance().getHudLabel());
         if (cfg.presetAutoFarmEnabled || AutoFarmManager.getInstance().isCalibrating()) {
             active.add(AutoFarmManager.getInstance().getHudLabel());
         }

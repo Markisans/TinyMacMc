@@ -31,6 +31,9 @@ public class AutoFarmConfigScreen extends Screen {
     private EditBox safeSlotsBox;
     private EditBox turnDelayBox;
     private EditBox sellCmdBox;
+    // CHANGED: User-editable Auto-Loop min maturity % (40..100, e.g. 98) & obstacle break exclude list
+    private EditBox loopPctBox;
+    private EditBox excludeBlocksBox;
 
     private int panelLeft;
     private int panelTop;
@@ -87,6 +90,8 @@ public class AutoFarmConfigScreen extends Screen {
         this.safeSlotsBox = null;
         this.turnDelayBox = null;
         this.sellCmdBox = null;
+        this.loopPctBox = null;
+        this.excludeBlocksBox = null;
 
         this.panelWidth = Math.min(458, this.width - 14);
         this.panelHeight = Math.min(282, this.height - 10);
@@ -251,20 +256,26 @@ public class AutoFarmConfigScreen extends Screen {
 
         ly += 21;
 
+        // CHANGED: 24/7 Auto-Loop ON/OFF + Regrow Maturity Threshold buttons
         this.addRenderableWidget(Button.builder(
-                Component.literal("Setup Gold: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
+                Component.literal("Auto-Loop: " + (cfg.presetAutoFarmAutoLoop ? "ON" : "OFF")),
                 b -> {
                     saveFields();
-                    cfg.presetAutoFarmSetupIngot = !cfg.presetAutoFarmSetupIngot;
+                    cfg.presetAutoFarmAutoLoop = !cfg.presetAutoFarmAutoLoop;
                     ModConfig.save();
-                    AutoFarmManager.getInstance().onSetupIngotToggled(cfg.presetAutoFarmSetupIngot);
-                    feedbackText = cfg.presetAutoFarmSetupIngot
-                            ? "Gold Ingot/Nugget: Shift+Kiri=P1, Kanan=P2"
-                            : "Mode Setup Gold OFF.";
-                    feedbackColor = 0xFFFFDD66;
+                    feedbackText = cfg.presetAutoFarmAutoLoop
+                            ? "Auto-Loop 24/7 ON: tunggu matang lalu panen lagi."
+                            : "Auto-Loop OFF: berhenti setelah selesai.";
+                    feedbackColor = 0xFF66EEFF;
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX, ly, leftW, 18).build());
+        ).bounds(leftX, ly, halfL, 18).build());
+
+        // CHANGED: Direct numeric EditBox for exact target maturity % (e.g. 98%)
+        this.loopPctBox = new EditBox(this.font, leftX + leftW - 34, ly, 34, 18, Component.literal("LoopPct"));
+        this.loopPctBox.setMaxLength(3);
+        this.loopPctBox.setValue(String.valueOf(cfg.presetAutoFarmLoopMinMaturePct));
+        this.addRenderableWidget(this.loopPctBox);
 
         int ry = panelTop + 47;
         int halfR = (rightW - 4) / 2;
@@ -416,18 +427,32 @@ public class AutoFarmConfigScreen extends Screen {
 
         ly += 22;
 
+        // CHANGED: Multi-Farm Profile controls (+ Ladang Baru & Hapus Ladang) — selection at runtime is 100% auto-detect!
         this.addRenderableWidget(Button.builder(
-                Component.literal("Reset Area P1–P2"),
+                Component.literal("+ Ladang Baru"),
                 b -> {
                     saveFields();
-                    cfg.presetAutoFarmHasP1 = false;
-                    cfg.presetAutoFarmHasP2 = false;
-                    ModConfig.save();
-                    feedbackText = "Koordinat area P1–P2 direset.";
-                    feedbackColor = 0xFFFFAA55;
+                    AutoFarmManager.getInstance().prepareNewFarmProfileSetup();
+                    feedbackText = "Setup Gold ON: Shift+Klik P1 & P2 di ladang baru!";
+                    feedbackColor = 0xFF55FF77;
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX, ly, leftW, 19).build());
+        ).bounds(leftX, ly, halfL, 19).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Hapus Ladang"),
+                b -> {
+                    saveFields();
+                    if (AutoFarmManager.getInstance().deleteDetectedOrLastFarmProfile(this.minecraft)) {
+                        feedbackText = "Profil ladang dihapus.";
+                        feedbackColor = 0xFFFFAA55;
+                    } else {
+                        feedbackText = "Belum ada profil ladang tersimpan.";
+                        feedbackColor = 0xFFFF7766;
+                    }
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX + halfL + 4, ly, halfL, 19).build());
 
         int ry = panelTop + 94;
 
@@ -454,6 +479,23 @@ public class AutoFarmConfigScreen extends Screen {
                     }
                 }
         ).bounds(rightX, ry, rightW, 20).build());
+
+        // CHANGED: Anti-Stuck Obstacle Break ON/OFF + Block Exclude List EditBox
+        ry += 24;
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Pecah Halangan Stuck: " + (cfg.presetAutoFarmAllowBreakObstacle ? "ON" : "OFF")),
+                b -> {
+                    saveFields();
+                    cfg.presetAutoFarmAllowBreakObstacle = !cfg.presetAutoFarmAllowBreakObstacle;
+                    ModConfig.save();
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightX, ry, rightW, 18).build());
+
+        this.excludeBlocksBox = new EditBox(this.font, rightX, ry + 32, rightW, 17, Component.literal("Exclude"));
+        this.excludeBlocksBox.setMaxLength(512);
+        this.excludeBlocksBox.setValue(cfg.presetAutoFarmBreakExcludeBlocks);
+        this.addRenderableWidget(this.excludeBlocksBox);
 
         this.addRenderableWidget(Button.builder(
                 Component.literal("Back"),
@@ -527,6 +569,8 @@ public class AutoFarmConfigScreen extends Screen {
         if (safeSlotsBox != null) cfg.presetAutoFarmSafeEmptySlots = parseIntSafe(safeSlotsBox.getValue(), cfg.presetAutoFarmSafeEmptySlots);
         if (turnDelayBox != null) cfg.presetAutoFarmTurnDelayMs = parseIntSafe(turnDelayBox.getValue(), cfg.presetAutoFarmTurnDelayMs);
         if (sellCmdBox != null && !sellCmdBox.getValue().isBlank()) cfg.presetAutoFarmSellCommand = sellCmdBox.getValue().trim();
+        if (loopPctBox != null) cfg.presetAutoFarmLoopMinMaturePct = parseIntSafe(loopPctBox.getValue(), cfg.presetAutoFarmLoopMinMaturePct);
+        if (excludeBlocksBox != null && !excludeBlocksBox.getValue().isBlank()) cfg.presetAutoFarmBreakExcludeBlocks = excludeBlocksBox.getValue().trim();
         ModConfig.save();
     }
 
@@ -580,6 +624,7 @@ public class AutoFarmConfigScreen extends Screen {
             graphics.fill(dx, dy, dx + 6, dy + 6, dotCol);
         }
 
+        graphics.text(this.font, Component.literal("Matang%:"), leftX + (leftW - 4) / 2 + 6, panelTop + 159, 0xFFDDDDDD);
         int boxTop = panelTop + 178;
         int boxBot = panelTop + panelHeight - 30;
         if (boxBot - boxTop >= 36) {
@@ -591,7 +636,11 @@ public class AutoFarmConfigScreen extends Screen {
                 int wX = cfg.getAutoFarmWidthX();
                 int lZ = cfg.getAutoFarmLengthZ();
                 int sec = AutoFarmManager.estimateSectorCount(cfg, AutoFarmManager.countCurrentUsableSlots(this.minecraft));
-                graphics.text(this.font, Component.literal("Area: " + wX + "×" + lZ + " (~" + sec + " sek) ✓"), leftX + 7, boxTop + 5, 0xFF55FF77);
+                int detIdx = AutoFarmManager.getInstance().findDetectedFarmProfileIndex(this.minecraft, cfg);
+                String detTag = (detIdx >= 0 && detIdx < cfg.presetAutoFarmProfiles.size())
+                        ? cfg.presetAutoFarmProfiles.get(detIdx).name
+                        : "Area";
+                graphics.text(this.font, Component.literal(detTag + ": " + wX + "×" + lZ + " (~" + sec + " sek) ✓"), leftX + 7, boxTop + 5, 0xFF55FF77);
             } else {
                 graphics.text(this.font, Component.literal("Area: Belum diset (tab Area)"), leftX + 7, boxTop + 5, 0xFFFFAA55);
             }
@@ -653,8 +702,11 @@ public class AutoFarmConfigScreen extends Screen {
         } else {
             graphics.text(this.font, Component.literal("Set P1/P2 di pojok FARMLAND (Y otomatis)."), leftX, panelTop + 165, 0xFF99AABB);
         }
-        graphics.text(this.font, Component.literal("Auto Lantai mendeteksi Y atas/bawah"), leftX, panelTop + 180, 0xFF8899AA);
-        graphics.text(this.font, Component.literal("secara dinamis tanpa jarak tetap."), leftX, panelTop + 191, 0xFF8899AA);
+        // CHANGED: Live Auto-Detected Multi-Farm Profile badge
+        String detSummary = AutoFarmManager.getInstance().getDetectedFarmSummary(this.minecraft);
+        graphics.text(this.font, Component.literal(detSummary), leftX, panelTop + 180,
+                detSummary.contains("✓") ? 0xFF55FF88 : 0xFFFFCC66);
+        graphics.text(this.font, Component.literal("Multi-Farm otomatis pilih ladang di posisimu."), leftX, panelTop + 192, 0xFF8899AA);
 
         graphics.text(this.font, Component.literal("Kalibrasi Gerak & Radius CE"), rightX, panelTop + 49, 0xFF66EEFF);
         String calBadge = cfg.presetAutoFarmMotionCalibrated ? "Status: Terkalibrasi ✓" : "Status: Default (Disarankan Kalibrasi)";
@@ -664,9 +716,9 @@ public class AutoFarmConfigScreen extends Screen {
         String speed2 = String.format("Fly: %.1f b/s | Rem: %.2f blk", cfg.presetAutoFarmFlySpeed, cfg.presetAutoFarmFlyStopMargin);
         graphics.text(this.font, Component.literal(speed1), rightX, panelTop + 73, 0xFFBBBBBB);
 
-        graphics.text(this.font, Component.literal(speed2), rightX, panelTop + 148, 0xFFBBBBBB);
-        graphics.text(this.font, Component.literal("Start bebas dari baris mana saja:"), rightX, panelTop + 165, 0xFF99CCEE);
-        graphics.text(this.font, Component.literal("otomatis mulai dari baris ke-1 tepi."), rightX, panelTop + 176, 0xFF8899AA);
+        graphics.text(this.font, Component.literal(speed2), rightX, panelTop + 83, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal("Exclude Block (anti-hancur, koma):"), rightX, panelTop + 162, 0xFF99CCEE);
+        graphics.text(this.font, Component.literal("Kaca, froglight, dll selalu dilindungi."), rightX, panelTop + 194, 0xFF8899AA);
     }
 
     private void renderStatsTab(GuiGraphicsExtractor graphics, ModConfig cfg, int leftX, int leftW, int rightX, int rightW) {

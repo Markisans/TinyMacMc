@@ -3,6 +3,8 @@ package com.tinymacgz.preset;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -230,4 +232,245 @@ public class VillagerTradeCatalog {
     public static TradeRule getRule(String ruleId) {
         return RULE_MAP.get(ruleId);
     }
+
+    // ==================== CHANGED: WORKSTATION CATALOG FOR AUTO GACHA VILLAGER ====================
+
+    public static Item getWorkstationItem(String profId) {
+        if (profId == null) return Items.LECTERN;
+        return switch (profId) {
+            case "fletcher" -> Items.FLETCHING_TABLE;
+            case "farmer" -> Items.COMPOSTER;
+            case "librarian" -> Items.LECTERN;
+            case "cleric" -> Items.BREWING_STAND;
+            case "armorer" -> Items.BLAST_FURNACE;
+            case "toolsmith" -> Items.SMITHING_TABLE;
+            case "weaponsmith" -> Items.GRINDSTONE;
+            case "cartographer" -> Items.CARTOGRAPHY_TABLE;
+            case "butcher" -> Items.SMOKER;
+            case "fisherman" -> Items.BARREL;
+            case "shepherd" -> Items.LOOM;
+            case "mason" -> Items.STONECUTTER;
+            case "leatherworker" -> Items.CAULDRON;
+            default -> Items.LECTERN;
+        };
+    }
+
+    public static Block getWorkstationBlock(String profId) {
+        if (profId == null) return Blocks.LECTERN;
+        return switch (profId) {
+            case "fletcher" -> Blocks.FLETCHING_TABLE;
+            case "farmer" -> Blocks.COMPOSTER;
+            case "librarian" -> Blocks.LECTERN;
+            case "cleric" -> Blocks.BREWING_STAND;
+            case "armorer" -> Blocks.BLAST_FURNACE;
+            case "toolsmith" -> Blocks.SMITHING_TABLE;
+            case "weaponsmith" -> Blocks.GRINDSTONE;
+            case "cartographer" -> Blocks.CARTOGRAPHY_TABLE;
+            case "butcher" -> Blocks.SMOKER;
+            case "fisherman" -> Blocks.BARREL;
+            case "shepherd" -> Blocks.LOOM;
+            case "mason" -> Blocks.STONECUTTER;
+            case "leatherworker" -> Blocks.CAULDRON;
+            default -> Blocks.LECTERN;
+        };
+    }
+
+    public static String getWorkstationDisplayName(String profId) {
+        if (profId == null) return "Lectern";
+        return switch (profId) {
+            case "fletcher" -> "Fletching Table";
+            case "farmer" -> "Composter";
+            case "librarian" -> "Lectern";
+            case "cleric" -> "Brewing Stand";
+            case "armorer" -> "Blast Furnace";
+            case "toolsmith" -> "Smithing Table";
+            case "weaponsmith" -> "Grindstone";
+            case "cartographer" -> "Cartography Table";
+            case "butcher" -> "Smoker";
+            case "fisherman" -> "Barrel";
+            case "shepherd" -> "Loom";
+            case "mason" -> "Stonecutter";
+            case "leatherworker" -> "Cauldron";
+            default -> "Lectern";
+        };
+    }
+
+
+    // ==================== CHANGED: GACHA LEVEL-AWARE & ADVANCEDENCHANTMENTS (AE) CATALOG ====================
+
+    public enum GachaCategory {
+        VANILLA,
+        AE_BOOK,
+        AE_SCROLL
+    }
+
+    /**
+     * Unified Gacha target rule supporting:
+     * - Vanilla villager trades & enchanted books (clamped to exact vanilla max level)
+     * - AdvancedEnchantments (AE) custom enchant books (clamped to exact AE max level, matched via HoverName + Lore)
+     * - AdvancedEnchantments (AE) scrolls & utility items (Ultimate/Elite/Black/White Scroll, BlockTrak, etc.)
+     */
+    public record GachaRule(
+            String id,
+            GachaCategory category,
+            String professionId,
+            String baseName,
+            int maxLevel,
+            String matchKeyword,
+            String tradeRuleId
+    ) {
+        public boolean hasLevel() {
+            return maxLevel > 1;
+        }
+    }
+
+    private static final List<GachaRule> AE_BOOK_RULES = new ArrayList<>();
+    private static final List<GachaRule> AE_SCROLL_RULES = new ArrayList<>();
+    private static final Map<String, GachaRule> GACHA_RULE_MAP = new LinkedHashMap<>();
+
+    static {
+        // 1. Register all existing vanilla rules into GACHA_RULE_MAP with exact vanilla max levels
+        for (TradeRule tr : RULE_MAP.values()) {
+            int maxLvl = resolveVanillaMaxLevel(tr);
+            GachaRule gr = new GachaRule(
+                    tr.id(),
+                    GachaCategory.VANILLA,
+                    tr.professionId(),
+                    stripTrailingRoman(tr.displayName()),
+                    maxLvl,
+                    tr.isEnchantedBookRule() ? stripTrailingRoman(tr.displayName()).toLowerCase() : tr.displayName().toLowerCase(),
+                    tr.id()
+            );
+            GACHA_RULE_MAP.put(gr.id(), gr);
+        }
+
+        // 2. AdvancedEnchantments (AE) Custom Enchant Books (exact AE max levels!)
+        // Farming / Tools / Utility
+        addAeBook("ae:carrot_planter", "Carrot Planter", 3);
+        addAeBook("ae:potato_planter", "Potato Planter", 3);
+        addAeBook("ae:wheat_planter", "Wheat Planter", 3);
+        addAeBook("ae:seed_planter", "Seed Planter", 3);
+        addAeBook("ae:beetroot_planter", "Beetroot Planter", 3);
+        addAeBook("ae:nether_wart_planter", "Nether Wart Planter", 3);
+        addAeBook("ae:planter", "Planter", 3);
+        addAeBook("ae:replanter", "Replanter", 3);
+        addAeBook("ae:harvest", "Harvest", 9);
+        addAeBook("ae:telepathy", "Telepathy", 4);
+        addAeBook("ae:auto_smelt", "Auto Smelt", 3);
+        addAeBook("ae:smelting", "Smelting", 3);
+        addAeBook("ae:trench", "Trench", 9);
+        addAeBook("ae:tunnel", "Tunnel", 9);
+        addAeBook("ae:vein_miner", "Vein Miner", 3);
+        addAeBook("ae:timber", "Timber", 3);
+        addAeBook("ae:haste", "Haste", 3);
+        addAeBook("ae:experience", "Experience", 5);
+        addAeBook("ae:oxygenate", "Oxygenate", 1);
+        addAeBook("ae:magnet", "Magnet", 3);
+        addAeBook("ae:replenish", "Replenish", 3);
+        addAeBook("ae:auto_sell", "Auto Sell", 3);
+        // Armor & Combat AE Books
+        addAeBook("ae:overload", "Overload", 3);
+        addAeBook("ae:enlighted", "Enlighted", 3);
+        addAeBook("ae:gears", "Gears", 3);
+        addAeBook("ae:springs", "Springs", 3);
+        addAeBook("ae:armored", "Armored", 4);
+        addAeBook("ae:tank", "Tank", 4);
+        addAeBook("ae:implants", "Implants", 3);
+        addAeBook("ae:valor", "Valor", 5);
+        addAeBook("ae:drunk", "Drunk", 4);
+        addAeBook("ae:rage", "Rage", 6);
+        addAeBook("ae:lifesteal", "Lifesteal", 5);
+        addAeBook("ae:double_strike", "Double Strike", 3);
+        addAeBook("ae:execute", "Execute", 5);
+        addAeBook("ae:inquisitive", "Inquisitive", 4);
+        addAeBook("ae:decapitation", "Decapitation", 3);
+        addAeBook("ae:vampire", "Vampire", 3);
+        addAeBook("ae:wither", "Wither", 5);
+        addAeBook("ae:poison", "Poison", 3);
+        addAeBook("ae:snipe", "Snipe", 4);
+
+        // 3. AdvancedEnchantments (AE) Scrolls, Trackers & Special Items
+        addAeScroll("ae_item:simple_scroll", "Simple Scroll", "simple");
+        addAeScroll("ae_item:unique_scroll", "Unique Scroll", "unique");
+        addAeScroll("ae_item:elite_scroll", "Elite Scroll", "elite");
+        addAeScroll("ae_item:ultimate_scroll", "Ultimate Scroll", "ultimate");
+        addAeScroll("ae_item:legendary_scroll", "Legendary Scroll", "legendary");
+        addAeScroll("ae_item:fabled_scroll", "Fabled Scroll", "fabled");
+        addAeScroll("ae_item:mythic_scroll", "Mythic Scroll", "mythic");
+        addAeScroll("ae_item:black_scroll", "Black Scroll", "black scroll");
+        addAeScroll("ae_item:white_scroll", "White Scroll", "white scroll");
+        addAeScroll("ae_item:holy_white_scroll", "Holy White Scroll", "holy white scroll");
+        addAeScroll("ae_item:transmog_scroll", "Transmog Scroll", "transmog");
+        addAeScroll("ae_item:randomization_scroll", "Randomization Scroll", "randomization");
+        addAeScroll("ae_item:blocktrak", "BlockTrak", "blocktrak");
+        addAeScroll("ae_item:stattrak", "StatTrak", "stattrak");
+        addAeScroll("ae_item:soul_tracker", "Soul Tracker", "soul tracker");
+        addAeScroll("ae_item:item_nametag", "Item Nametag", "item nametag");
+        addAeScroll("ae_item:mystery_dust", "Mystery Dust", "mystery dust");
+        addAeScroll("ae_item:magic_dust", "Magic Dust", "magic dust");
+        addAeScroll("ae_item:slot_increaser", "Slot Increaser", "slot increaser");
+    }
+
+    private static void addAeBook(String id, String name, int maxLevel) {
+        GachaRule gr = new GachaRule(id, GachaCategory.AE_BOOK, "any", name, maxLevel, name.toLowerCase(), null);
+        AE_BOOK_RULES.add(gr);
+        GACHA_RULE_MAP.put(id, gr);
+    }
+
+    private static void addAeScroll(String id, String name, String keyword) {
+        GachaRule gr = new GachaRule(id, GachaCategory.AE_SCROLL, "any", name, 1, keyword, null);
+        AE_SCROLL_RULES.add(gr);
+        GACHA_RULE_MAP.put(id, gr);
+    }
+
+    private static int resolveVanillaMaxLevel(TradeRule tr) {
+        if (tr == null || !tr.isEnchantedBookRule()) {
+            return 1;
+        }
+        return Math.max(1, tr.enchantmentLevel());
+    }
+
+    private static String stripTrailingRoman(String name) {
+        if (name == null) return "";
+        return name.replaceAll("\\s+(?:IX|IV|V?I{1,3}|X)$", "").trim();
+    }
+
+    public static List<GachaRule> getVanillaGachaRulesForProfession(String profId) {
+        List<GachaRule> out = new ArrayList<>();
+        for (TradeRule tr : getRulesForProfession(profId)) {
+            GachaRule gr = GACHA_RULE_MAP.get(tr.id());
+            if (gr != null) out.add(gr);
+        }
+        return out;
+    }
+
+    public static List<GachaRule> getAeBookRules() {
+        return AE_BOOK_RULES;
+    }
+
+    public static List<GachaRule> getAeScrollRules() {
+        return AE_SCROLL_RULES;
+    }
+
+    public static GachaRule getGachaRule(String baseId) {
+        if (baseId == null) return null;
+        return GACHA_RULE_MAP.get(baseId);
+    }
+
+    public static String toRoman(int level) {
+        return switch (level) {
+            case 1 -> "I";
+            case 2 -> "II";
+            case 3 -> "III";
+            case 4 -> "IV";
+            case 5 -> "V";
+            case 6 -> "VI";
+            case 7 -> "VII";
+            case 8 -> "VIII";
+            case 9 -> "IX";
+            case 10 -> "X";
+            default -> String.valueOf(level);
+        };
+    }
+
 }

@@ -5,6 +5,8 @@ import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AutoLoginScreen;
 import com.tinymacgz.gui.ConfirmDeleteScreen;
 import com.tinymacgz.gui.PresetMacroScreen;
+import com.tinymacgz.gui.AfkGuardConfigScreen;
+import com.tinymacgz.gui.AutoGachaConfigScreen;
 import com.tinymacgz.gui.AutoTradeConfigScreen;
 import com.tinymacgz.gui.AddTradePickerScreen;
 import com.tinymacgz.gui.AutoFarmConfigScreen;
@@ -82,6 +84,8 @@ public class AutoLoginManager {
                 || screen instanceof ConfirmDeleteScreen
                 || screen instanceof PresetMacroScreen
                 || screen instanceof AutoTradeConfigScreen
+                || screen instanceof AutoGachaConfigScreen
+                || screen instanceof AfkGuardConfigScreen
                 || screen instanceof AddTradePickerScreen
                 || screen instanceof AutoFarmConfigScreen
                 || screen instanceof BlackjackConfigScreen) {

@@ -130,6 +130,80 @@ public class ModConfig {
     public boolean presetAutoFarmOptimalFlyHeight = true;
     // CHANGED: Global ON/OFF toggle for dynamic Auto Multi-Floor detection & transition across all farm cycle modes
     public boolean presetAutoFarmMultiFloor = false;
+    // CHANGED: 24/7 Smart Auto-Loop (bottom-up regrow wait; user-editable 40..100%, e.g. 98%)
+    public boolean presetAutoFarmAutoLoop = false;
+    public int presetAutoFarmLoopMinMaturePct = 98;
+    // CHANGED: Anti-Stuck Obstacle Recovery (detour first; break non-excluded block only as last resort)
+    public boolean presetAutoFarmAllowBreakObstacle = true;
+    public String presetAutoFarmBreakExcludeBlocks = "glass,stained_glass,glass_pane,froglight,sea_lantern,glowstone,shroomlight,lantern,farmland,soul_sand,water,slab,stair,trapdoor,door,fence,gate,wall,chest,barrel,shulker_box,spawner,sign,bedrock,obsidian,beacon,hopper,piston,dispenser,dropper";
+    // CHANGED: Multi-Farm profiles list (auto-detected by player dimension + X/Z position)
+    public List<FarmProfile> presetAutoFarmProfiles = new ArrayList<>();
+
+    public static class FarmProfile {
+        public String name = "Ladang 1";
+        public String dimensionKey = "";
+        public int p1X = 0;
+        public int p1Z = 0;
+        public int p2X = 0;
+        public int p2Z = 0;
+        public String cropOverride = "AUTO";
+
+        public FarmProfile() {
+        }
+
+        public FarmProfile(String name, String dimensionKey, int p1X, int p1Z, int p2X, int p2Z, String cropOverride) {
+            this.name = name;
+            this.dimensionKey = dimensionKey == null ? "" : dimensionKey;
+            this.p1X = p1X;
+            this.p1Z = p1Z;
+            this.p2X = p2X;
+            this.p2Z = p2Z;
+            this.cropOverride = (cropOverride == null || cropOverride.isBlank()) ? "AUTO" : cropOverride;
+        }
+
+        public int minX() { return Math.min(p1X, p2X); }
+        public int maxX() { return Math.max(p1X, p2X); }
+        public int minZ() { return Math.min(p1Z, p2Z); }
+        public int maxZ() { return Math.max(p1Z, p2Z); }
+        public int widthX() { return maxX() - minX() + 1; }
+        public int lengthZ() { return maxZ() - minZ() + 1; }
+    }
+
+    // CHANGED: 7. Auto Gacha Villager v2 (With/Without Telepathy + Vanilla Max Level + AdvancedEnchantments)
+    public boolean presetAutoGachaEnabled = false;
+    public String presetAutoGachaProfession = "librarian";
+    public String presetAutoGachaTelepathyMode = "WITHOUT_TELEPATHY"; // WITH_TELEPATHY or WITHOUT_TELEPATHY
+    public List<String> presetAutoGachaTargetRules = new ArrayList<>(List.of("librarian:mending@1"));
+    public String presetAutoGachaCustomTargets = "";
+    public int presetAutoGachaMaxEmerald = 0;
+    public boolean presetAutoGachaAutoLock = true;
+    public int presetAutoGachaDelayMs = 250;
+    public boolean presetAutoGachaDebugLog = true;
+    public int presetAutoGachaKey = -1;
+    public int presetAutoGachaMods = 0;
+
+    // CHANGED: 8. Multiplayer AFK Guard (Global Background Sentinel)
+    public boolean afkGuardEnabled = false;
+    public boolean afkGuardTriggerPlayer = true;
+    public boolean afkGuardTriggerStaff = true;
+    public boolean afkGuardTriggerAdminAnomaly = true;
+    public boolean afkGuardTriggerSuspiciousOther = true;
+    public String afkGuardAction = "CLEAN_AND_SECURE"; // CLEAN_AND_SECURE, SAFE_AFK_SPOT, HOVER_IDLE, DISCONNECT
+    public boolean afkGuardIgnoreWhitelistEnabled = true;
+    public String afkGuardIgnoredPlayers = "cingkuuuu";
+    public String afkGuardExtraStaffNames = "";
+    public String afkGuardSafeHome = "";
+    public boolean afkGuardSafeHasPos = false;
+    public double afkGuardSafeX = 0.0;
+    public double afkGuardSafeY = 64.0;
+    public double afkGuardSafeZ = 0.0;
+    public float afkGuardSafeYaw = 0.0F;
+    public float afkGuardSafePitch = 0.0F;
+    public String afkGuardSafeDim = "";
+    public String afkGuardSafeMacroName = "";
+    public int afkGuardAutoResumeSec = 0; // 0 = manual resume
+    public boolean afkGuardDebugLog = true;
+
     public int presetAutoFarmPitch = 74;
     public int presetAutoFarmSafeEmptySlots = 5;
     public int presetAutoFarmTurnDelayMs = 135;
@@ -326,6 +400,60 @@ public class ModConfig {
         if (presetAutoFarmFlySpeed < 2.0 || presetAutoFarmFlySpeed > 45.0) presetAutoFarmFlySpeed = 21.6;
         if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 9.0) presetAutoFarmFlyStopMargin = 0.85;
         if (presetAutoFarmKey == 0) presetAutoFarmKey = -1;
+        // CHANGED: Sanitize Auto-Loop, Multi-Farm profiles & Auto Gacha Villager config
+        if (presetAutoFarmLoopMinMaturePct < 40) presetAutoFarmLoopMinMaturePct = 40;
+        if (presetAutoFarmLoopMinMaturePct > 100) presetAutoFarmLoopMinMaturePct = 100;
+        if (presetAutoFarmProfiles == null) {
+            presetAutoFarmProfiles = new ArrayList<>();
+        }
+        presetAutoFarmProfiles.removeIf(p -> p == null);
+        for (int i = 0; i < presetAutoFarmProfiles.size(); i++) {
+            FarmProfile fp = presetAutoFarmProfiles.get(i);
+            if (fp.name == null || fp.name.isBlank()) fp.name = "Ladang " + (i + 1);
+            if (fp.dimensionKey == null) fp.dimensionKey = "";
+            if (fp.cropOverride == null || fp.cropOverride.isBlank()) fp.cropOverride = "AUTO";
+        }
+        if (presetAutoFarmProfiles.isEmpty() && presetAutoFarmHasP1 && presetAutoFarmHasP2) {
+            presetAutoFarmProfiles.add(new FarmProfile(
+                    "Ladang 1", "",
+                    presetAutoFarmP1X, presetAutoFarmP1Z,
+                    presetAutoFarmP2X, presetAutoFarmP2Z,
+                    presetAutoFarmCropOverride
+            ));
+        }
+
+        if (presetAutoGachaProfession == null || presetAutoGachaProfession.isBlank()) {
+            presetAutoGachaProfession = "librarian";
+        }
+        if (presetAutoGachaTargetRules == null) {
+            presetAutoGachaTargetRules = new ArrayList<>();
+        }
+        if (!"WITH_TELEPATHY".equals(presetAutoGachaTelepathyMode)
+                && !"WITHOUT_TELEPATHY".equals(presetAutoGachaTelepathyMode)) {
+            presetAutoGachaTelepathyMode = "WITHOUT_TELEPATHY";
+        }
+        if (presetAutoGachaCustomTargets == null) presetAutoGachaCustomTargets = "";
+        if (presetAutoGachaMaxEmerald < 0) presetAutoGachaMaxEmerald = 0;
+        if (presetAutoGachaMaxEmerald > 64) presetAutoGachaMaxEmerald = 64;
+        if (presetAutoGachaDelayMs < 80) presetAutoGachaDelayMs = 80;
+        if (presetAutoGachaDelayMs > 3000) presetAutoGachaDelayMs = 3000;
+        if (presetAutoGachaKey == 0) presetAutoGachaKey = -1;
+        if (presetAutoFarmBreakExcludeBlocks == null || presetAutoFarmBreakExcludeBlocks.isBlank()) {
+            presetAutoFarmBreakExcludeBlocks = "glass,stained_glass,glass_pane,froglight,sea_lantern,glowstone,shroomlight,lantern,farmland,soul_sand,water,slab,stair,trapdoor,door,fence,gate,wall,chest,barrel,shulker_box,spawner,sign,bedrock,obsidian,beacon,hopper,piston,dispenser,dropper";
+        }
+        if (!"CLEAN_AND_SECURE".equals(afkGuardAction)
+                && !"SAFE_AFK_SPOT".equals(afkGuardAction)
+                && !"HOVER_IDLE".equals(afkGuardAction)
+                && !"DISCONNECT".equals(afkGuardAction)) {
+            afkGuardAction = "CLEAN_AND_SECURE";
+        }
+        if (afkGuardIgnoredPlayers == null) afkGuardIgnoredPlayers = "cingkuuuu";
+        if (afkGuardExtraStaffNames == null) afkGuardExtraStaffNames = "";
+        if (afkGuardSafeHome == null) afkGuardSafeHome = "";
+        if (afkGuardSafeDim == null) afkGuardSafeDim = "";
+        if (afkGuardSafeMacroName == null) afkGuardSafeMacroName = "";
+        if (afkGuardAutoResumeSec < 0) afkGuardAutoResumeSec = 0;
+        if (afkGuardAutoResumeSec > 600) afkGuardAutoResumeSec = 600;
 
         if (!"FLAT".equals(bjBetMode)
                 && !"MARTINGALE".equals(bjBetMode)
@@ -413,7 +541,8 @@ public class ModConfig {
                 || presetAutoEatEnabled
                 || presetAutoHoldEnabled
                 || presetAutoCmdEnabled
-                || presetAutoTradeEnabled;
+                || presetAutoTradeEnabled
+                || presetAutoGachaEnabled;
     }
 
     public boolean hasAnyPresetEnabled() {

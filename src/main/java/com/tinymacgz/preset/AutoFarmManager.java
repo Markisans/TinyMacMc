@@ -1,6 +1,7 @@
 package com.tinymacgz.preset;
 
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.guard.AfkGuardLogic;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.Minecraft;
@@ -266,6 +267,11 @@ public class AutoFarmManager {
         FLOOR_TRANSIT_ENTER_FARM,
         WAIT_SELL_SETTLE,
         FINAL_SELL_COMPLETE,
+        // CHANGED: 24/7 Smart Auto-Loop regrow wait state
+        WAITING_REGROW,
+        // CHANGED: Explicit anti-stuck detour/break recovery & AFK Guard clean-and-secure states
+        UNSTUCK_RECOVER,
+        GUARD_CLEAN_AND_SECURE,
         CALIBRATING_MOTION,
         TESTING_RADIUS
     }
@@ -485,6 +491,31 @@ public class AutoFarmManager {
     private int floorFlyToggleTick = 0;
     private final BlockPos.MutableBlockPos floorScanMutPos = new BlockPos.MutableBlockPos();
     private final BlockPos.MutableBlockPos floorScanMutPos2 = new BlockPos.MutableBlockPos();
+
+    // CHANGED: Multi-Farm active profile tracking & 24/7 Smart Auto-Loop regrow wait state
+    private String activeFarmProfileName = "";
+    private int activeFarmProfileIndex = -1;
+    private int loopCyclesCompleted = 0;
+    private long lastRegrowCheckMs = 0L;
+    private int lastRegrowPct = 0;
+
+    // CHANGED: Anti-Stuck 2-Stage Obstacle Recovery state
+    private FarmState stateBeforeUnstuck = FarmState.SWEEP_STRIP;
+    private final List<AutoFarmLogic.FloorWaypoint> unstuckWaypoints = new ArrayList<>();
+    private int unstuckWpIdx = 0;
+    private BlockPos unstuckBreakPos = null;
+    private long unstuckStartMs = 0L;
+    private int unstuckAttemptsInTask = 0;
+
+    // CHANGED: Cross-Floor Seed Rescue state (prevents 100% of out-of-seeds stops on last floor!)
+    private boolean seedRescueActive = false;
+    private int seedRescueOriginFloorY = Integer.MIN_VALUE;
+    private int seedRescueTargetSeeds = 0;
+    private boolean seedRescueHarvestedDonor = false;
+
+    // CHANGED: AFK Guard CLEAN_AND_SECURE flag (harvesting strictly forbidden!) + click counter for anomaly guard
+    private boolean afkGuardCleanMode = false;
+    private int totalStripClicksCounter = 0;
     private final Map<Integer, Long> vacuumIgnoredEntities = new HashMap<>();
     private int sectorSeedNeeded = 0;
     private int sectorHarvestedStrips = 0;
@@ -756,6 +787,16 @@ public class AutoFarmManager {
         if (state == FarmState.FLOOR_TRANSIT_ENTER_FARM) {
             return "Farm:Masuk Y=" + targetFloorBlockY;
         }
+        // CHANGED: Live HUD indicator for 24/7 Smart Auto-Loop, Unstuck, Seed Rescue & Guard Clean
+        if (state == FarmState.WAITING_REGROW) {
+            return "Farm:Loop#" + (loopCyclesCompleted + 1) + " " + lastRegrowPct + "%/" + cfg.presetAutoFarmLoopMinMaturePct + "%";
+        }
+        if (state == FarmState.UNSTUCK_RECOVER) {
+            return "Farm:BypassStuck";
+        }
+        if (state == FarmState.GUARD_CLEAN_AND_SECURE || afkGuardCleanMode) {
+            return "Farm:GuardClean";
+        }
         if (state != FarmState.IDLE) {
             String p = (state == FarmState.MID_STRIP_RECOVER)
                     ? "Tambal"
@@ -965,6 +1006,11 @@ public class AutoFarmManager {
 
         // Auto-OFF hanya setelah KEDUA titik selesai diset pada sesi kalibrasi ini (bisa P1->P2 atau P2->P1)
         boolean finishedBothInSession = setupSessionSetP1 && setupSessionSetP2 && cfg.hasAutoFarmArea();
+        // CHANGED: Automatically upsert Multi-Farm profile whenever both P1 & P2 exist
+        String savedProfileName = "";
+        if (cfg.hasAutoFarmArea()) {
+            savedProfileName = upsertFarmProfileFromCurrentArea(mc, cfg);
+        }
         if (finishedBothInSession && cfg.presetAutoFarmSetupIngot) {
             cfg.presetAutoFarmSetupIngot = false;
             setupSessionSetP1 = false;
@@ -996,7 +1042,8 @@ public class AutoFarmManager {
             int lZ = cfg.getAutoFarmLengthZ();
             int area = wX * lZ;
             int secCount = estimateSectorCount(cfg, countCurrentUsableSlots(mc));
-            String toast = "✔ " + ptName + " diset (" + pos.getX() + ", " + pos.getZ() + ") | Area "
+            String profTag = savedProfileName.isEmpty() ? "" : (" [" + savedProfileName + "]");
+            String toast = "✔ " + ptName + profTag + " (" + pos.getX() + ", " + pos.getZ() + ") | "
                     + wX + "×" + lZ + " (" + area + " blk, " + secCount + " sek)" + warnSuffix;
             showHudToast(toast, onFarmBlock ? 0xFF44FF66 : 0xFFFFAA44, 6000L);
             mc.player.sendOverlayMessage(Component.literal((onFarmBlock ? "§a" : "§e") + toast));
@@ -1385,14 +1432,18 @@ public class AutoFarmManager {
             return;
         }
 
-        // CHANGED: Track live active farming duration (excludes idle, calibration, and eating pauses)
-        if (this.lastStatsTickMs > 0L) {
-            long dtStats = now - this.lastStatsTickMs;
-            if (dtStats > 0L && dtStats <= 2000L) {
-                farmStats.addActiveElapsedMs(dtStats);
+        // CHANGED: Track live active farming duration (excludes idle, calibration, eating pauses, and WAITING_REGROW)
+        if (state == FarmState.WAITING_REGROW) {
+            this.lastStatsTickMs = 0L;
+        } else {
+            if (this.lastStatsTickMs > 0L) {
+                long dtStats = now - this.lastStatsTickMs;
+                if (dtStats > 0L && dtStats <= 2000L) {
+                    farmStats.addActiveElapsedMs(dtStats);
+                }
             }
+            this.lastStatsTickMs = now;
         }
-        this.lastStatsTickMs = now;
 
         // Poll ClearLag scoreboard tiap 500ms & cek Panic Vacuum saat mode Full Money aktif
         if (isFullMoneyMode(cfg)) {
@@ -1441,6 +1492,10 @@ public class AutoFarmManager {
             case FLOOR_TRANSIT_ENTER_FARM -> tickFloorTransitHorizontal(mc, cfg, now, true);
             case WAIT_SELL_SETTLE -> tickWaitSellSettle(mc, cfg, now);
             case FINAL_SELL_COMPLETE -> finishWithLayerAuditSummary(mc, cfg, now);
+            // CHANGED: 24/7 Smart Auto-Loop, Anti-Stuck Obstacle Recovery & AFK Guard Clean-and-Secure
+            case WAITING_REGROW -> tickWaitingRegrow(mc, cfg, now);
+            case UNSTUCK_RECOVER -> tickUnstuckRecover(mc, cfg, now);
+            case GUARD_CLEAN_AND_SECURE -> tickGuardCleanAndSecure(mc, cfg, now);
             default -> {
             }
         }
@@ -1448,6 +1503,8 @@ public class AutoFarmManager {
 
     // ==================== SESSION INITIALIZATION (WORLD-DRIVEN PLANNER) ====================
     private void startFarmSession(Minecraft mc, ModConfig cfg, long now) {
+        // CHANGED: Auto-detect matching Multi-Farm profile from player's current dimension + (X, Z) before starting!
+        autoDetectAndBindFarmProfile(mc, cfg);
         if (!cfg.hasAutoFarmArea()) {
             stop(mc, "§c✦ Area belum dikalibrasi! Aktifkan Setup Gold & Shift+Klik P1/P2.", false);
             return;
@@ -2183,7 +2240,14 @@ public class AutoFarmManager {
                             if (isInitialStart && cfg.presetAutoFarmMultiFloor && tryStartMultiFloorTransition(mc, cfg, now, true)) {
                                 return;
                             }
-                            if (isInitialStart) {
+                            if (isInitialStart && cfg.presetAutoFarmAutoLoop) {
+                                this.visitedFloorYs.add(this.lockedFloorBlockY);
+                                this.lastRegrowCheckMs = 0L;
+                                this.lastRegrowPct = 0;
+                                this.state = FarmState.WAITING_REGROW;
+                                notifyFarm(mc, "§b✦ Auto-Loop ON: Lahan masih muda — menunggu matang ("
+                                        + cfg.presetAutoFarmLoopMinMaturePct + "%)...", 0xFF66EEFF, 4500L);
+                            } else if (isInitialStart) {
                                 stop(mc, "§e✦ Lantai ini sudah dipanen & tertanam — tidak ada yang perlu dikerjakan!", true);
                             } else {
                                 finishWithLayerAuditSummary(mc, cfg, now);
@@ -2323,9 +2387,9 @@ public class AutoFarmManager {
         }
         Inventory inv = mc.player.getInventory();
         int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
-        int floorSeeds = isFullMoneyMode(cfg) ? scanFarmLootItems(mc, true, 0, 0).seedItems() : 0;
-        int estFuture = (int) Math.floor(totalMatureReady * getConservativeYieldPerBlock(mc)) + floorSeeds;
-        int seedLockNeed = (int) Math.ceil((totalEmpty + totalMatureReady) * 1.15) + 96;
+        // CHANGED: Exact seed budget via AutoFarmLogic — NEVER relies on uncollected floor loot that ClearLag could erase!
+        boolean safeSeedBudget = AutoFarmLogic.isSafeToSellActiveSeed(
+                totalMatureReady, totalEmpty, offhandBackup, getConservativeYieldPerBlock(mc));
 
         if (activeCrop.separateSeed) {
             if (!isSellCommandItemSafe(cfg.presetAutoFarmSellCommand)) {
@@ -2338,7 +2402,7 @@ public class AutoFarmManager {
             if (other != null) {
                 return other;
             }
-            if ((estFuture + offhandBackup) >= seedLockNeed && countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
+            if (safeSeedBudget && countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
                 return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
             }
             return null;
@@ -2352,7 +2416,7 @@ public class AutoFarmManager {
         int cropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
         int usableSlots = Math.max(6, countUsableCropSlots(inv, activeCrop));
         int maxCap = usableSlots * 64;
-        if (cropCount > 0 && (estFuture + offhandBackup) >= seedLockNeed && totalEmpty < (int) (maxCap * 0.70)) {
+        if (cropCount > 0 && safeSeedBudget && totalEmpty < (int) (maxCap * 0.70)) {
             return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
         }
         return null;
@@ -3320,8 +3384,12 @@ public class AutoFarmManager {
             this.edgeCloseTicks = 0;
             this.edgeClicksFired = 0;
             this.state = FarmState.END_EDGE_CLICK;
-        } else if ((now - lastMovedMs) > 3500L) {
-            stop(mc, "§c✦ Auto Farm berhenti: Karakter tertahan terlalu lama!", true);
+        } else if ((now - lastMovedMs) > 2400L) {
+            // CHANGED: Trigger 2-stage Anti-Stuck Obstacle Recovery (detour first, break non-excluded only as last resort)
+            if (!tryEnterUnstuckRecovery(mc, cfg, FarmState.SWEEP_STRIP,
+                    sweepAlongX ? endSweep : desiredShift, sweepAlongX ? desiredShift : endSweep, now)) {
+                stop(mc, "§c✦ Auto Farm berhenti: Karakter tertahan terlalu lama!", true);
+            }
         }
     }
 
@@ -3766,6 +3834,31 @@ public class AutoFarmManager {
             }
         }
 
+        // CHANGED: Return to AFK Guard Clean-and-Secure coordinator after finishing plant strip
+        if (this.afkGuardCleanMode) {
+            this.state = FarmState.GUARD_CLEAN_AND_SECURE;
+            return;
+        }
+        // CHANGED: Cross-Floor Seed Rescue completion check on donor floor (replant donor rows -> return to origin floor!)
+        if (this.seedRescueActive && this.lockedFloorBlockY != this.seedRescueOriginFloorY) {
+            int seedsNow = countItemAllSlots(mc.player.getInventory(), activeCrop.seedItem);
+            if (finishedTask != null && finishedTask.phase() == Phase.HARVEST) {
+                this.seedRescueHarvestedDonor = true;
+            }
+            if (this.seedRescueHarvestedDonor && seedsNow >= this.seedRescueTargetSeeds) {
+                List<RowProfile> donorProfiles = scanAllRowProfiles(mc);
+                List<WorkTask> donorPlant = buildPlantWorkTasks(donorProfiles, getEffectivePlantStep(cfg), false, this.shiftDirection < 0, false);
+                if (!donorPlant.isEmpty()) {
+                    double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                    double curSh = sweepAlongX ? mc.player.getZ() : mc.player.getX();
+                    launchWorkTask(mc, cfg, pickNearestTask(donorPlant, curSw, curSh), now, false, false);
+                    return;
+                }
+                if (tryReturnFromSeedRescue(mc, cfg, now)) {
+                    return;
+                }
+            }
+        }
         dispatchNextWorkTask(mc, cfg, now, false);
     }
 
@@ -3877,6 +3970,27 @@ public class AutoFarmManager {
                 finalAudit.totalFarmland(), finalAudit.matureCrops(), finalAudit.youngCrops(),
                 finalAudit.emptyFarmland(), finalAudit.seedsInInventory(), note
         ), false);
+        // CHANGED: 24/7 Smart Auto-Loop — enter WAITING_REGROW instead of stopping!
+        if (cfg.presetAutoFarmAutoLoop) {
+            this.loopCyclesCompleted++;
+            this.visitedFloorYs.add(this.lockedFloorBlockY);
+            this.lastRegrowCheckMs = 0L;
+            this.lastRegrowPct = 0;
+            this.lastStatsTickMs = 0L;
+            this.activeTask = null;
+            releaseKeys(mc, true, false);
+            appendFarmLog(String.format(
+                    "[AUTO_LOOP_WAIT] Siklus #%d selesai (%d lantai) -> menunggu regrow >= %d%%",
+                    loopCyclesCompleted, totalFloorsDone, cfg.presetAutoFarmLoopMinMaturePct
+            ), false);
+            notifyFarm(mc,
+                    "§b✦ Auto-Loop #" + loopCyclesCompleted + " selesai — menunggu tanaman matang ("
+                            + cfg.presetAutoFarmLoopMinMaturePct + "%)...",
+                    0xFF66EEFF, 4500L);
+            this.state = FarmState.WAITING_REGROW;
+            return;
+        }
+
         String floorSummary = (totalFloorsDone > 1)
                 ? ("selesai " + totalFloorsDone + " lantai")
                 : "selesai 1 lantai terverifikasi";
@@ -3979,7 +4093,8 @@ public class AutoFarmManager {
         }
 
         List<RowProfile> profiles = scanAllRowProfiles(mc);
-        List<WorkTask> hTasks = buildHarvestWorkTasks(profiles, getEffectiveHarvestStep(cfg), this.shiftDirection < 0);
+        // CHANGED: Include partial-mature rows (>=4 mature) on current floor before searching other floors!
+        List<WorkTask> hTasks = buildHarvestWorkTasks(profiles, getEffectiveHarvestStep(cfg), this.shiftDirection < 0, true);
         if (!hTasks.isEmpty()) {
             double curSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
             double curShift = sweepAlongX ? mc.player.getZ() : mc.player.getX();
@@ -3992,7 +4107,12 @@ public class AutoFarmManager {
             return;
         }
 
-        stop(mc, "§e✦ Auto Farm berhenti: Bibit " + activeCrop.displayName + " habis & tidak ada tanaman matang tersisa!", true);
+        // CHANGED: Cross-Floor Seed Rescue — borrow seeds from a mature donor floor, replant donor, then return here!
+        if (!this.seedRescueActive && tryStartCrossFloorSeedRescue(mc, cfg, profiles, now)) {
+            return;
+        }
+
+        stop(mc, "§e✦ Auto Farm berhenti: Bibit " + activeCrop.displayName + " habis & tidak ada tanaman matang di semua lantai!", true);
     }
 
     // ==================== SMART SELL + SEED RETENTION (WORLD-DRIVEN) ====================
@@ -4107,11 +4227,10 @@ public class AutoFarmManager {
             }
         }
 
-        int floorSeedReserve = (liveFloorLoot != null) ? liveFloorLoot.seedItems() : 0;
-        int estFutureYield = (int) Math.floor(remMature * getConservativeYieldPerBlock(mc)) + floorSeedReserve;
         int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
-        int seedLockNeed = (int) Math.ceil((curEmpty + remMature) * 1.15) + 96;
-        boolean safeToSellSeeds = (estFutureYield + offhandBackup) >= seedLockNeed;
+        // CHANGED: Strict exact seed lock (never counts floor drops; forbids selling seeds while curEmpty > 0 & remMature == 0)
+        boolean safeToSellSeeds = AutoFarmLogic.isSafeToSellActiveSeed(
+                remMature, curEmpty, offhandBackup, getConservativeYieldPerBlock(mc));
         int maxCap = usableSlots * 64;
 
         if (activeCrop.separateSeed) {
@@ -4193,13 +4312,14 @@ public class AutoFarmManager {
                 if (phase != Phase.PLANT && cropCount >= 64 && tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, false)) {
                     return true;
                 }
-                // Jika benar-benar tidak ada pita kosong yang bisa ditanam -> jual agar tidak berhenti
-                if (cropCount > 0) {
+                // CHANGED: Sell other non-seed farm items first; only sell active seed if safeToSellSeeds OR zero empty farmland!
+                String otherSafe = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+                if (otherSafe != null) {
+                    return triggerSmartSell(mc, otherSafe, emptySlots, now);
+                }
+                if (cropCount > 0 && (safeToSellSeeds || curEmpty == 0)) {
                     String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
                     return triggerSmartSell(mc, cmd, emptySlots, now);
-                }
-                if (hasAnySellableFarmItem(inv)) {
-                    return triggerSmartSell(mc, cfg.presetAutoFarmSellCommand, emptySlots, now);
                 }
             }
         }
@@ -4226,7 +4346,7 @@ public class AutoFarmManager {
         WorkTask chosen = fullBandsOnly
                 ? pickOutermostPlantTask(pTasks, preferHighToLow)
                 : pickLargestBlockTask(pTasks);
-        if (chosen.estimatedBlocks() < 24) {
+        if (chosen.estimatedBlocks() < 8) {
             return false;
         }
         appendFarmLog("[ROLL_PLANT_INT] fullOnly=" + fullBandsOnly + " rows["
@@ -4509,7 +4629,7 @@ public class AutoFarmManager {
                         mc.player.swing(InteractionHand.MAIN_HAND);
                         lastHarvestPulseMs = now;
                         lastHarvestPulsePos = cropPos;
-                        stripClicksFired++;
+                        stripClicksFired++; totalStripClicksCounter++;
                         return true;
                     } else {
                         stripSkipCooldown++;
@@ -4520,7 +4640,7 @@ public class AutoFarmManager {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
                         lastHarvestPulseMs = now;
                         lastHarvestPulsePos = cropPos;
-                        stripClicksFired++;
+                        stripClicksFired++; totalStripClicksCounter++;
                         return true;
                     } else {
                         stripSkipCooldown++;
@@ -4533,7 +4653,7 @@ public class AutoFarmManager {
                         mc.player.swing(InteractionHand.MAIN_HAND);
                         lastHarvestPulseMs = now;
                         lastHarvestPulsePos = cropPos;
-                        stripClicksFired++;
+                        stripClicksFired++; totalStripClicksCounter++;
                         return true;
                     } else {
                         stripSkipCooldown++;
@@ -4541,7 +4661,7 @@ public class AutoFarmManager {
                 } else {
                     mc.options.keyAttack.setDown(pulseOn);
                     if (pulseOn) {
-                        stripClicksFired++;
+                        stripClicksFired++; totalStripClicksCounter++;
                         return true;
                     }
                 }
@@ -4571,7 +4691,7 @@ public class AutoFarmManager {
                     if (now - lastPlantPulseMs >= plantIntervalMs) {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_RIGHT, GLFW.GLFW_MOD_SHIFT);
                         lastPlantPulseMs = now;
-                        stripClicksFired++;
+                        stripClicksFired++; totalStripClicksCounter++;
                         return true;
                     } else {
                         stripSkipCooldown++;
@@ -4579,7 +4699,7 @@ public class AutoFarmManager {
                 } else {
                     mc.options.keyUse.setDown(pulseOn);
                     if (pulseOn) {
-                        stripClicksFired++;
+                        stripClicksFired++; totalStripClicksCounter++;
                         return true;
                     }
                 }
@@ -4750,25 +4870,26 @@ public class AutoFarmManager {
         double velY = mc.player.getDeltaMovement().y;
         double predY = curY + velY * 1.5;
 
+        // CHANGED: Eliminates rapid up/down fly oscillation during multi-floor planting!
         boolean pickupLowGuard = isFullMoneyMode(cfg) && (state == FarmState.VACUUM_LOOT || phase == Phase.PLANT);
         double targetFlyY = pickupLowGuard
-                ? Math.max(lockedFloorY + 0.15, Math.min(lockedMaxFlyY, lockedFloorY + 0.19))
-                : lockedFlyY;
+                ? Math.max(lockedFloorY + 0.22, Math.min(lockedMaxFlyY, lockedFloorY + 0.26))
+                : Math.max(lockedFloorY + 0.24, lockedFlyY);
 
         if (needSneakForPlant) {
-            if (curY < lockedFloorY + 0.13) {
+            if (curY < lockedFloorY + 0.10) {
                 mc.options.keyShift.setDown(false);
                 setJumpKeySafe(mc, true, now);
                 return;
             }
-            double maxUpTol = pickupLowGuard ? 0.10 : 0.18;
-            if (predY > targetFlyY + maxUpTol || curY > lockedMaxFlyY + 0.08) {
+            double maxUpTol = pickupLowGuard ? 0.28 : 0.34;
+            if (predY > targetFlyY + maxUpTol || curY > lockedMaxFlyY + 0.10) {
                 setJumpKeySafe(mc, false, now);
                 mc.options.keyShift.setDown(true);
                 return;
             }
             boolean jumpActive = setJumpKeySafe(mc, true, now);
-            mc.options.keyShift.setDown(jumpActive);
+            mc.options.keyShift.setDown(jumpActive || curY >= lockedFloorY + 0.18);
         } else {
             double tol = pickupLowGuard ? 0.09 : 0.16;
             double minDescendY = pickupLowGuard ? (lockedFloorY + 0.14) : (lockedFloorY + 0.20);
@@ -5453,7 +5574,10 @@ public class AutoFarmManager {
             lastMoveCheckZ = mc.player.getZ();
             lastMovedMs = now;
         } else if (now - lastMovedMs > timeoutMs) {
-            stop(mc, "§c✦ Auto Farm berhenti: Terhalang / tidak bisa bergerak!", true);
+            // CHANGED: Trigger 2-stage Anti-Stuck Recovery before stopping
+            if (!tryEnterUnstuckRecovery(mc, ModConfig.get(), this.state, this.targetX, this.targetZ, now)) {
+                stop(mc, "§c✦ Auto Farm berhenti: Terhalang / tidak bisa bergerak!", true);
+            }
         }
     }
 
@@ -6034,7 +6158,7 @@ public class AutoFarmManager {
     private boolean checkAndTriggerClearLagPanic(Minecraft mc, ModConfig cfg, long now) {
         if (state == FarmState.IDLE || state == FarmState.VACUUM_LOOT
                 || isInFloorTransitionState()
-                || state == FarmState.WAIT_SELL_SETTLE || state == FarmState.FINAL_SELL_COMPLETE
+                || state == FarmState.WAIT_SELL_SETTLE || state == FarmState.FINAL_SELL_COMPLETE || state == FarmState.WAITING_REGROW || state == FarmState.UNSTUCK_RECOVER || state == FarmState.GUARD_CLEAN_AND_SECURE || afkGuardCleanMode
                 || state == FarmState.CALIBRATING_MOTION || state == FarmState.TESTING_RADIUS) {
             return false;
         }
@@ -6168,12 +6292,18 @@ public class AutoFarmManager {
             }
             String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false);
             if (sellCmd == null && emptySlots == 0) {
-                sellCmd = pickBestSellCommandForInventory(mc, cfg, true);
+                // CHANGED: Only allow selling non-seeds unless curEmpty == 0! If seed-locked & empty farmland exists, plant first!
+                sellCmd = pickBestSellCommandForInventory(mc, cfg, curEmpty == 0);
             }
             if (sellCmd != null) {
                 appendFarmLog("[VACUUM_SELL] Tas penuh (" + emptySlots + " slot) saat sedot -> /" + sellCmd, false);
                 queueSmartSell(mc, sellCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
                 return;
+            }
+            if (emptySlots == 0 && curEmpty > 0 && countItemAllSlots(inv, activeCrop.seedItem) > 0) {
+                if (tryInterruptForRollingPlant(mc, cfg, profiles, this.shiftDirection < 0, now, false)) {
+                    return;
+                }
             }
         }
 
@@ -6232,6 +6362,10 @@ public class AutoFarmManager {
             }
             this.clearLagPanicMode = false;
             this.vacuumTargetEntityId = -1;
+            if (this.afkGuardCleanMode) {
+                this.state = FarmState.GUARD_CLEAN_AND_SECURE;
+                return;
+            }
             dispatchNextWorkTask(mc, cfg, now, false);
             return;
         }
@@ -6544,6 +6678,18 @@ public class AutoFarmManager {
         this.floorLastProgressMs = 0L;
         this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
         this.floorFlyToggleTick = 0;
+        this.loopCyclesCompleted = 0;
+        this.lastRegrowCheckMs = 0L;
+        this.lastRegrowPct = 0;
+        this.unstuckWaypoints.clear();
+        this.unstuckWpIdx = 0;
+        this.unstuckBreakPos = null;
+        this.unstuckAttemptsInTask = 0;
+        this.seedRescueActive = false;
+        this.seedRescueOriginFloorY = Integer.MIN_VALUE;
+        this.seedRescueTargetSeeds = 0;
+        this.seedRescueHarvestedDonor = false;
+        this.afkGuardCleanMode = false;
     }
 
     /**
@@ -7194,8 +7340,11 @@ public class AutoFarmManager {
         boolean fullMoney = isFullMoneyMode(cfg);
         double minSafeFlyY = this.lockedFloorY + (fullMoney ? 0.14 : 0.22);
         this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.15, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
-        double optimalOffset = fullMoney ? 0.20 : 0.42;
+        double optimalOffset = fullMoney ? 0.24 : 0.42;
         this.lockedFlyY = Math.max(minSafeFlyY, Math.min(this.lockedMaxFlyY, this.lockedFloorY + optimalOffset));
+        this.wasJumpDown = mc.options.keyJump.isDown();
+        this.lastJumpReleaseMs = 0L;
+        this.unstuckAttemptsInTask = 0;
 
         double pSweep = sweepAlongX ? px : pz;
         double pShift = sweepAlongX ? pz : px;
@@ -7267,6 +7416,763 @@ public class AutoFarmManager {
                 0xFF44FF66, 4200L);
 
         dispatchNextWorkTask(mc, cfg, now, false);
+    }
+
+
+    // ==================== CHANGED: MULTI-FARM AUTO-DETECT & 24/7 SMART AUTO-LOOP ====================
+
+    private String getCurrentDimensionKey(Minecraft mc) {
+        if (mc == null || mc.level == null) {
+            return "";
+        }
+        try {
+            return mc.level.dimension().toString();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private boolean autoDetectAndBindFarmProfile(Minecraft mc, ModConfig cfg) {
+        if (mc == null || mc.player == null || cfg.presetAutoFarmProfiles == null || cfg.presetAutoFarmProfiles.isEmpty()) {
+            return false;
+        }
+        int idx = findDetectedFarmProfileIndex(mc, cfg);
+        if (idx < 0 || idx >= cfg.presetAutoFarmProfiles.size()) {
+            return false;
+        }
+        ModConfig.FarmProfile prof = cfg.presetAutoFarmProfiles.get(idx);
+        this.activeFarmProfileIndex = idx;
+        this.activeFarmProfileName = prof.name;
+        cfg.presetAutoFarmHasP1 = true;
+        cfg.presetAutoFarmHasP2 = true;
+        cfg.presetAutoFarmP1X = prof.p1X;
+        cfg.presetAutoFarmP1Z = prof.p1Z;
+        cfg.presetAutoFarmP2X = prof.p2X;
+        cfg.presetAutoFarmP2Z = prof.p2Z;
+        if (prof.cropOverride != null && !"AUTO".equals(prof.cropOverride)) {
+            cfg.presetAutoFarmCropOverride = prof.cropOverride;
+        }
+        appendFarmLog(String.format(
+                "[MULTI_FARM_DETECT] Auto-detect '%s' (#%d) | P1=(%d,%d) P2=(%d,%d) %dx%d",
+                prof.name, idx + 1, prof.p1X, prof.p1Z, prof.p2X, prof.p2Z, prof.widthX(), prof.lengthZ()
+        ), false);
+        notifyFarm(mc,
+                "§a✦ Auto-Detect Ladang: §f" + prof.name + " §7(" + prof.widthX() + "×" + prof.lengthZ() + ")",
+                0xFF44FF66, 3600L);
+        return true;
+    }
+
+    public int findDetectedFarmProfileIndex(Minecraft mc, ModConfig cfg) {
+        if (mc == null || mc.player == null || cfg == null
+                || cfg.presetAutoFarmProfiles == null || cfg.presetAutoFarmProfiles.isEmpty()) {
+            return -1;
+        }
+        int n = cfg.presetAutoFarmProfiles.size();
+        String[] dims = new String[n];
+        int[] minXs = new int[n];
+        int[] maxXs = new int[n];
+        int[] minZs = new int[n];
+        int[] maxZs = new int[n];
+        for (int i = 0; i < n; i++) {
+            ModConfig.FarmProfile fp = cfg.presetAutoFarmProfiles.get(i);
+            dims[i] = fp.dimensionKey;
+            minXs[i] = fp.minX();
+            maxXs[i] = fp.maxX();
+            minZs[i] = fp.minZ();
+            maxZs[i] = fp.maxZ();
+        }
+        return AutoFarmLogic.findMatchingFarmProfileIndex(
+                mc.player.getX(), mc.player.getZ(), getCurrentDimensionKey(mc),
+                dims, minXs, maxXs, minZs, maxZs, 3.5);
+    }
+
+    public String getDetectedFarmSummary(Minecraft mc) {
+        ModConfig cfg = ModConfig.get();
+        int total = (cfg.presetAutoFarmProfiles == null) ? 0 : cfg.presetAutoFarmProfiles.size();
+        if (total == 0) {
+            return "Ladang Tersimpan: 0 (set P1 & P2 dulu)";
+        }
+        int idx = findDetectedFarmProfileIndex(mc, cfg);
+        if (idx >= 0) {
+            ModConfig.FarmProfile fp = cfg.presetAutoFarmProfiles.get(idx);
+            return "Auto-Detect ✓: " + fp.name + " (" + fp.widthX() + "×" + fp.lengthZ() + ") [" + (idx + 1) + "/" + total + "]";
+        }
+        return "Tersimpan: " + total + " ladang (berdiri di ladang utk auto)";
+    }
+
+    private String upsertFarmProfileFromCurrentArea(Minecraft mc, ModConfig cfg) {
+        if (!cfg.hasAutoFarmArea()) {
+            return "";
+        }
+        if (cfg.presetAutoFarmProfiles == null) {
+            cfg.presetAutoFarmProfiles = new ArrayList<>();
+        }
+        String dimKey = getCurrentDimensionKey(mc);
+        int newMinX = cfg.getAutoFarmMinX();
+        int newMaxX = cfg.getAutoFarmMaxX();
+        int newMinZ = cfg.getAutoFarmMinZ();
+        int newMaxZ = cfg.getAutoFarmMaxZ();
+
+        for (int i = 0; i < cfg.presetAutoFarmProfiles.size(); i++) {
+            ModConfig.FarmProfile fp = cfg.presetAutoFarmProfiles.get(i);
+            boolean sameDim = fp.dimensionKey.isEmpty() || dimKey.isEmpty() || fp.dimensionKey.equals(dimKey);
+            if (!sameDim) continue;
+            boolean overlaps = !(newMaxX < fp.minX() - 2 || newMinX > fp.maxX() + 2
+                    || newMaxZ < fp.minZ() - 2 || newMinZ > fp.maxZ() + 2);
+            if (overlaps) {
+                fp.p1X = cfg.presetAutoFarmP1X;
+                fp.p1Z = cfg.presetAutoFarmP1Z;
+                fp.p2X = cfg.presetAutoFarmP2X;
+                fp.p2Z = cfg.presetAutoFarmP2Z;
+                if (fp.dimensionKey.isEmpty() && !dimKey.isEmpty()) {
+                    fp.dimensionKey = dimKey;
+                }
+                fp.cropOverride = cfg.presetAutoFarmCropOverride;
+                this.activeFarmProfileIndex = i;
+                this.activeFarmProfileName = fp.name;
+                return fp.name;
+            }
+        }
+
+        String name = "Ladang " + (cfg.presetAutoFarmProfiles.size() + 1);
+        ModConfig.FarmProfile created = new ModConfig.FarmProfile(
+                name, dimKey,
+                cfg.presetAutoFarmP1X, cfg.presetAutoFarmP1Z,
+                cfg.presetAutoFarmP2X, cfg.presetAutoFarmP2Z,
+                cfg.presetAutoFarmCropOverride
+        );
+        cfg.presetAutoFarmProfiles.add(created);
+        this.activeFarmProfileIndex = cfg.presetAutoFarmProfiles.size() - 1;
+        this.activeFarmProfileName = name;
+        return name;
+    }
+
+    public void prepareNewFarmProfileSetup() {
+        ModConfig cfg = ModConfig.get();
+        cfg.presetAutoFarmHasP1 = false;
+        cfg.presetAutoFarmHasP2 = false;
+        cfg.presetAutoFarmSetupIngot = true;
+        setupSessionSetP1 = false;
+        setupSessionSetP2 = false;
+        ModConfig.save();
+    }
+
+    public boolean deleteDetectedOrLastFarmProfile(Minecraft mc) {
+        ModConfig cfg = ModConfig.get();
+        if (cfg.presetAutoFarmProfiles == null || cfg.presetAutoFarmProfiles.isEmpty()) {
+            return false;
+        }
+        int idx = findDetectedFarmProfileIndex(mc, cfg);
+        if (idx < 0) {
+            idx = cfg.presetAutoFarmProfiles.size() - 1;
+        }
+        cfg.presetAutoFarmProfiles.remove(idx);
+        if (cfg.presetAutoFarmProfiles.isEmpty()) {
+            cfg.presetAutoFarmHasP1 = false;
+            cfg.presetAutoFarmHasP2 = false;
+        } else {
+            ModConfig.FarmProfile next = cfg.presetAutoFarmProfiles.get(0);
+            cfg.presetAutoFarmHasP1 = true;
+            cfg.presetAutoFarmHasP2 = true;
+            cfg.presetAutoFarmP1X = next.p1X;
+            cfg.presetAutoFarmP1Z = next.p1Z;
+            cfg.presetAutoFarmP2X = next.p2X;
+            cfg.presetAutoFarmP2Z = next.p2Z;
+        }
+        ModConfig.save();
+        return true;
+    }
+
+    private void tickWaitingRegrow(Minecraft mc, ModConfig cfg, long now) {
+        mc.options.keyAttack.setDown(false);
+        mc.options.keyUse.setDown(false);
+        mc.options.keyUp.setDown(false);
+        mc.options.keyDown.setDown(false);
+        mc.options.keyLeft.setDown(false);
+        mc.options.keyRight.setDown(false);
+        mc.options.keySprint.setDown(false);
+        mc.player.setSprinting(false);
+        applyFlyAltitudeControl(mc, cfg, false, now);
+        keysControlled = true;
+
+        if (!cfg.presetAutoFarmAutoLoop) {
+            stop(mc, "§e✦ Auto-Loop dimatikan — sesi berhenti.", false);
+            return;
+        }
+
+        if (lastRegrowCheckMs > 0L && (now - lastRegrowCheckMs) < 3000L) {
+            return;
+        }
+        lastRegrowCheckMs = now;
+
+        int rawMinX = cfg.getAutoFarmMinX();
+        int rawMaxX = cfg.getAutoFarmMaxX();
+        int rawMinZ = cfg.getAutoFarmMinZ();
+        int rawMaxZ = cfg.getAutoFarmMaxZ();
+
+        // CHANGED: Dynamic bottom-up floor discovery — prioritizes LOWEST floor first (planted earliest -> matures first!)
+        Set<Integer> candidateFloorYs = new HashSet<>();
+        candidateFloorYs.add(this.lockedFloorBlockY);
+        if (cfg.presetAutoFarmMultiFloor) {
+            candidateFloorYs.addAll(this.visitedFloorYs);
+            candidateFloorYs.addAll(scanAllDistinctFloorYs(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ));
+        }
+
+        boolean hasSeeds = hasAnyFarmSeedInInventory(mc.player.getInventory());
+        List<Integer> floorList = new ArrayList<>(candidateFloorYs);
+        Collections.sort(floorList);
+        Map<Integer, Integer> matPctByY = new HashMap<>();
+        int bestPct = 0;
+        int readyFloorY = Integer.MIN_VALUE;
+
+        for (int fy : floorList) {
+            int[] sample = sampleFloorReadiness(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, fy);
+            int farmSamples = sample[0];
+            int matSamples = sample[1];
+            int empSamples = sample[2];
+            int pct = AutoFarmLogic.computeMaturityPercent(matSamples, farmSamples);
+            matPctByY.put(fy, pct);
+            if (pct > bestPct) {
+                bestPct = pct;
+            }
+            if ("PLANT".equals(cfg.presetAutoFarmCycleMode)
+                    && AutoFarmLogic.isRegrowReadyForNextCycle(
+                    cfg.presetAutoFarmCycleMode, matSamples, empSamples, farmSamples,
+                    cfg.presetAutoFarmLoopMinMaturePct, hasSeeds)
+                    && readyFloorY == Integer.MIN_VALUE) {
+                readyFloorY = fy;
+            }
+        }
+        if (!"PLANT".equals(cfg.presetAutoFarmCycleMode)) {
+            readyFloorY = AutoFarmLogic.chooseBottomUpReadyFloorY(floorList, matPctByY, cfg.presetAutoFarmLoopMinMaturePct);
+        }
+        this.lastRegrowPct = bestPct;
+
+        if (readyFloorY == Integer.MIN_VALUE) {
+            return;
+        }
+
+        if (isFullMoneyMode(cfg) && !resolveAndValidateFullMoneyTools(mc, false)) {
+            return;
+        }
+
+        this.visitedFloorYs.clear();
+        this.exhaustedHarvestRows.clear();
+        this.exhaustedPlantRows.clear();
+        this.finalAuditRecoveryPasses = 0;
+        this.pendingFinalSellBeforeStop = false;
+        this.finalSellSucceeded = false;
+        this.consecutivePlannerDispatches = 0;
+        this.lastStatsTickMs = now;
+        this.lastMovedMs = now;
+
+        appendFarmLog(String.format(
+                "[AUTO_LOOP_RESUME] Siklus #%d siap (%d%% >= %d%%) pada Y=%d (current Y=%d)!",
+                loopCyclesCompleted + 1, bestPct, cfg.presetAutoFarmLoopMinMaturePct, readyFloorY, this.lockedFloorBlockY
+        ), false);
+
+        if (readyFloorY != this.lockedFloorBlockY && cfg.presetAutoFarmMultiFloor) {
+            if (tryStartDirectFloorTransition(mc, cfg, readyFloorY, now, true)) {
+                this.multiFloorVerticalDir = 1;
+                notifyFarm(mc,
+                        "§a✦ Auto-Loop #" + (loopCyclesCompleted + 1) + ": Lantai bawah Y=" + readyFloorY + " matang (" + bestPct + "%)!",
+                        0xFF44FF66, 4200L);
+                return;
+            }
+        }
+
+        notifyFarm(mc,
+                "§a✦ Auto-Loop #" + (loopCyclesCompleted + 1) + ": Lahan matang (" + bestPct + "%) — mulai panen!",
+                0xFF44FF66, 4200L);
+        dispatchNextWorkTask(mc, cfg, now, false);
+    }
+
+    private int[] sampleFloorReadiness(Minecraft mc, int minX, int maxX, int minZ, int maxZ, int floorY) {
+        int stepX = Math.max(1, (maxX - minX + 1) / 14);
+        int stepZ = Math.max(1, (maxZ - minZ + 1) / 14);
+        int farm = 0;
+        int mature = 0;
+        int empty = 0;
+        for (int x = minX; x <= maxX; x += stepX) {
+            for (int z = minZ; z <= maxZ; z += stepZ) {
+                floorScanMutPos.set(x, floorY, z);
+                if (!mc.level.hasChunkAt(floorScanMutPos)) continue;
+                BlockState fst = mc.level.getBlockState(floorScanMutPos);
+                if (!fst.is(Blocks.FARMLAND) && !fst.is(Blocks.SOUL_SAND)) continue;
+                farm++;
+                floorScanMutPos2.set(x, floorY + 1, z);
+                BlockState cst = mc.level.getBlockState(floorScanMutPos2);
+                if (isCropState(cst)) {
+                    if (isMatureCropState(cst)) mature++;
+                } else if (cst.isAir()) {
+                    empty++;
+                }
+            }
+        }
+        return new int[]{farm, mature, empty};
+    }
+
+
+    // ==================== CHANGED: 2-STAGE ANTI-STUCK OBSTACLE RECOVERY (DETOUR FIRST, EXCLUDE-PROTECTED BREAK) ====================
+
+    private boolean tryEnterUnstuckRecovery(
+            Minecraft mc,
+            ModConfig cfg,
+            FarmState resumeState,
+            double destX,
+            double destZ,
+            long now
+    ) {
+        if (mc == null || mc.player == null || mc.level == null) {
+            return false;
+        }
+        if (this.unstuckAttemptsInTask >= 3) {
+            return false;
+        }
+        this.unstuckAttemptsInTask++;
+        this.stateBeforeUnstuck = resumeState;
+        this.unstuckWaypoints.clear();
+        this.unstuckWpIdx = 0;
+        this.unstuckBreakPos = null;
+        this.unstuckStartMs = now;
+        this.lastMoveCheckX = mc.player.getX();
+        this.lastMoveCheckZ = mc.player.getZ();
+        this.lastMovedMs = now;
+
+        int sx = mc.player.getBlockX();
+        int sz = mc.player.getBlockZ();
+        int gx = (int) Math.floor(destX);
+        int gz = (int) Math.floor(destZ);
+
+        List<AutoFarmLogic.FloorWaypoint> detour = findLocalDetourPath(mc, sx, sz, gx, gz, this.lockedFloorBlockY, 10);
+        if (detour != null && !detour.isEmpty()) {
+            this.unstuckWaypoints.addAll(detour);
+            appendFarmLog("[UNSTUCK_DETOUR] Mencari jalan memutar (" + detour.size() + " wp) menuju (" + gx + "," + gz + ")", false);
+            notifyFarm(mc, "§e✦ Terhalang — memutar otomatis mencari jalur alternatif...", 0xFFFFCC44, 3000L);
+            this.state = FarmState.UNSTUCK_RECOVER;
+            return true;
+        }
+
+        if (cfg.presetAutoFarmAllowBreakObstacle) {
+            BlockPos blocker = findBreakableBlockingBlockAhead(mc, cfg, destX, destZ);
+            if (blocker != null) {
+                this.unstuckBreakPos = blocker;
+                appendFarmLog("[UNSTUCK_BREAK] Menghancurkan penghalang non-exclude di " + blocker.toShortString(), false);
+                notifyFarm(mc, "§e✦ Terhalang — membersihkan blok penghalang & lanjut...", 0xFFFFAA44, 3000L);
+                this.state = FarmState.UNSTUCK_RECOVER;
+                return true;
+            }
+        }
+
+        List<AutoFarmLogic.FloorWaypoint> wideDetour = findLocalDetourPath(mc, sx, sz, gx, gz, this.lockedFloorBlockY, 14);
+        if (wideDetour != null && !wideDetour.isEmpty()) {
+            this.unstuckWaypoints.addAll(wideDetour);
+            appendFarmLog("[UNSTUCK_WIDE_DETOUR] Blok dilindungi exclude -> memutar lebar (" + wideDetour.size() + " wp)", false);
+            notifyFarm(mc, "§b✦ Dinding/Lampu dilindungi — memutar mencari celah lain!", 0xFF66EEFF, 3200L);
+            this.state = FarmState.UNSTUCK_RECOVER;
+            return true;
+        }
+        return false;
+    }
+
+    private List<AutoFarmLogic.FloorWaypoint> findLocalDetourPath(
+            Minecraft mc,
+            int sx,
+            int sz,
+            int gx,
+            int gz,
+            int floorY,
+            int radius
+    ) {
+        int minX = sx - radius;
+        int maxX = sx + radius;
+        int minZ = sz - radius;
+        int maxZ = sz + radius;
+        int clampedGx = Math.max(minX, Math.min(maxX, gx));
+        int clampedGz = Math.max(minZ, Math.min(maxZ, gz));
+
+        int w = maxX - minX + 1;
+        int h = maxZ - minZ + 1;
+        int total = w * h;
+        int[] parent = new int[total];
+        Arrays.fill(parent, -2);
+
+        int startIdx = (sx - minX) + (sz - minZ) * w;
+        parent[startIdx] = -1;
+        ArrayDeque<Integer> q = new ArrayDeque<>();
+        q.add(startIdx);
+
+        int[] dx4 = {1, -1, 0, 0};
+        int[] dz4 = {0, 0, 1, -1};
+        int bestGoalIdx = -1;
+        double bestGoalDist = Math.hypot(clampedGx - sx, clampedGz - sz);
+
+        while (!q.isEmpty()) {
+            int idx = q.poll();
+            int cx = minX + (idx % w);
+            int cz = minZ + (idx / w);
+
+            if (cx == clampedGx && cz == clampedGz && idx != startIdx) {
+                bestGoalIdx = idx;
+                break;
+            }
+            if (idx != startIdx) {
+                double d = Math.hypot(clampedGx - cx, clampedGz - cz);
+                if (d < bestGoalDist - 0.8) {
+                    bestGoalDist = d;
+                    bestGoalIdx = idx;
+                }
+            }
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + dx4[k];
+                int nz = cz + dz4[k];
+                if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+                int nIdx = (nx - minX) + (nz - minZ) * w;
+                if (parent[nIdx] != -2) continue;
+                if (!isHorizontallyWalkableOnFloor(mc, nx, nz, floorY)) continue;
+                parent[nIdx] = idx;
+                q.add(nIdx);
+            }
+        }
+
+        if (bestGoalIdx < 0) {
+            return null;
+        }
+        List<AutoFarmLogic.FloorWaypoint> raw = new ArrayList<>();
+        int trace = bestGoalIdx;
+        while (trace >= 0) {
+            raw.add(new AutoFarmLogic.FloorWaypoint(minX + (trace % w), minZ + (trace / w)));
+            trace = parent[trace];
+        }
+        Collections.reverse(raw);
+        List<AutoFarmLogic.FloorWaypoint> simp = AutoFarmLogic.simplifyWaypoints(raw);
+        if (simp.size() > 1) {
+            simp.remove(0);
+        }
+        return simp;
+    }
+
+    private BlockPos findBreakableBlockingBlockAhead(Minecraft mc, ModConfig cfg, double destX, double destZ) {
+        double dx = destX - mc.player.getX();
+        double dz = destZ - mc.player.getZ();
+        double len = Math.max(0.001, Math.hypot(dx, dz));
+        double ux = dx / len;
+        double uz = dz / len;
+
+        int baseY = this.lockedFloorBlockY + 1;
+        for (int step = 1; step <= 2; step++) {
+            int bx = (int) Math.floor(mc.player.getX() + ux * step);
+            int bz = (int) Math.floor(mc.player.getZ() + uz * step);
+            for (int dy = 0; dy <= 1; dy++) {
+                floorScanMutPos.set(bx, baseY + dy, bz);
+                if (!mc.level.hasChunkAt(floorScanMutPos)) continue;
+                BlockState st = mc.level.getBlockState(floorScanMutPos);
+                if (st.isAir() || isCropState(st) || !st.blocksMotion()) continue;
+                String blockDesc = st.getBlock().toString() + " " + st.getBlock().getName().getString();
+                if (!AutoFarmLogic.isBlockExcludedFromBreaking(blockDesc, cfg.presetAutoFarmBreakExcludeBlocks)) {
+                    return floorScanMutPos.immutable();
+                }
+            }
+        }
+        return null;
+    }
+
+    private void tickUnstuckRecover(Minecraft mc, ModConfig cfg, long now) {
+        if ((now - this.unstuckStartMs) > 6500L) {
+            releaseKeys(mc, true, false);
+            this.unstuckBreakPos = null;
+            this.unstuckWaypoints.clear();
+            this.state = this.stateBeforeUnstuck;
+            this.lastMoveCheckX = mc.player.getX();
+            this.lastMoveCheckZ = mc.player.getZ();
+            this.lastMovedMs = now;
+            return;
+        }
+
+        if (this.unstuckBreakPos != null) {
+            BlockState st = mc.level.getBlockState(this.unstuckBreakPos);
+            if (st.isAir() || !st.blocksMotion()) {
+                releaseKeys(mc, true, false);
+                this.unstuckBreakPos = null;
+                this.state = this.stateBeforeUnstuck;
+                this.lastMoveCheckX = mc.player.getX();
+                this.lastMoveCheckZ = mc.player.getZ();
+                this.lastMovedMs = now;
+                return;
+            }
+            double bx = unstuckBreakPos.getX() + 0.5;
+            double by = unstuckBreakPos.getY() + 0.5;
+            double bz = unstuckBreakPos.getZ() + 0.5;
+            double dx = bx - mc.player.getX();
+            double dy = by - mc.player.getEyeY();
+            double dz = bz - mc.player.getZ();
+            float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            float pitch = (float) Math.max(-85.0, Math.min(85.0, Math.toDegrees(-Math.atan2(dy, Math.max(0.05, Math.hypot(dx, dz))))));
+            mc.player.setYRot(yaw);
+            mc.player.setXRot(pitch);
+            mc.options.keyUse.setDown(false);
+            mc.options.keyAttack.setDown(true);
+            applyFlyAltitudeControl(mc, cfg, false, now);
+            keysControlled = true;
+            return;
+        }
+
+        if (this.unstuckWaypoints.isEmpty() || this.unstuckWpIdx >= this.unstuckWaypoints.size()) {
+            releaseKeys(mc, true, false);
+            this.state = this.stateBeforeUnstuck;
+            this.lastMoveCheckX = mc.player.getX();
+            this.lastMoveCheckZ = mc.player.getZ();
+            this.lastMovedMs = now;
+            return;
+        }
+
+        AutoFarmLogic.FloorWaypoint wp = this.unstuckWaypoints.get(this.unstuckWpIdx);
+        double dx = (wp.x() + 0.5) - mc.player.getX();
+        double dz = (wp.z() + 0.5) - mc.player.getZ();
+        double dist = Math.hypot(dx, dz);
+        if (dist <= 0.55) {
+            this.unstuckWpIdx++;
+            if (this.unstuckWpIdx >= this.unstuckWaypoints.size()) {
+                releaseKeys(mc, true, false);
+                this.state = this.stateBeforeUnstuck;
+                this.lastMoveCheckX = mc.player.getX();
+                this.lastMoveCheckZ = mc.player.getZ();
+                this.lastMovedMs = now;
+            }
+            return;
+        }
+
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        applySmoothTrackingCamera(mc, yaw, 25.0F, 0.65F);
+        mc.options.keyAttack.setDown(false);
+        mc.options.keyUse.setDown(false);
+        mc.options.keyUp.setDown(true);
+        mc.options.keyDown.setDown(false);
+        mc.options.keyLeft.setDown(false);
+        mc.options.keyRight.setDown(false);
+        mc.options.keySprint.setDown(false);
+        mc.player.setSprinting(false);
+        applyFlyAltitudeControl(mc, cfg, false, now);
+        keysControlled = true;
+    }
+
+    // ==================== CHANGED: CROSS-FLOOR SEED RESCUE & DIRECT FLOOR TRANSIT ====================
+
+    private List<Integer> scanAllDistinctFloorYs(Minecraft mc, int minX, int maxX, int minZ, int maxZ) {
+        int widthX = Math.max(1, maxX - minX + 1);
+        int lengthZ = Math.max(1, maxZ - minZ + 1);
+        int stepX = Math.max(1, widthX / 12);
+        int stepZ = Math.max(1, lengthZ / 12);
+
+        List<int[]> cols = new ArrayList<>();
+        for (int x = minX; x <= maxX; x += stepX) {
+            for (int z = minZ; z <= maxZ; z += stepZ) {
+                floorScanMutPos.set(x, this.lockedFloorBlockY, z);
+                if (mc.level.hasChunkAt(floorScanMutPos)) {
+                    cols.add(new int[]{x, z});
+                }
+            }
+        }
+        if (cols.isEmpty()) return new ArrayList<>();
+
+        int scanMinY = Math.max(-64, this.lockedFloorBlockY - MULTI_FLOOR_SCAN_RANGE_Y);
+        int scanMaxY = Math.min(319, this.lockedFloorBlockY + MULTI_FLOOR_SCAN_RANGE_Y);
+        Map<Integer, Integer> counts = new HashMap<>();
+        for (int y = scanMinY; y <= scanMaxY; y++) {
+            int c = 0;
+            for (int[] col : cols) {
+                floorScanMutPos.set(col[0], y, col[1]);
+                BlockState fst = mc.level.getBlockState(floorScanMutPos);
+                if (fst.is(Blocks.FARMLAND) || fst.is(Blocks.SOUL_SAND)) c++;
+            }
+            if (c > 0) counts.put(y, c);
+        }
+        return AutoFarmLogic.clusterDetectedFloorYs(counts, Math.max(3, cols.size() / 8));
+    }
+
+    private boolean tryStartDirectFloorTransition(Minecraft mc, ModConfig cfg, int destFloorY, long now, boolean skipFloorCountIncrement) {
+        if (destFloorY == this.lockedFloorBlockY) return false;
+        FloorTransitionPlan plan = findBestFloorTransitionPath(mc, cfg, this.lockedFloorBlockY, destFloorY);
+        if (plan == null) return false;
+
+        int rawMinX = cfg.getAutoFarmMinX();
+        int rawMaxX = cfg.getAutoFarmMaxX();
+        int rawMinZ = cfg.getAutoFarmMinZ();
+        int rawMaxZ = cfg.getAutoFarmMaxZ();
+
+        if (!skipFloorCountIncrement) {
+            this.completedFloorsCount++;
+            this.totalMultiFloorHarvestTasks += this.completedHarvestTasks;
+            this.totalMultiFloorPlantTasks += this.completedPlantTasks;
+            farmStats.incrementFloorCompleted();
+            farmStats.save();
+        }
+
+        this.multiFloorVerticalDir = (destFloorY > this.lockedFloorBlockY) ? 1 : -1;
+        this.targetFloorBlockY = destFloorY;
+        this.floorShaftX = plan.shaftX();
+        this.floorShaftZ = plan.shaftZ();
+
+        double nextCeilY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, destFloorY);
+        boolean fullMoney = isFullMoneyMode(cfg);
+        double nextMinSafe = (destFloorY + 1.0) + (fullMoney ? 0.14 : 0.22);
+        double nextMaxFly = Math.max(nextMinSafe + 0.15, Math.min((destFloorY + 1.0) + 1.45, nextCeilY - 1.92));
+        double nextOptOffset = fullMoney ? 0.24 : 0.42;
+        this.floorTargetFlyY = Math.max(nextMinSafe, Math.min(nextMaxFly, (destFloorY + 1.0) + nextOptOffset));
+
+        this.floorWaypoints.clear();
+        this.floorWaypoints.addAll(plan.toShaftWaypoints());
+        this.floorExitWaypoints.clear();
+        this.floorExitWaypoints.addAll(plan.enterFarmWaypoints());
+        this.floorWaypointIdx = 0;
+        this.floorTransitStartMs = now;
+        this.floorLastProgressMs = now;
+        this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
+        this.floorFlyToggleTick = 0;
+        this.activeTask = null;
+        releaseKeys(mc, true, false);
+
+        double distToShaft = Math.hypot((this.floorShaftX + 0.5) - mc.player.getX(),
+                (this.floorShaftZ + 0.5) - mc.player.getZ());
+        this.state = (distToShaft <= 0.35 && this.floorWaypoints.size() <= 1)
+                ? FarmState.FLOOR_TRANSIT_VERTICAL
+                : FarmState.FLOOR_TRANSIT_TO_SHAFT;
+        return true;
+    }
+
+    private boolean tryStartCrossFloorSeedRescue(Minecraft mc, ModConfig cfg, List<RowProfile> currentProfiles, long now) {
+        int emptyNeeded = 0;
+        for (RowProfile rp : currentProfiles) {
+            emptyNeeded += rp.emptyCount();
+        }
+        if (emptyNeeded <= 0) return false;
+
+        int rawMinX = cfg.getAutoFarmMinX();
+        int rawMaxX = cfg.getAutoFarmMaxX();
+        int rawMinZ = cfg.getAutoFarmMinZ();
+        int rawMaxZ = cfg.getAutoFarmMaxZ();
+        List<Integer> allFloors = scanAllDistinctFloorYs(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ);
+        if (allFloors.size() <= 1) return false;
+
+        int bestDonorY = Integer.MIN_VALUE;
+        int bestMature = 0;
+        for (int fy : allFloors) {
+            if (Math.abs(fy - this.lockedFloorBlockY) < 3) continue;
+            CropKind donorCrop = detectFloorCrop(mc, cfg, rawMinX, rawMaxX, rawMinZ, rawMaxZ, fy);
+            if (donorCrop != this.activeCrop) continue;
+            int[] sample = sampleFloorReadiness(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, fy);
+            if (sample[1] > bestMature) {
+                bestMature = sample[1];
+                bestDonorY = fy;
+            }
+        }
+        if (bestDonorY == Integer.MIN_VALUE || bestMature <= 0) {
+            return false;
+        }
+
+        int originY = this.lockedFloorBlockY;
+        if (!tryStartDirectFloorTransition(mc, cfg, bestDonorY, now, true)) {
+            return false;
+        }
+        this.seedRescueActive = true;
+        this.seedRescueOriginFloorY = originY;
+        this.seedRescueTargetSeeds = Math.min(640, emptyNeeded + 64);
+        this.seedRescueHarvestedDonor = false;
+        appendFarmLog("[SEED_RESCUE] Bibit habis di Y=" + originY + " (butuh " + emptyNeeded
+                + ") -> ambil bibit ke lantai donor Y=" + bestDonorY, false);
+        notifyFarm(mc, "§e✦ Bibit habis — pinjam bibit di lantai Y=" + bestDonorY + " lalu balik lagi!", 0xFFFFCC44, 4800L);
+        return true;
+    }
+
+    private boolean tryReturnFromSeedRescue(Minecraft mc, ModConfig cfg, long now) {
+        int returnY = this.seedRescueOriginFloorY;
+        this.seedRescueActive = false;
+        this.seedRescueOriginFloorY = Integer.MIN_VALUE;
+        this.seedRescueTargetSeeds = 0;
+        this.seedRescueHarvestedDonor = false;
+        if (returnY == Integer.MIN_VALUE || returnY == this.lockedFloorBlockY) {
+            return false;
+        }
+        appendFarmLog("[SEED_RESCUE_RETURN] Lantai donor sudah ditanam ulang -> kembali ke Y=" + returnY, false);
+        notifyFarm(mc, "§a✦ Bibit cukup & donor aman — kembali ke lantai Y=" + returnY + "!", 0xFF44FF66, 4200L);
+        return tryStartDirectFloorTransition(mc, cfg, returnY, now, true);
+    }
+
+    // ==================== CHANGED: AFK GUARD CLEAN-AND-SECURE & ANOMALY HELPERS ====================
+
+    public int[] sampleCurrentFloorForGuard(Minecraft mc) {
+        ModConfig cfg = ModConfig.get();
+        if (mc == null || mc.level == null || !cfg.hasAutoFarmArea()) return null;
+        return sampleFloorReadiness(mc, cfg.getAutoFarmMinX(), cfg.getAutoFarmMaxX(),
+                cfg.getAutoFarmMinZ(), cfg.getAutoFarmMaxZ(), this.lockedFloorBlockY);
+    }
+
+    public int getTotalStripClicksCounter() {
+        return totalStripClicksCounter;
+    }
+
+    public boolean isInAfkGuardCleanState() {
+        return afkGuardCleanMode && state != FarmState.IDLE;
+    }
+
+    public boolean enterAfkGuardCleanAndSecure(Minecraft mc, long now) {
+        if (mc == null || mc.player == null || mc.level == null || state == FarmState.IDLE) {
+            return false;
+        }
+        releaseKeys(mc, true, false);
+        this.activeTask = null;
+        this.afkGuardCleanMode = true;
+        this.clearLagPanicMode = false;
+        this.state = FarmState.GUARD_CLEAN_AND_SECURE;
+        appendFarmLog("[AFK_GUARD_CLEAN] Masuk mode Bereskan & Jual (panen dilarang total!)", false);
+        return true;
+    }
+
+    private void tickGuardCleanAndSecure(Minecraft mc, ModConfig cfg, long now) {
+        mc.options.keyAttack.setDown(false);
+        mc.options.keyUse.setDown(false);
+
+        LootScan fieldLoot = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
+        List<RowProfile> profiles = scanAllRowProfiles(mc);
+        int totalEmpty = 0;
+        for (RowProfile rp : profiles) {
+            if (!exhaustedPlantRows.contains(rp.rowBlk())) totalEmpty += rp.emptyCount();
+        }
+        int seedsInBag = countItemAllSlots(mc.player.getInventory(), activeCrop.seedItem);
+
+        boolean preferVacuum = AfkGuardLogic.shouldPrioritizeVacuumBeforePlant(fieldLoot.totalItems(), totalEmpty, seedsInBag);
+        if (preferVacuum && fieldLoot.entityCount() > 0) {
+            enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+            return;
+        }
+
+        if (totalEmpty > 0 && seedsInBag > 0) {
+            List<WorkTask> pTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), false, this.shiftDirection < 0, true);
+            if (!pTasks.isEmpty()) {
+                double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                double curSh = sweepAlongX ? mc.player.getZ() : mc.player.getX();
+                launchWorkTask(mc, cfg, pickEdgeFirstTask(pTasks, this.shiftDirection < 0, curSw, curSh), now, false, false);
+                return;
+            }
+        }
+
+        if (fieldLoot.entityCount() > 0) {
+            enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+            return;
+        }
+
+        if (!pendingFinalSellBeforeStop) {
+            String sellCmd = pickBestSellCommandForInventory(mc, cfg, totalEmpty == 0 && !activeCrop.separateSeed);
+            if (sellCmd != null) {
+                this.pendingFinalSellBeforeStop = true;
+                int emptyNow = countEmptySlots(mc.player.getInventory());
+                queueSmartSell(mc, sellCmd, emptyNow, now, FarmState.GUARD_CLEAN_AND_SECURE, true);
+                return;
+            }
+        }
+
+        this.afkGuardCleanMode = false;
+        stop(mc, "§a✔ AFK Guard: Loot tersedot, lahan tertanam & terjual — posisi diam aman!", true);
     }
 
 }
