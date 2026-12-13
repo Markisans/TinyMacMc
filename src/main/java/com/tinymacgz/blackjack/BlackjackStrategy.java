@@ -166,6 +166,12 @@ public final class BlackjackStrategy {
                     evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, UNAVAILABLE_EV, evStand
             );
         }
+        // Guardrail anti-overfit: jangan pernah HIT atau DOUBLE pada Hard 17+
+        if (!ps && pt >= 17) {
+            double evSurr17 = (canSurrender && playerCards.size() == 2 && pt == 17 && evStand < -0.52)
+                    ? -0.50 : UNAVAILABLE_EV;
+            return buildBestDecision(hand, dealerUpValue, evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, evSurr17);
+        }
 
         double[][] memo = new double[22][2];
         boolean[][] computed = new boolean[22][2];
@@ -203,7 +209,9 @@ public final class BlackjackStrategy {
             }
         }
 
-        double evDouble = (canDouble && playerCards.size() == 2) ? dblAcc : UNAVAILABLE_EV;
+        // Guardrail anti-overfit: jangan pernah DOUBLE pada Hard <= 8
+        boolean allowDouble = canDouble && playerCards.size() == 2 && (ps || pt >= 9);
+        double evDouble = allowDouble ? dblAcc : UNAVAILABLE_EV;
         double evSurrender = (canSurrender && playerCards.size() == 2) ? -0.50 : UNAVAILABLE_EV;
         return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
     }
@@ -257,6 +265,11 @@ public final class BlackjackStrategy {
                     evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, UNAVAILABLE_EV, evStand
             );
         }
+        if (!ps && pt >= 17) {
+            double evSurr17 = (canSurrender && playerCards.size() == 2 && pt == 17 && evStand < -0.52)
+                    ? -0.50 : UNAVAILABLE_EV;
+            return buildBestDecision(hand, dealerUpValue, evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, evSurr17);
+        }
 
         double evSurrender = (canSurrender && playerCards.size() == 2) ? -0.50 : UNAVAILABLE_EV;
         double evHit = 0.0;
@@ -307,7 +320,8 @@ public final class BlackjackStrategy {
             counts[v] = c;
         }
 
-        double evDouble = (canDouble && playerCards.size() == 2) ? dblAcc : UNAVAILABLE_EV;
+        boolean allowDouble = canDouble && playerCards.size() == 2 && (ps || pt >= 9);
+        double evDouble = allowDouble ? dblAcc : UNAVAILABLE_EV;
         return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
     }
 
@@ -328,7 +342,7 @@ public final class BlackjackStrategy {
         }
 
         double st = computeStandEv(total, false, dProbs);
-        if (total == 21) {
+        if (total == 21 || (!soft && total >= 17)) {
             computed[total][sIdx] = true;
             memo[total][sIdx] = st;
             return st;

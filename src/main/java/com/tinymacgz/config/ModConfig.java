@@ -141,6 +141,9 @@ public class ModConfig {
     public long bjMaxBet = 10000L;
     public long bjStopWin = 0L;
     public long bjStopLoss = 0L;
+    // Trailing Stop Win: kunci profit otomatis jika profit pernah >= bjTrailingStart lalu turun >= bjTrailingDrop
+    public long bjTrailingStart = 0L;
+    public long bjTrailingDrop = 0L;
     public long bjMinBalance = 0L;
     public int bjMaxRounds = 0;
     public int bjClickDelayMinMs = 350;
@@ -330,6 +333,8 @@ public class ModConfig {
         if (bjMaxBet > 1_000_000L) bjMaxBet = 1_000_000L;
         if (bjStopWin < 0L) bjStopWin = 0L;
         if (bjStopLoss < 0L) bjStopLoss = 0L;
+        if (bjTrailingStart < 0L) bjTrailingStart = 0L;
+        if (bjTrailingDrop < 0L) bjTrailingDrop = 0L;
         if (bjMinBalance < 0L) bjMinBalance = 0L;
         if (bjMaxRounds < 0) bjMaxRounds = 0;
         if (bjClickDelayMinMs < 150) bjClickDelayMinMs = 150;

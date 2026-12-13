@@ -19,6 +19,7 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -149,6 +150,7 @@ public class BlackjackManager {
     private boolean autoDetectedH17 = false;
     private boolean autoDetectedNoPeek = false;
     private BlackjackProfile activeProfile = null;
+    private final Map<String, BlackjackProfile> profileCache = new HashMap<>();
 
     // Taruhan & streak
     private long nextPlannedBet = 100L;
@@ -162,6 +164,7 @@ public class BlackjackManager {
     private int blackjacks = 0;
     private int surrenders = 0;
     private double sessionProfit = 0.0;
+    private double peakSessionProfit = 0.0;
     private double lastKnownBalance = -1.0;
     private RoundOutcome lastOutcome = RoundOutcome.NONE;
     private String statusText = "Siap";
@@ -199,11 +202,26 @@ public class BlackjackManager {
     }
 
     public BlackjackProfile ensureProfileLoaded(Minecraft mc) {
+        long refBet = (currentRoundBaseBet >= MIN_SERVER_BET && sessionOpen)
+                ? currentRoundBaseBet
+                : ModConfig.get().bjBaseBet;
+        return ensureProfileLoaded(mc, refBet);
+    }
+
+    public BlackjackProfile ensureProfileLoaded(Minecraft mc, long baseBet) {
         String key = resolveCurrentServerKey(mc);
-        if (activeProfile == null || !key.equals(activeProfile.serverKey)) {
-            activeProfile = BlackjackProfile.loadOrCreate(key);
+        String tier = BlackjackProfile.resolveBetTier(Math.max(MIN_SERVER_BET, baseBet));
+        String cacheKey = key + "__" + tier;
+        BlackjackProfile prof = profileCache.get(cacheKey);
+        if (prof == null) {
+            prof = BlackjackProfile.loadOrCreate(key, tier);
+            profileCache.put(cacheKey, prof);
         }
-        return activeProfile;
+        if (activeProfile != prof) {
+            activeProfile = prof;
+            this.lastSolvedFingerprint = "";
+        }
+        return prof;
     }
 
     public BlackjackProfile getActiveProfile() {
@@ -211,7 +229,7 @@ public class BlackjackManager {
     }
 
     public int reimportLogIntoActiveProfile(Minecraft mc) {
-        BlackjackProfile prof = ensureProfileLoaded(mc);
+        BlackjackProfile prof = ensureProfileLoaded(mc, ModConfig.get().bjBaseBet);
         prof.resetAllData();
         ModConfig cfg = ModConfig.get();
         boolean includeLegacy = (cfg.bjLegacyLogClaimedBy == null || cfg.bjLegacyLogClaimedBy.isBlank())
@@ -227,7 +245,7 @@ public class BlackjackManager {
     }
 
     public void resetActiveServerProfile(Minecraft mc) {
-        BlackjackProfile prof = ensureProfileLoaded(mc);
+        BlackjackProfile prof = ensureProfileLoaded(mc, ModConfig.get().bjBaseBet);
         prof.resetAllData();
         this.autoDetectedH17 = false;
         this.autoDetectedNoPeek = false;
@@ -260,12 +278,13 @@ public class BlackjackManager {
         this.awaitingNewRound = false;
         this.lastFinishedCardsSig = "";
 
-        BlackjackProfile prof = ensureProfileLoaded(mc);
+        BlackjackProfile prof = ensureProfileLoaded(mc, this.pendingBetToSend);
         sendBlackjackCommand(mc, this.pendingBetToSend);
         this.state = BotState.WAITING_GUI_OPEN;
         this.guiWaitStartMs = System.currentTimeMillis();
         this.statusText = "Menunggu meja ($" + formatMoney(this.pendingBetToSend) + ")...";
         appendLog("=== BJ SESSION START [" + cfg.bjDeckModel + "-EV] | server=" + prof.serverKey
+                + " tier=" + prof.betTier
                 + " ai=" + (cfg.bjAdaptiveLearning ? "ON(" + prof.totalRounds + "R)" : "OFF")
                 + " mode=" + cfg.bjBetMode + " base=$" + cfg.bjBaseBet + " max=$" + cfg.bjMaxBet
                 + " dealer=" + cfg.bjDealerRule + " peek=" + cfg.bjDealerPeekRule + " ===", true);
@@ -316,6 +335,9 @@ public class BlackjackManager {
         this.awaitingNewRound = false;
         this.lastFinishedCardsSig = "";
         this.ignoredClosingScreen = null;
+        this.activeProfile = null;
+        this.profileCache.clear();
+        this.peakSessionProfit = 0.0;
         this.lastClickedPlayCardsSig = "";
         this.lastPlayClickMs = 0L;
         this.lastSolvedFingerprint = "";
@@ -662,7 +684,11 @@ public class BlackjackManager {
                 }
             }
 
-            // Hitung EV eksak 1-dek HANYA 1x tiap kali fingerprint meja berubah (sangat ringan, 0 lag!)
+            // Pastikan profil AI selalu cocok dengan rentang taruhan ronde yang sedang berjalan
+            long activeTierBet = (currentRoundBaseBet >= MIN_SERVER_BET) ? currentRoundBaseBet : cfg.bjBaseBet;
+            ensureProfileLoaded(mc, activeTierBet);
+
+            // Hitung EV adaptif HANYA 1x tiap kali fingerprint meja berubah (sangat ringan, 0 lag!)
             if (!snap.fingerprint().equals(lastSolvedFingerprint)) {
                 lastSolvedFingerprint = snap.fingerprint();
                 if (snap.playerCards().size() >= 2 && !snap.dealerCards().isEmpty()) {
@@ -712,7 +738,7 @@ public class BlackjackManager {
                     }
                     balanceBeforeRound = -1.0;
                 }
-                recordCompletedRound(cfg, snap);
+                recordCompletedRound(mc, cfg, snap);
                 roundRecorded = true;
                 roundInProgress = false;
                 awaitingNewRound = false;
@@ -819,7 +845,9 @@ public class BlackjackManager {
                     lastClickedFingerprint = snap.fingerprint();
                     clickRetryAfterMs = now + 2000L;
                 }
-                int color = stopReason.contains("Target Profit") ? 0xFF55FF88 : 0xFFFF6666;
+                int color = (stopReason.contains("Target Profit")
+                        || (stopReason.contains("Trailing Stop") && sessionProfit >= 0.0))
+                        ? 0xFF55FF88 : 0xFFFF6666;
                 stopSession(mc, stopReason, color);
                 return;
             }
@@ -889,7 +917,7 @@ public class BlackjackManager {
     }
 
     // ==================== ROUND RESULT & BET PROGRESSION ====================
-    private void recordCompletedRound(ModConfig cfg, TableSnapshot snap) {
+    private void recordCompletedRound(Minecraft mc, ModConfig cfg, TableSnapshot snap) {
         // Auto-deteksi dealer H17: bila dealer punya >= 3 kartu dan 2 kartu pertamanya Soft 17 (A + 6)
         if ("AUTO".equals(cfg.bjDealerRule) && snap.dealerCards().size() >= 3) {
             List<BlackjackStrategy.Card> firstTwo = snap.dealerCards().subList(0, 2);
@@ -972,6 +1000,9 @@ public class BlackjackManager {
 
         roundsPlayed++;
         sessionProfit += deltaProfit;
+        if (sessionProfit > peakSessionProfit) {
+            peakSessionProfit = sessionProfit;
+        }
         lastOutcome = outcome;
 
         // Perbarui estimasi saldo secara langsung setelah ronde selesai (re-sync otomatis dari Vault pada ronde berikutnya)
@@ -983,10 +1014,11 @@ public class BlackjackManager {
             this.lastKnownBalance = Math.max(0.0, lastKnownBalance + deltaProfit);
         }
 
-        // Perbarui profil belajar per-server secara real-time (jalan di latar belakang untuk Auto & Manual!)
-        if (activeProfile != null && snap.playerCards().size() >= 2 && snap.dealerCards().size() >= 2) {
-            activeProfile.recordRound(snap.playerCards(), snap.dealerCards(), surrenderedThisRound, playerTookActionThisRound);
-            activeProfile.save();
+        // Perbarui profil belajar per-server + per-tier secara real-time (Auto & Manual)
+        BlackjackProfile targetProf = ensureProfileLoaded(mc, baseBet);
+        if (targetProf != null && snap.playerCards().size() >= 2 && snap.dealerCards().size() >= 2) {
+            targetProf.recordRound(snap.playerCards(), snap.dealerCards(), surrenderedThisRound, playerTookActionThisRound);
+            targetProf.save();
         }
 
         this.nextPlannedBet = computeNextBet(cfg, baseBet, outcome);
@@ -1037,6 +1069,14 @@ public class BlackjackManager {
     private String evaluateRiskGuards(ModConfig cfg) {
         if (cfg.bjStopWin > 0 && sessionProfit >= cfg.bjStopWin) {
             return "✦ BJ Mode selesai: Target Profit $" + formatMoney(cfg.bjStopWin) + " tercapai!";
+        }
+        if (cfg.bjTrailingStart > 0 && cfg.bjTrailingDrop > 0 && peakSessionProfit >= cfg.bjTrailingStart) {
+            double dropFromPeak = peakSessionProfit - sessionProfit;
+            if (dropFromPeak >= cfg.bjTrailingDrop) {
+                return "✦ BJ Mode selesai: Trailing Stop mengunci profit "
+                        + formatSignedMoney(sessionProfit)
+                        + " (Peak +$" + formatMoney(Math.round(peakSessionProfit)) + ")!";
+            }
         }
         if (cfg.bjStopLoss > 0 && sessionProfit <= -cfg.bjStopLoss) {
             return "✦ BJ Mode berhenti: Batas Rugi -$" + formatMoney(cfg.bjStopLoss) + " tercapai!";
@@ -1307,6 +1347,7 @@ public class BlackjackManager {
         this.blackjacks = 0;
         this.surrenders = 0;
         this.sessionProfit = 0.0;
+        this.peakSessionProfit = 0.0;
         this.lastKnownBalance = -1.0;
         this.balanceBeforeRound = -1.0;
         this.lastOutcome = RoundOutcome.NONE;
@@ -1440,6 +1481,18 @@ public class BlackjackManager {
 
     public double getSessionProfit() {
         return sessionProfit;
+    }
+
+    public double getPeakSessionProfit() {
+        return peakSessionProfit;
+    }
+
+    public boolean isTrailingStopArmed(ModConfig cfg) {
+        return cfg.bjTrailingStart > 0 && cfg.bjTrailingDrop > 0 && peakSessionProfit >= cfg.bjTrailingStart;
+    }
+
+    public double getTrailingStopFloor(ModConfig cfg) {
+        return peakSessionProfit - cfg.bjTrailingDrop;
     }
 
     public double getLastKnownBalance() {

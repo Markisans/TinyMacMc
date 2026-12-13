@@ -7,39 +7,50 @@ import com.tinymacgz.config.ModConfig;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Profil Self-Learning per-server untuk BJ Mode (TinyMacGz v1.8.0):
- * - Belajar dari DUA sumber secara otomatis di latar belakang:
- *   1) Riwayat file blackjack.log yang sudah ada (auto-import sekali saat profil server dibuat + tombol Impor Log).
- *   2) Setiap ronde live (baik mode Auto maupun Manual) langsung memperbarui profil server aktif.
- * - Setiap server disimpan terpisah di config/tinymacgz/bj_profiles/<server>.json agar tidak saling mencampur.
- * - Menggunakan Hierarchical Empirical Bayes untuk memodelkan karakter Dealer & Player secara halus,
- *   anti-overfitting di meja fair, dan adaptif terhadap meja yang dealer-nya jarang bust / punya bias RNG.
- * - Dilengkapi sliding-window decay (kapasitas efektif ~500 playout) agar tetap adaptif jika admin mengubah plugin.
+ * Profil Self-Learning per-Server & per-Rentang Taruhan (TinyMacGz v1.8.1):
+ * - Memisahkan memori AI otomatis berdasarkan (serverKey, betTier):
+ *     * low  : $100 - $499
+ *     * mid  : $500 - $4.999
+ *     * high : $5.000+
+ *   Disimpan terpisah di config/tinymacgz/bj_profiles/<server>__<tier>.json agar pola RNG antar-tier
+ *   (maupun antar-server) tidak pernah saling bercampur.
+ * - Belajar dari DUA sumber di latar belakang:
+ *   1) Auto-impor ronde bersih yang sesuai (server + tier) dari blackjack.log saat profil dibuat.
+ *   2) Setiap ronde live (Auto & Manual) langsung memperbarui profil tier taruhan aktif.
+ * - Kalibrasi Anti-Overfit (K_GLOBAL_BUST=45, N0_UPCARD=120, N0_PLAYER_DRAW=250) agar fluktuasi kecil
+ *   per kartu tidak memicu langkah aneh, namun tetap responsif terhadap bias nyata pada tier tersebut.
  */
 public class BlackjackProfile {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
 
-    private static final double K_GLOBAL_BUST = 30.0;
-    private static final double N0_UPCARD = 25.0;
-    private static final double N0_PLAYER_DRAW = 150.0;
+    public static final String TIER_LOW = "low";
+    public static final String TIER_MID = "mid";
+    public static final String TIER_HIGH = "high";
+
+    private static final double K_GLOBAL_BUST = 45.0;
+    private static final double N0_UPCARD = 120.0;
+    private static final double N0_PLAYER_DRAW = 250.0;
     private static final double DECAY_TRIGGER_PLAYOUTS = 500.0;
     private static final double DECAY_FACTOR = 0.96;
 
     private static final Pattern LOG_RESULT_PATTERN = Pattern.compile(
             "R#(\\d+) RESULT=(\\w+) \\(([+-]\\$[0-9,]+)\\) \\| P=\\[([^\\]]+)\\]\\((\\d+)\\) D=\\[([^\\]]+)\\]\\((\\d+)\\) \\| Bet=\\$(\\d+)"
     );
-    private static final Pattern LOG_MOVE_PATTERN = Pattern.compile("R#(\\d+) MOVE=(\\w+)");
+    private static final Pattern LOG_MOVE_PATTERN = Pattern.compile("R#(\\d+) MOVE=(\\w+).*?\\| Bet=\\$(\\d+)");
     private static final Pattern LOG_SERVER_TAG_PATTERN = Pattern.compile("server=([a-zA-Z0-9._-]+)");
 
     public String serverKey = "default";
+    public String betTier = TIER_LOW;
     public int totalRounds = 0;
     public int duplicateCardRounds = 0;
     public int soft17StandCount = 0;
@@ -58,8 +69,9 @@ public class BlackjackProfile {
         ensureArrays();
     }
 
-    public BlackjackProfile(String serverKey) {
+    public BlackjackProfile(String serverKey, String betTier) {
         this.serverKey = sanitizeServerKey(serverKey);
+        this.betTier = normalizeBetTier(betTier);
         ensureArrays();
     }
 
@@ -67,6 +79,7 @@ public class BlackjackProfile {
         if (serverKey == null || serverKey.isBlank()) {
             serverKey = "default";
         }
+        betTier = normalizeBetTier(betTier);
         if (dealerOutcomes == null || dealerOutcomes.length != 11) {
             dealerOutcomes = new double[11][7];
         } else {
@@ -81,12 +94,51 @@ public class BlackjackProfile {
         }
     }
 
+    public static String resolveBetTier(long baseBet) {
+        if (baseBet < 500L) {
+            return TIER_LOW;
+        }
+        if (baseBet < 5_000L) {
+            return TIER_MID;
+        }
+        return TIER_HIGH;
+    }
+
+    public static String normalizeBetTier(String tier) {
+        if (TIER_MID.equalsIgnoreCase(tier)) {
+            return TIER_MID;
+        }
+        if (TIER_HIGH.equalsIgnoreCase(tier)) {
+            return TIER_HIGH;
+        }
+        return TIER_LOW;
+    }
+
+    public static String formatTierShort(String tier) {
+        return switch (normalizeBetTier(tier)) {
+            case TIER_MID -> "Mid";
+            case TIER_HIGH -> "High";
+            default -> "Low";
+        };
+    }
+
+    public static String formatTierRange(String tier) {
+        return switch (normalizeBetTier(tier)) {
+            case TIER_MID -> "$500-$4.9k";
+            case TIER_HIGH -> "$5k+";
+            default -> "$100-$499";
+        };
+    }
+
+    public String getCacheKey() {
+        return serverKey + "__" + betTier;
+    }
+
     public static String sanitizeServerKey(String raw) {
         if (raw == null || raw.isBlank()) {
             return "singleplayer";
         }
         String lower = raw.trim().toLowerCase(Locale.ROOT);
-        // Hilangkan port default :25565 agar konsisten
         if (lower.endsWith(":25565")) {
             lower = lower.substring(0, lower.length() - 6);
         }
@@ -104,13 +156,14 @@ public class BlackjackProfile {
         return ModConfig.getConfigDir().resolve("bj_profiles");
     }
 
-    public static Path getProfileFile(String serverKey) {
-        return getProfilesDir().resolve(sanitizeServerKey(serverKey) + ".json");
+    public static Path getProfileFile(String serverKey, String betTier) {
+        return getProfilesDir().resolve(sanitizeServerKey(serverKey) + "__" + normalizeBetTier(betTier) + ".json");
     }
 
-    public static BlackjackProfile loadOrCreate(String rawServerKey) {
+    public static BlackjackProfile loadOrCreate(String rawServerKey, String rawTier) {
         String key = sanitizeServerKey(rawServerKey);
-        Path file = getProfileFile(key);
+        String tier = normalizeBetTier(rawTier);
+        Path file = getProfileFile(key, tier);
         try {
             Files.createDirectories(getProfilesDir());
             if (Files.exists(file)) {
@@ -118,6 +171,7 @@ public class BlackjackProfile {
                 BlackjackProfile loaded = GSON.fromJson(json, BlackjackProfile.class);
                 if (loaded != null) {
                     loaded.serverKey = key;
+                    loaded.betTier = tier;
                     loaded.ensureArrays();
                     return loaded;
                 }
@@ -125,8 +179,8 @@ public class BlackjackProfile {
         } catch (Exception ignored) {
         }
 
-        // Profil server baru -> bangun profil & otomatis impor data relevan dari blackjack.log
-        BlackjackProfile fresh = new BlackjackProfile(key);
+        // Profil tier baru -> bangun & otomatis impor ronde bersih yang cocok (server + tier) dari blackjack.log
+        BlackjackProfile fresh = new BlackjackProfile(key, tier);
         ModConfig cfg = ModConfig.get();
         boolean claimLegacy = (cfg.bjLegacyLogClaimedBy == null || cfg.bjLegacyLogClaimedBy.isBlank())
                 || key.equals(cfg.bjLegacyLogClaimedBy);
@@ -143,7 +197,7 @@ public class BlackjackProfile {
         ensureArrays();
         try {
             Files.createDirectories(getProfilesDir());
-            Files.writeString(getProfileFile(serverKey), GSON.toJson(this));
+            Files.writeString(getProfileFile(serverKey, betTier), GSON.toJson(this));
         } catch (Exception ignored) {
         }
     }
@@ -163,7 +217,7 @@ public class BlackjackProfile {
     }
 
     /**
-     * Mempelajari satu ronde yang telah selesai (dipanggil dari permainan live maupun impor blackjack.log).
+     * Mempelajari satu ronde selesai (dipanggil dari permainan live maupun impor blackjack.log).
      */
     public void recordRound(
             List<BlackjackStrategy.Card> playerCards,
@@ -178,7 +232,7 @@ public class BlackjackProfile {
 
         totalRounds++;
 
-        // 1. Deteksi kartu kembar identik (rank + suit persis sama) dalam 1 ronde -> bukti ∞-Deck / Multi-Deck
+        // 1. Deteksi kartu kembar identik (rank + suit persis sama) -> bukti ∞-Deck / Multi-Deck
         Set<String> seenKeys = new HashSet<>();
         boolean hasExactDuplicate = false;
         for (BlackjackStrategy.Card c : playerCards) {
@@ -207,7 +261,7 @@ public class BlackjackProfile {
             }
         }
 
-        // 3. Rekam kartu hit pemain (kartu ke-3 dan seterusnya) untuk mendeteksi bias kartu hit pemain
+        // 3. Rekam kartu hit pemain (kartu ke-3 dst)
         for (int i = 2; i < playerCards.size(); i++) {
             int idx = playerCards.get(i).deckIndex();
             if (idx >= 1 && idx <= 10) {
@@ -215,9 +269,8 @@ public class BlackjackProfile {
             }
         }
 
-        // 4. Analisis giliran dealer (hanya jika dealer benar-benar menyelesaikan tarikan kartunya)
+        // 4. Analisis giliran dealer (hanya saat dealer benar-benar menyelesaikan tarikan kartunya)
         if (!surrendered && !pHand.bust() && !pHand.naturalBlackjack() && !dHand.naturalBlackjack()) {
-            // Cek aturan Soft 17 (A + 6 di 2 kartu awal dealer)
             List<BlackjackStrategy.Card> dFirstTwo = dealerCards.subList(0, 2);
             BlackjackStrategy.HandInfo d2 = BlackjackStrategy.evaluateHand(dFirstTwo);
             if (d2.soft() && d2.total() == 17) {
@@ -246,10 +299,9 @@ public class BlackjackProfile {
     }
 
     /**
-     * Mengimpor data historis bersih dari file blackjack.log ke profil server ini.
-     * - Sesi bertag `server=<id>` hanya diimpor jika cocok dengan serverKey ini.
-     * - Sesi lama tanpa tag `server=` hanya diimpor jika `includeUntaggedLegacy == true`.
-     * - Otomatis melewati baris duplikat (seperti bug exit lama) & baris transisi cacat (<2 kartu dealer).
+     * Mengimpor data historis bersih dari blackjack.log HANYA untuk ronde yang cocok dengan
+     * (serverKey, betTier) ini. Menggunakan nominal baseBet dari baris MOVE (agar Double Down tidak
+     * salah masuk ke tier lebih tinggi) dengan fallback ke Bet pada baris RESULT.
      */
     public int importFromLogFile(Path logFile, boolean includeUntaggedLegacy) {
         ensureArrays();
@@ -259,8 +311,8 @@ public class BlackjackProfile {
         int imported = 0;
         try {
             List<String> lines = Files.readAllLines(logFile);
-            String currentSessionServer = null; // null = sesi lama tanpa tag server
-            Set<Integer> roundsWithMoveInSession = new HashSet<>();
+            String currentSessionServer = null;
+            Map<Integer, Long> moveBaseBetByRound = new HashMap<>();
             String prevSig = "";
 
             for (String rawLine : lines) {
@@ -270,7 +322,7 @@ public class BlackjackProfile {
                 if (rawLine.contains("=== BJ SESSION START")) {
                     Matcher sm = LOG_SERVER_TAG_PATTERN.matcher(rawLine);
                     currentSessionServer = sm.find() ? sanitizeServerKey(sm.group(1)) : null;
-                    roundsWithMoveInSession.clear();
+                    moveBaseBetByRound.clear();
                     prevSig = "";
                     continue;
                 }
@@ -286,7 +338,9 @@ public class BlackjackProfile {
                     Matcher mm = LOG_MOVE_PATTERN.matcher(rawLine);
                     if (mm.find()) {
                         try {
-                            roundsWithMoveInSession.add(Integer.parseInt(mm.group(1)));
+                            int rno = Integer.parseInt(mm.group(1));
+                            long mBet = Long.parseLong(mm.group(3));
+                            moveBaseBetByRound.put(rno, mBet);
                         } catch (NumberFormatException ignored) {
                         }
                     }
@@ -299,17 +353,18 @@ public class BlackjackProfile {
                         continue;
                     }
                     int rno;
+                    long resBet;
                     try {
                         rno = Integer.parseInt(rm.group(1));
+                        resBet = Long.parseLong(rm.group(8));
                     } catch (NumberFormatException e) {
                         continue;
                     }
                     String outcomeStr = rm.group(2);
                     String pCardsStr = rm.group(4);
                     String dCardsStr = rm.group(6);
-                    String betStr = rm.group(8);
 
-                    String sig = pCardsStr + "|" + dCardsStr + "|" + betStr;
+                    String sig = pCardsStr + "|" + dCardsStr + "|" + resBet;
                     if (sig.equals(prevSig)) {
                         continue; // Lewati duplikat pencatatan saat exit
                     }
@@ -321,8 +376,13 @@ public class BlackjackProfile {
                         continue; // Lewati baris transisi belum lengkap
                     }
 
+                    boolean tookAction = moveBaseBetByRound.containsKey(rno);
+                    long baseBet = tookAction ? moveBaseBetByRound.get(rno) : resBet;
+                    if (!this.betTier.equals(resolveBetTier(baseBet))) {
+                        continue; // Filter ketat per rentang taruhan!
+                    }
+
                     boolean surrendered = "SURRENDER".equalsIgnoreCase(outcomeStr);
-                    boolean tookAction = roundsWithMoveInSession.contains(rno);
                     recordRound(pCards, dCards, surrendered, tookAction);
                     imported++;
                 }
@@ -418,16 +478,10 @@ public class BlackjackProfile {
     }
 
     public boolean hasEnoughDataForAdaptation() {
-        return getEffectivePlayoutWeight() >= 10.0;
+        return getEffectivePlayoutWeight() >= 15.0;
     }
 
-    // ==================== HIERARCHICAL EMPIRICAL BAYES MODELS ====================
-
-    /**
-     * Faktor pengali bust global dealer dibanding teori adil:
-     * < 1.0 berarti dealer lebih jarang bust dari normal (meja berat / bias bandar),
-     * ~ 1.0 berarti meja adil, > 1.0 berarti dealer lebih sering bust.
-     */
+    // ==================== ANTI-OVERFIT HIERARCHICAL EMPIRICAL BAYES ====================
     public double computeGlobalBustMultiplier(boolean isH17, boolean dealerPeeks) {
         ensureArrays();
         double obsTotalBust = 0.0;
@@ -447,16 +501,9 @@ public class BlackjackProfile {
             return 1.0;
         }
         double mult = (K_GLOBAL_BUST + obsTotalBust) / (K_GLOBAL_BUST + fairExpBust);
-        return Math.max(0.50, Math.min(1.40, mult));
+        return Math.max(0.60, Math.min(1.30, mult));
     }
 
-    /**
-     * Menghasilkan distribusi probabilitas hasil akhir dealer [17,18,19,20,21,BJ,BUST]
-     * dengan 3 tahap Hierarchical Empirical Bayes:
-     * 1) Global bust-shift multiplier dari seluruh playout server.
-     * 2) Penyesuaian prior untuk kartu terbuka dealer `dealerUp`.
-     * 3) Penggabungan Dirichlet dengan observasi spesifik untuk `dealerUp`.
-     */
     public double[] computeAdaptiveDealerProbs(int dealerUp, double[] fairProbs, boolean isH17, boolean dealerPeeks) {
         ensureArrays();
         if (fairProbs == null || fairProbs.length != 7 || dealerUp < 1 || dealerUp > 10) {
@@ -470,7 +517,7 @@ public class BlackjackProfile {
         double oldBust = shiftedPrior[6];
         double oldNonBust = 1.0 - oldBust;
         if (oldBust > 1e-6 && oldNonBust > 1e-6) {
-            double newBust = Math.max(0.02, Math.min(0.75, oldBust * mBust));
+            double newBust = Math.max(0.03, Math.min(0.70, oldBust * mBust));
             double scale = (1.0 - newBust) / oldNonBust;
             for (int i = 0; i < 6; i++) {
                 shiftedPrior[i] *= scale;
@@ -495,9 +542,6 @@ public class BlackjackProfile {
         return blended;
     }
 
-    /**
-     * Distribusi probabilitas kartu hit pemain [1..10] dengan smoothing Dirichlet kuat (N0=150).
-     */
     public double[] computeAdaptivePlayerDrawProbs() {
         ensureArrays();
         double nObs = 0.0;
@@ -534,21 +578,22 @@ public class BlackjackProfile {
     }
 
     public String getStatusBadgeText(boolean adaptiveEnabled, boolean isH17, boolean dealerPeeks) {
+        String tag = "[" + formatTierShort(betTier) + "]";
         if (!adaptiveEnabled) {
-            return "AI: OFF (Teori Murni)";
+            return "AI" + tag + ": OFF (Teori)";
         }
         double playouts = getEffectivePlayoutWeight();
         if (playouts < 20.0) {
-            return "AI: " + totalRounds + "R • Belajar";
+            return "AI" + tag + ": " + totalRounds + "R • Belajar";
         }
         double delta = getObservedBustDelta(isH17, dealerPeeks);
         if (delta <= -0.05) {
-            return String.format(Locale.US, "AI: %dR • Bias %.0f%%", totalRounds, delta * 100.0);
+            return String.format(Locale.US, "AI%s: %dR • Bias %.0f%%", tag, totalRounds, delta * 100.0);
         }
         if (delta >= 0.05) {
-            return String.format(Locale.US, "AI: %dR • Ramah %+.0f%%", totalRounds, delta * 100.0);
+            return String.format(Locale.US, "AI%s: %dR • Ramah %+.0f%%", tag, totalRounds, delta * 100.0);
         }
-        return "AI: " + totalRounds + "R • Fair";
+        return "AI" + tag + ": " + totalRounds + "R • Fair";
     }
 
     public int getStatusBadgeColor(boolean adaptiveEnabled, boolean isH17, boolean dealerPeeks) {

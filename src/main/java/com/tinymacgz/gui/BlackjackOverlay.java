@@ -153,7 +153,12 @@ public final class BlackjackOverlay {
 
         double profit = mgr.getSessionProfit();
         int profColor = profit > 0.5 ? 0xFF44FF66 : (profit < -0.5 ? 0xFFFF5555 : 0xFFCCCCCC);
-        graphics.text(mc.font, Component.literal(trimText(mc, "Profit: " + BlackjackManager.formatSignedMoney(profit), panelW - 14)), lx, y, profColor);
+        String profLine = "Profit: " + BlackjackManager.formatSignedMoney(profit);
+        if (mgr.isTrailingStopArmed(cfg)) {
+            long floorVal = Math.round(mgr.getTrailingStopFloor(cfg));
+            profLine += " [Lk:" + (floorVal >= 0 ? "+" : "-") + "$" + formatCompact(Math.abs(floorVal)) + "]";
+        }
+        graphics.text(mc.font, Component.literal(trimText(mc, profLine, panelW - 14)), lx, y, profColor);
         y += 11;
 
         String balStr = mgr.getLastKnownBalance() >= 0.0
