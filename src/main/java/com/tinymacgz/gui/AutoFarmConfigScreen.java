@@ -129,14 +129,23 @@ public class AutoFarmConfigScreen extends Screen {
         int ry = panelTop + 28;
         int halfR = (rightW - 4) / 2;
 
-        // F. Step Panen & Tanam: hanya angka ganjil valid (1, 3, 5, 7, 9) sesuai AoE ganjil
+        // F. Step Panen & Tanam: fleksibel di GUI (1, 3, 5, 7, 9) untuk SEMUA mode termasuk Full Money
+        boolean isFullMoney = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode);
+        int curHarvestStep = isFullMoney ? cfg.presetAutoFarmFullMoneyHarvestStep : cfg.presetAutoFarmHarvestStep;
+        String harvestBtnLabel = (isFullMoney ? "Panen$: " : "Panen: ") + curHarvestStep + "×" + curHarvestStep;
         this.addRenderableWidget(Button.builder(
-                Component.literal("Panen: " + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep),
+                Component.literal(harvestBtnLabel),
                 b -> {
                     saveFields();
-                    cfg.presetAutoFarmHarvestStep = ModConfig.nextOddStep(cfg.presetAutoFarmHarvestStep);
-                    ModConfig.save();
-                    feedbackText = "Step Panen diubah ke " + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep;
+                    if ("FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)) {
+                        cfg.presetAutoFarmFullMoneyHarvestStep = ModConfig.nextOddStep(cfg.presetAutoFarmFullMoneyHarvestStep);
+                        ModConfig.save();
+                        feedbackText = "Step Panen Full Money: " + cfg.presetAutoFarmFullMoneyHarvestStep + "×" + cfg.presetAutoFarmFullMoneyHarvestStep;
+                    } else {
+                        cfg.presetAutoFarmHarvestStep = ModConfig.nextOddStep(cfg.presetAutoFarmHarvestStep);
+                        ModConfig.save();
+                        feedbackText = "Step Panen diubah ke " + cfg.presetAutoFarmHarvestStep + "×" + cfg.presetAutoFarmHarvestStep;
+                    }
                     this.rebuildWidgets();
                 }
         ).bounds(rightX, ry, halfR, 19).build());

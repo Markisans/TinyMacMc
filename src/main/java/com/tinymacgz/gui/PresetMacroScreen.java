@@ -775,7 +775,7 @@ public class PresetMacroScreen extends Screen {
                     int lZ = cfg.getAutoFarmLengthZ();
                     int sec = AutoFarmManager.estimateSectorCount(cfg, AutoFarmManager.countCurrentUsableSlots(this.minecraft));
                     String stepTag = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
-                            ? "1×1/3×3 ($)"
+                            ? (cfg.presetAutoFarmFullMoneyHarvestStep + "/" + cfg.presetAutoFarmPlantStep + " ($)")
                             : (cfg.presetAutoFarmHarvestStep + "/" + cfg.presetAutoFarmPlantStep);
                     areaLine = "Area: " + wX + "×" + lZ + " (~" + sec + " sek) | Step " + stepTag;
                     areaColor = 0xFF55FF77;

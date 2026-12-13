@@ -697,8 +697,8 @@ public class AutoFarmManager {
         int lZ = cfg.getAutoFarmLengthZ();
         int longLen = Math.max(wX, lZ);
         int shortLen = Math.min(wX, lZ);
-        int hStep = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? 1 : cfg.presetAutoFarmHarvestStep;
-        int pStep = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? 3 : cfg.presetAutoFarmPlantStep;
+        int hStep = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? cfg.presetAutoFarmFullMoneyHarvestStep : cfg.presetAutoFarmHarvestStep;
+        int pStep = cfg.presetAutoFarmPlantStep;
         int secWidth = computeOptimalSectorWidth(shortLen, longLen, hStep, pStep, usableSlots);
         return Math.max(1, (int) Math.ceil(shortLen / (double) secWidth));
     }
@@ -1923,7 +1923,7 @@ public class AutoFarmManager {
                 int clSec = getEffectiveClearLagSec(now);
                 LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
 
-                // 1. ClearLag Darurat (<= 18s): sedot SEMUA loot lantai dulu, lalu tanam (aman) atau tunggu ClearLag lewat!
+                // 1. ClearLag Darurat (<= 18s): sedot SEMUA loot dulu (Sprint-Fly cepat), lalu SAMBIL TANAM atau JUAL PROAKTIF!
                 if (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC) {
                     if (fieldLoot.entityCount() > 0) {
                         enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
@@ -1932,19 +1932,29 @@ public class AutoFarmManager {
                     if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
                         chosen = pickNearestTask(allPTasks, curSweep, curShift);
                     } else if (!hTasks.isEmpty()) {
+                        // Tidak ada yang perlu ditanam -> manfaatkan waktu tunggu untuk jual proaktif jika tas sudah cukup terisi
+                        if (emptySlots <= Math.max(effSafeSlots + 2, usableSlots / 2)) {
+                            String clSell = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, false);
+                            if (clSell != null) {
+                                appendFarmLog("[CLEARLAG_PROACTIVE_SELL] Sisa " + clSec + "s & lantai bersih -> /" + clSell, false);
+                                this.clearLagPanicMode = true;
+                                this.vacuumFullFarm = true;
+                                queueSmartSell(mc, clSell, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                                return;
+                            }
+                        }
                         enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
                         return;
                     }
                 }
 
-                // 2. ClearLag Waspada (19..35s): jangan buka sektor panen baru bila masih ada loot / pita tanam siap!
+                // 2. ClearLag Waspada (19..35s): prioritaskan TANAM dulu (sekaligus sedot loot di jalur), lalu bersihkan sisa loot!
                 if (chosen == null && clSec > CLEARLAG_EMERGENCY_SEC && clSec <= CLEARLAG_CAUTION_SEC) {
-                    if (fieldLoot.entityCount() > 0) {
-                        enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
-                        return;
-                    }
                     if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
                         chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                    } else if (fieldLoot.entityCount() > 0) {
+                        enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                        return;
                     }
                 }
 
@@ -2986,10 +2996,9 @@ public class AutoFarmManager {
             int effP = getEffectivePlantStep(cfg);
             boolean canSprintPhase = !revisitSlowMode
                     && !(phase == Phase.HARVEST && obstacleAheadOnCenter)
-                    && !(isFullMoneyMode(cfg) && phase == Phase.HARVEST)
                     && ((phase == Phase.HARVEST)
                         ? (effH >= 3 && (mouseGrabbed || effH >= 5))
-                        : (effP >= 5));
+                        : (effP >= 3 && (mouseGrabbed || effP >= 5)));
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
@@ -3484,8 +3493,12 @@ public class AutoFarmManager {
             int bandHigh = finishedTask.rowHighBlk() + 1;
             LootScan leftover = scanFarmLootItems(mc, false, bandLow, bandHigh);
             if (leftover.entityCount() > 0) {
-                enterVacuumLoot(mc, cfg, false, bandLow, bandHigh, now, false);
-                return;
+                int clSec = getEffectiveClearLagSec(now);
+                boolean clSoon = (clSec >= 0 && clSec <= CLEARLAG_CAUTION_SEC);
+                if (clSoon || shouldVacuumBandLeftover(mc, finishedTask, leftover)) {
+                    enterVacuumLoot(mc, cfg, false, bandLow, bandHigh, now, clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC);
+                    return;
+                }
             }
         }
 
@@ -4762,7 +4775,7 @@ public class AutoFarmManager {
      */
     private long getCalibratedClickIntervalMs(Minecraft mc, ModConfig cfg, boolean isPlant) {
         int step = isPlant ? getEffectivePlantStep(cfg) : getEffectiveHarvestStep(cfg);
-        if (!isPlant && isFullMoneyMode(cfg)) {
+        if (!isPlant && step <= 1) {
             return 35L;
         }
         double calSpeed = getActiveSpeedBps(mc, cfg);
@@ -4773,9 +4786,9 @@ public class AutoFarmManager {
         }
         double speedBps = Math.max(4.0, Math.max(calSpeed, liveSpeed));
         if (isPlant) {
-            // #3. Tanam 5x5: klik tiap ~36% lebar AoE (55–110 ms) agar overlap rapat meski melintasi blok air saat Sprint-Fly!
-            long idealPlantMs = Math.round((step * 0.36 / speedBps) * 1000.0);
-            return Math.max(55L, Math.min(110L, idealPlantMs));
+            // Tanam 3x3 / 5x5 Sprint-Fly: klik tiap ~35% lebar AoE (45–110 ms) agar overlap rapat & 0 blok bolong!
+            long idealPlantMs = Math.round((step * 0.35 / speedBps) * 1000.0);
+            return Math.max(45L, Math.min(110L, idealPlantMs));
         }
         // Panen 3x3: klik tiap ~38% lebar AoE (min 45 ms) agar 1 tick tidak pernah gagal karena cd saat Sprint-Fly!
         long idealHarvestMs = Math.round((step * 0.38 / speedBps) * 1000.0);
@@ -5050,11 +5063,11 @@ public class AutoFarmManager {
     }
 
     private int getEffectiveHarvestStep(ModConfig cfg) {
-        return isFullMoneyMode(cfg) ? 1 : cfg.presetAutoFarmHarvestStep;
+        return isFullMoneyMode(cfg) ? cfg.presetAutoFarmFullMoneyHarvestStep : cfg.presetAutoFarmHarvestStep;
     }
 
     private int getEffectivePlantStep(ModConfig cfg) {
-        return isFullMoneyMode(cfg) ? 3 : cfg.presetAutoFarmPlantStep;
+        return cfg.presetAutoFarmPlantStep;
     }
 
     public String getFullMoneyToolPreview(Minecraft mc) {
@@ -5657,6 +5670,40 @@ public class AutoFarmManager {
             releaseKeys(mc, true, false);
             if (clearLagPanicMode && clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC) {
                 this.vacuumTargetEntityId = -1;
+                // Produktif saat ClearLag: begitu lantai bersih dari loot, langsung SAMBIL TANAM atau JUAL PROAKTIF!
+                int seedsNow = countItemAllSlots(inv, activeCrop.seedItem);
+                List<RowProfile> clProfiles = scanAllRowProfiles(mc);
+                if (seedsNow > 0) {
+                    List<WorkTask> clPlantTasks = buildPlantWorkTasks(
+                            clProfiles, getEffectivePlantStep(cfg), false, this.shiftDirection < 0, false);
+                    if (!clPlantTasks.isEmpty()) {
+                        double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                        double curSh = sweepAlongX ? mc.player.getZ() : mc.player.getX();
+                        WorkTask pTask = pickNearestTask(clPlantTasks, curSw, curSh);
+                        this.clearLagPanicMode = false;
+                        appendFarmLog("[CLEARLAG_PLANT] Lantai bersih (CL " + clSec + "s) -> sambil tanam rows["
+                                + pTask.rowLowBlk() + ".." + pTask.rowHighBlk() + "]", false);
+                        notifyFarm(mc, "§b✦ Lantai bersih (CL " + clSec + "s) — sambil tanam!", 0xFF66EEFF, 3200L);
+                        launchWorkTask(mc, cfg, pTask, now, false, false);
+                        return;
+                    }
+                }
+                int usableSlots = Math.max(6, countUsableCropSlots(inv, activeCrop));
+                int effSafe = Math.min(cfg.presetAutoFarmSafeEmptySlots, Math.max(2, usableSlots / 3));
+                if (emptySlots <= Math.max(effSafe + 2, usableSlots / 2)) {
+                    int remMat = 0;
+                    int curEmp = 0;
+                    for (RowProfile rp : clProfiles) {
+                        if (rp.isHarvestReady() && !exhaustedHarvestRows.contains(rp.rowBlk())) remMat += rp.matureCount();
+                        if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmp += rp.emptyCount();
+                    }
+                    String proSell = pickSafePreSellCommand(mc, cfg, remMat, curEmp, false);
+                    if (proSell != null) {
+                        appendFarmLog("[CLEARLAG_PROACTIVE_SELL] Tunggu CL " + clSec + "s -> jual dulu /" + proSell, false);
+                        queueSmartSell(mc, proSell, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                        return;
+                    }
+                }
                 applyFlyAltitudeControl(mc, cfg, false, now);
                 return;
             }
@@ -5673,15 +5720,38 @@ public class AutoFarmManager {
             return;
         }
 
-        // 3. Pilih tumpukan loot terdekat (nearest-neighbor)
+        // 3. Pilih tumpukan loot terbaik (heading-aware: utamakan lurus ke depan agar Sprint-Fly mulus tanpa zig-zag!)
         double px = mc.player.getX();
         double pz = mc.player.getZ();
+        Vec3 vel = mc.player.getDeltaMovement();
+        double speedSq = vel.x * vel.x + vel.z * vel.z;
+        double headX;
+        double headZ;
+        if (speedSq > 0.01) {
+            double sp = Math.sqrt(speedSq);
+            headX = vel.x / sp;
+            headZ = vel.z / sp;
+        } else {
+            double pYawRad = Math.toRadians(mc.player.getYRot());
+            headX = -Math.sin(pYawRad);
+            headZ = Math.cos(pYawRad);
+        }
+
         LootDrop nearest = scan.drops().get(0);
-        double bestDistSq = Double.POSITIVE_INFINITY;
+        double bestScore = Double.POSITIVE_INFINITY;
         for (LootDrop d : scan.drops()) {
-            double dSq = (d.x() - px) * (d.x() - px) + (d.z() - pz) * (d.z() - pz);
-            if (dSq < bestDistSq) {
-                bestDistSq = dSq;
+            double tdx = d.x() - px;
+            double tdz = d.z() - pz;
+            double dDist = Math.hypot(tdx, tdz);
+            double score;
+            if (dDist < 1.8) {
+                score = dDist;
+            } else {
+                double cosAng = (tdx * headX + tdz * headZ) / Math.max(0.001, dDist);
+                score = dDist * (1.0 + 0.35 * (1.0 - cosAng));
+            }
+            if (score < bestScore) {
+                bestScore = score;
                 nearest = d;
             }
         }
@@ -5689,31 +5759,46 @@ public class AutoFarmManager {
         if (nearest.entityId() != vacuumTargetEntityId) {
             vacuumTargetEntityId = nearest.entityId();
             vacuumTargetStartMs = now;
-        } else if ((now - vacuumTargetStartMs) > 2600L) {
+        } else if ((now - vacuumTargetStartMs) > 2400L) {
             vacuumIgnoredEntities.put(nearest.entityId(), now + 15_000L);
             vacuumTargetEntityId = -1;
             return;
         }
 
-        // 4. Terbang presisi di ketinggian sedot optimal (+0.19 blok) menuju koordinat loot
+        // 4. SPRINT-FLY THROUGH: deteksi apakah masih ada deretan loot di depan arah gerak -> bablas Sprint-Fly tanpa ngerem!
         double dx = nearest.x() - px;
         double dz = nearest.z() - pz;
         double dist = Math.hypot(dx, dz);
         float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        applySmoothTrackingCamera(mc, desiredYaw, 52.0F, 0.72F);
+        applySmoothTrackingCamera(mc, desiredYaw, 50.0F, 0.85F);
 
         double yawRad = Math.toRadians(desiredYaw);
         double fwdX = -Math.sin(yawRad);
         double fwdZ = Math.cos(yawRad);
         double rightX = -Math.cos(yawRad);
         double rightZ = -Math.sin(yawRad);
-        Vec3 vel = mc.player.getDeltaMovement();
-        double brake = getCalibratedBrakeTicks(mc, cfg) * 0.65;
-        double predFwd = (dx * fwdX + dz * fwdZ) - (vel.x * fwdX + vel.z * fwdZ) * brake;
-        double predRight = (dx * rightX + dz * rightZ) - (vel.x * rightX + vel.z * rightZ) * brake;
 
-        boolean pressUp = predFwd > 0.12 || dist > 0.85;
-        boolean allowSprint = pressUp && !"WALK".equals(cfg.presetAutoFarmMoveMode) && dist > 4.2;
+        boolean hasContinuationAhead = false;
+        for (LootDrop other : scan.drops()) {
+            if (other.entityId() == nearest.entityId()) continue;
+            double odx = other.x() - px;
+            double odz = other.z() - pz;
+            double oFwd = odx * fwdX + odz * fwdZ;
+            double oLat = Math.abs(odx * rightX + odz * rightZ);
+            if (oFwd > (dist - 0.4) && oFwd < (dist + 18.0) && oLat <= 3.2) {
+                hasContinuationAhead = true;
+                break;
+            }
+        }
+
+        double brake = hasContinuationAhead ? 0.0 : (getCalibratedBrakeTicks(mc, cfg) * 0.45);
+        double predFwd = (dx * fwdX + dz * fwdZ) - (vel.x * fwdX + vel.z * fwdZ) * brake;
+        double predRight = (dx * rightX + dz * rightZ) - (vel.x * rightX + vel.z * rightZ) * (brake * 0.65);
+
+        boolean pressUp = hasContinuationAhead || predFwd > 0.10 || dist > 0.70;
+        boolean allowSprint = pressUp
+                && !"WALK".equals(cfg.presetAutoFarmMoveMode)
+                && (hasContinuationAhead || dist > 1.4);
         mc.options.keyUp.setDown(pressUp);
         mc.options.keyDown.setDown(!pressUp && predFwd < -0.18);
         mc.options.keyRight.setDown(predRight > 0.14);
@@ -5724,6 +5809,55 @@ public class AutoFarmManager {
         }
         applyFlyAltitudeControl(mc, cfg, false, now);
         keysControlled = true;
+    }
+
+    /**
+     * Memutuskan apakah sisa loot di pita yang baru selesai ditanam perlu langsung disedot sekarang:
+     * - Jika ada loot di sisi luar/tengah yang tidak akan dilewati lagi, ATAU total item >= 32,
+     *   ATAU tidak ada baris panen bersebelahan yang belum dipanen -> langsung sedot!
+     * - Jika hanya 1–2 tumpukan kecil tepat di tepi yang menempel baris panen berikutnya -> biarkan
+     *   tersedot otomatis GRATIS saat panen baris berikutnya (hemat waktu balik 90 blok!).
+     */
+    private boolean shouldVacuumBandLeftover(Minecraft mc, WorkTask plantTask, LootScan leftover) {
+        if (leftover.totalItems() >= 32) {
+            return true;
+        }
+        int lowAdj = plantTask.rowLowBlk() - 1;
+        int highAdj = plantTask.rowHighBlk() + 1;
+        boolean pendingLow = hasAdjacentPendingHarvestRow(mc, lowAdj);
+        boolean pendingHigh = hasAdjacentPendingHarvestRow(mc, highAdj);
+        if (!pendingLow && !pendingHigh) {
+            return true;
+        }
+        for (LootDrop d : leftover.drops()) {
+            double sh = sweepAlongX ? d.z() : d.x();
+            boolean nearPendingLow = pendingLow && Math.abs(sh - (lowAdj + 0.5)) <= 1.35;
+            boolean nearPendingHigh = pendingHigh && Math.abs(sh - (highAdj + 0.5)) <= 1.35;
+            if (!nearPendingLow && !nearPendingHigh) {
+                return true; // Ada loot di sisi yang sudah tidak akan dilewati lagi -> wajib sedot sekarang!
+            }
+        }
+        return false;
+    }
+
+    private boolean hasAdjacentPendingHarvestRow(Minecraft mc, int rowBlk) {
+        int shMinBlk = (int) Math.floor(shiftMin);
+        int shMaxBlk = (int) Math.ceil(shiftMax) - 1;
+        if (rowBlk < shMinBlk || rowBlk > shMaxBlk || exhaustedHarvestRows.contains(rowBlk)) {
+            return false;
+        }
+        int swMinBlk = (int) Math.floor(sweepMin);
+        int swMaxBlk = (int) Math.ceil(sweepMax) - 1;
+        int cropY = this.lockedFloorBlockY + 1;
+        for (int s = swMinBlk; s <= swMaxBlk; s += 2) {
+            int bx = sweepAlongX ? s : rowBlk;
+            int bz = sweepAlongX ? rowBlk : s;
+            BlockPos cp = new BlockPos(bx, cropY, bz);
+            if (mc.level.hasChunkAt(cp) && isMatureCropState(mc.level.getBlockState(cp))) {
+                return true;
+            }
+        }
+        return false;
     }
 
 }

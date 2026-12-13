@@ -122,6 +122,7 @@ public class ModConfig {
     // Parameter panen, tanam, smart sell & timing
     public int presetAutoFarmConfigRev = 0;
     public int presetAutoFarmHarvestStep = 3;
+    public int presetAutoFarmFullMoneyHarvestStep = 1;
     public int presetAutoFarmPlantStep = 5;
     // Override jenis tanaman: "AUTO", "CARROT", "POTATO", "WHEAT", "BEETROOT", "NETHER_WART"
     public String presetAutoFarmCropOverride = "AUTO";
@@ -297,6 +298,7 @@ public class ModConfig {
             presetAutoFarmConfigRev = 2;
         }
         presetAutoFarmHarvestStep = normalizeOddStep(presetAutoFarmHarvestStep);
+        presetAutoFarmFullMoneyHarvestStep = normalizeOddStep(presetAutoFarmFullMoneyHarvestStep);
         presetAutoFarmPlantStep = normalizeOddStep(presetAutoFarmPlantStep);
         if (!"AUTO".equals(presetAutoFarmCropOverride)
                 && !"CARROT".equals(presetAutoFarmCropOverride)
