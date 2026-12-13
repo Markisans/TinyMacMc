@@ -141,6 +141,14 @@ public class AfkGuardManager {
         this.state = ModConfig.get().afkGuardEnabled ? GuardState.MONITORING : GuardState.OFF;
     }
 
+    // CHANGED: Clears stale HOLDING_IDLE banner when player manually restarts Auto Farm
+    public void clearHoldingIdleOnManualStart(Minecraft mc) {
+        if (this.state == GuardState.HOLDING_IDLE) {
+            clearAlert(mc);
+            this.resumeGraceUntilMs = System.currentTimeMillis() + 3000L;
+        }
+    }
+
     public void onDisconnected(Minecraft mc) {
         releaseKeys(mc, true);
         this.lastTrackX = Double.NaN;
@@ -597,7 +605,8 @@ public class AfkGuardManager {
                 || s instanceof AutoFarmConfigScreen
                 || s instanceof BlackjackConfigScreen
                 || s instanceof AfkGuardConfigScreen
-                || s instanceof MerchantScreen;
+                || s instanceof MerchantScreen
+                || BlackjackManager.getInstance().isBlackjackOrChipScreen(s);
     }
 
     private String getDimKey(Minecraft mc) {

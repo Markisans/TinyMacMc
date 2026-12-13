@@ -513,12 +513,66 @@ public final class AutoFarmLogic {
     // ==================== CHANGED: v1.13.4 FULL AFK AUDIT PURE HELPERS ====================
 
     /**
-     * Rapid double-tap Space schedule (8-tick cycle):
-     * Tick 0 = Jump (liftoff), Tick 1 = Release, Tick 2..3 = Second tap while guaranteed airborne even under 2-block ceilings!
+     * CHANGED: Clean 12-tick rising-edge double-tap Space schedule:
+     * Tick 0 = false (guarantees clean rising edge), Tick 1 = true (jump #1), Tick 2 = false (release),
+     * Tick 3..4 = true (tap #2 engages abilities.flying while airborne BEFORE landing on farmland!), Ticks 5..11 = false.
      */
     public static boolean shouldPressJumpForFlyLiftoff(int liftoffTick) {
-        int phase = Math.floorMod(liftoffTick, 8);
-        return phase == 0 || phase == 2 || phase == 3;
+        int phase = Math.floorMod(liftoffTick, 12);
+        return phase == 1 || phase == 3 || phase == 4;
+    }
+
+    /**
+     * Computes optimal XZ passage coordinates through a single or double doorway so the player's
+     * 0.60-block hitbox never snags on an open 3/16-thick door leaf.
+     * For a double door, targets the shared open centerline between the two doors (+0.81 blk clearance on each side).
+     */
+    public static double[] computeDoorwayPassPoint(
+            int wx,
+            int wz,
+            boolean doorPosX,
+            boolean doorNegX,
+            boolean doorPosZ,
+            boolean doorNegZ
+    ) {
+        double tx = wx + 0.5;
+        double tz = wz + 0.5;
+        if (doorPosX && !doorNegX) {
+            tx = wx + 0.96;
+        } else if (doorNegX && !doorPosX) {
+            tx = wx + 0.04;
+        }
+        if (doorPosZ && !doorNegZ) {
+            tz = wz + 0.96;
+        } else if (doorNegZ && !doorPosZ) {
+            tz = wz + 0.04;
+        }
+        return new double[]{tx, tz};
+    }
+
+    /**
+     * Simplifies collinear path points while strictly preserving protected indices (e.g. tiles right before,
+     * inside, and right after a doorway) so high-speed flying never cuts corners into doorframes.
+     */
+    public static List<FloorWaypoint> simplifyWaypointsPreservingIndices(List<FloorWaypoint> rawPath, Set<Integer> keepIndices) {
+        if (rawPath == null || rawPath.size() <= 2) {
+            return (rawPath == null) ? new ArrayList<>() : new ArrayList<>(rawPath);
+        }
+        List<FloorWaypoint> out = new ArrayList<>();
+        out.add(rawPath.get(0));
+        for (int i = 1; i < rawPath.size() - 1; i++) {
+            boolean mustKeep = (keepIndices != null && keepIndices.contains(i));
+            FloorWaypoint prev = out.get(out.size() - 1);
+            FloorWaypoint cur = rawPath.get(i);
+            FloorWaypoint next = rawPath.get(i + 1);
+            int cross = (cur.x() - prev.x()) * (next.z() - cur.z())
+                    - (cur.z() - prev.z()) * (next.x() - cur.x());
+            if (mustKeep || cross != 0) {
+                out.add(cur);
+            }
+        }
+        out.add(rawPath.get(rawPath.size() - 1));
+        return out;
     }
 
     /**

@@ -2,6 +2,7 @@ package com.tinymacgz.preset;
 
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.guard.AfkGuardLogic;
+import com.tinymacgz.guard.AfkGuardManager;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
 import net.minecraft.client.input.MouseButtonInfo;
 import net.minecraft.client.Minecraft;
@@ -1574,6 +1575,8 @@ public class AutoFarmManager {
 
     // ==================== SESSION INITIALIZATION (WORLD-DRIVEN PLANNER) ====================
     private void startFarmSession(Minecraft mc, ModConfig cfg, long now) {
+        // CHANGED: Clear stale AFK Guard HOLDING_IDLE banner if user manually restarted Auto Farm
+        AfkGuardManager.getInstance().clearHoldingIdleOnManualStart(mc);
         // CHANGED: Auto-detect matching Multi-Farm profile from player's current dimension + (X, Z) before starting!
         autoDetectAndBindFarmProfile(mc, cfg);
         if (!cfg.hasAutoFarmArea()) {
@@ -1618,12 +1621,13 @@ public class AutoFarmManager {
 
         double ceilingY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
         boolean fullMoney = isFullMoneyMode(cfg);
-        double minSafeFlyY = this.lockedFloorY + (fullMoney ? 0.14 : 0.22);
-        this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.15, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
+        // CHANGED: Keep minimum hover >= +0.34 above farmland so Shift/drift NEVER touches farmland or turns /fly off!
+        double minSafeFlyY = this.lockedFloorY + 0.34;
+        this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.18, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
 
         // CHANGED: Move mode (FLY / SPRINT / WALK) is strictly enforced via ENSURE_MOVE_MODE below!
 
-        double optimalOffset = fullMoney ? 0.20 : 0.42;
+        double optimalOffset = fullMoney ? 0.40 : 0.48;
         double optimalFlyY = Math.max(minSafeFlyY, Math.min(this.lockedMaxFlyY, this.lockedFloorY + optimalOffset));
         if (mc.player.getAbilities().flying) {
             this.lockedFlyY = cfg.presetAutoFarmOptimalFlyHeight
@@ -5032,30 +5036,33 @@ public class AutoFarmManager {
         double velY = mc.player.getDeltaMovement().y;
         double predY = curY + velY * 1.5;
 
-        // CHANGED: Eliminates rapid up/down fly oscillation during multi-floor planting!
+        // CHANGED: Anti-touchdown & zero-bounce fly altitude controller!
+        // Never descends below lockedFloorY + 0.36 and NEVER presses Shift without Space during PLANT!
         boolean pickupLowGuard = isFullMoneyMode(cfg) && (state == FarmState.VACUUM_LOOT || phase == Phase.PLANT);
+        double safeMinHover = lockedFloorY + 0.36;
         double targetFlyY = pickupLowGuard
-                ? Math.max(lockedFloorY + 0.22, Math.min(lockedMaxFlyY, lockedFloorY + 0.26))
-                : Math.max(lockedFloorY + 0.24, lockedFlyY);
+                ? Math.max(safeMinHover, Math.min(lockedMaxFlyY, lockedFloorY + 0.42))
+                : Math.max(lockedFloorY + 0.40, lockedFlyY);
 
         if (needSneakForPlant) {
-            if (curY < lockedFloorY + 0.10) {
+            if (curY < lockedFloorY + 0.28) {
                 mc.options.keyShift.setDown(false);
                 setJumpKeySafe(mc, true, now);
                 return;
             }
-            double maxUpTol = pickupLowGuard ? 0.28 : 0.34;
-            if (predY > targetFlyY + maxUpTol || curY > lockedMaxFlyY + 0.10) {
+            double maxUpTol = pickupLowGuard ? 0.32 : 0.38;
+            if ((predY > targetFlyY + maxUpTol || curY > lockedMaxFlyY + 0.10) && curY > lockedFloorY + 0.50) {
                 setJumpKeySafe(mc, false, now);
                 mc.options.keyShift.setDown(true);
                 return;
             }
+            // Hold Space + Shift strictly in lockstep (ONLY hold Shift when jumpActive == true -> zero dive into farmland!)
             boolean jumpActive = setJumpKeySafe(mc, true, now);
-            mc.options.keyShift.setDown(jumpActive || curY >= lockedFloorY + 0.18);
+            mc.options.keyShift.setDown(jumpActive);
         } else {
-            double tol = pickupLowGuard ? 0.09 : 0.16;
-            double minDescendY = pickupLowGuard ? (lockedFloorY + 0.14) : (lockedFloorY + 0.20);
-            if (predY < targetFlyY - tol) {
+            double tol = 0.18;
+            double minDescendY = lockedFloorY + 0.44;
+            if (predY < targetFlyY - tol || curY < safeMinHover) {
                 mc.options.keyShift.setDown(false);
                 setJumpKeySafe(mc, true, now);
             } else if (predY > targetFlyY + tol && curY > minDescendY) {
@@ -7417,7 +7424,21 @@ public class AutoFarmManager {
             trace = parentMap.getOrDefault(trace, -1);
         }
         Collections.reverse(rawPath);
-        List<AutoFarmLogic.FloorWaypoint> simp = AutoFarmLogic.simplifyWaypoints(rawPath);
+        // CHANGED: Keep the tile BEFORE, AT, and AFTER any DoorBlock/FenceGateBlock so character aligns dead-straight through doorway!
+        Set<Integer> keepIdx = new HashSet<>();
+        for (int i = 0; i < rawPath.size(); i++) {
+            AutoFarmLogic.FloorWaypoint w = rawPath.get(i);
+            floorScanMutPos.set(w.x(), tgtFloorY + 1, w.z());
+            if (mc.level.hasChunkAt(floorScanMutPos)) {
+                Block b = mc.level.getBlockState(floorScanMutPos).getBlock();
+                if (b instanceof DoorBlock || b instanceof FenceGateBlock) {
+                    if (i > 0) keepIdx.add(i - 1);
+                    keepIdx.add(i);
+                    if (i + 1 < rawPath.size()) keepIdx.add(i + 1);
+                }
+            }
+        }
+        List<AutoFarmLogic.FloorWaypoint> simp = AutoFarmLogic.simplifyWaypointsPreservingIndices(rawPath, keepIdx);
         if (simp.size() > 1) {
             simp.remove(0);
         }
@@ -7446,8 +7467,9 @@ public class AutoFarmManager {
         }
 
         AutoFarmLogic.FloorWaypoint wp = list.get(this.floorWaypointIdx);
-        double tx = wp.x() + 0.5;
-        double tz = wp.z() + 0.5;
+        double[] safePt = resolveDoorSafeTargetXZ(mc, wp.x(), wp.z(), this.lockedFloorBlockY);
+        double tx = safePt[0];
+        double tz = safePt[1];
         double dx = tx - mc.player.getX();
         double dz = tz - mc.player.getZ();
         double dist = Math.hypot(dx, dz);
@@ -7659,9 +7681,9 @@ public class AutoFarmManager {
 
         double ceilingY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
         boolean fullMoney = isFullMoneyMode(cfg);
-        double minSafeFlyY = this.lockedFloorY + (fullMoney ? 0.14 : 0.22);
-        this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.15, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
-        double optimalOffset = fullMoney ? 0.24 : 0.42;
+        double minSafeFlyY = this.lockedFloorY + 0.34;
+        this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.18, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
+        double optimalOffset = fullMoney ? 0.40 : 0.48;
         this.lockedFlyY = Math.max(minSafeFlyY, Math.min(this.lockedMaxFlyY, this.lockedFloorY + optimalOffset));
         this.wasJumpDown = mc.options.keyJump.isDown();
         this.lastJumpReleaseMs = 0L;
@@ -8714,10 +8736,18 @@ public class AutoFarmManager {
         boolean wantFly = AutoFarmLogic.isMoveModeFly(cfg.presetAutoFarmMoveMode);
         if (wantFly) {
             if (mc.player.getAbilities().flying) {
-                double minClearY = (!Double.isNaN(lockedFloorY) && lockedFloorY > -60.0) ? (lockedFloorY + 0.16) : (mc.player.getY() - 1.0);
-                if (mc.player.getY() < minClearY && (now - ensureMoveStartMs) < 1200L) {
+                // CHANGED: Lift cleanly to lockedFloorY + 0.42 & wait for vertical speed to settle so player never touches farmland!
+                double minClearY = (!Double.isNaN(lockedFloorY) && lockedFloorY > -60.0)
+                        ? Math.min(lockedMaxFlyY, lockedFloorY + 0.42)
+                        : (mc.player.getY() - 1.0);
+                if (mc.player.getY() < minClearY && (now - ensureMoveStartMs) < 1600L) {
                     mc.options.keyShift.setDown(false);
                     mc.options.keyJump.setDown(true);
+                    return;
+                }
+                mc.options.keyJump.setDown(false);
+                mc.options.keyShift.setDown(false);
+                if (Math.abs(mc.player.getDeltaMovement().y) > 0.12 && (now - ensureMoveStartMs) < 1800L) {
                     return;
                 }
                 releaseKeys(mc, true, false);
@@ -8880,8 +8910,14 @@ public class AutoFarmManager {
         }
 
         AutoFarmLogic.FloorWaypoint wp = approachWaypoints.get(approachWpIdx);
-        double tx = wp.x() + 0.5;
-        double tz = wp.z() + 0.5;
+        // CHANGED: Center cleanly on double-door open gap & use 4-way velocity-damped alignment (zero corner clipping!)
+        double[] safePt = resolveDoorSafeTargetXZ(mc, wp.x(), wp.z(), this.lockedFloorBlockY);
+        double tx = safePt[0];
+        double tz = safePt[1];
+        boolean wpIsDoor = isDoorOrGateTile(mc, wp.x(), wp.z(), this.lockedFloorBlockY);
+        boolean nextIsDoor = (approachWpIdx + 1 < approachWaypoints.size())
+                && isDoorOrGateTile(mc, approachWaypoints.get(approachWpIdx + 1).x(), approachWaypoints.get(approachWpIdx + 1).z(), this.lockedFloorBlockY);
+
         double dx = tx - px;
         double dz = tz - pz;
         double dist = Math.hypot(dx, dz);
@@ -8891,16 +8927,39 @@ public class AutoFarmManager {
             return;
         }
 
-        if (dist < approachBestDist - 0.25) {
+        if (dist < approachBestDist - 0.18) {
             approachBestDist = dist;
             approachLastProgressMs = now;
-        } else if ((now - approachLastProgressMs) > 6500L || (now - approachStartMs) > 20_000L) {
+        } else if ((now - approachLastProgressMs) > 2200L && (now - approachStartMs) < 18_000L) {
+            // Fast self-recovery: recompute entry path from current position if snagged on a doorframe!
+            int sx = mc.player.getBlockX();
+            int sz = mc.player.getBlockZ();
+            int gMinX = Math.min(rawMinX, sx) - 4;
+            int gMaxX = Math.max(rawMaxX, sx) + 4;
+            int gMinZ = Math.min(rawMinZ, sz) - 4;
+            int gMaxZ = Math.max(rawMaxZ, sz) + 4;
+            List<AutoFarmLogic.FloorWaypoint> fresh = findTargetFloorEntryPath(
+                    mc, sx, sz, this.lockedFloorBlockY, rawMinX, rawMaxX, rawMinZ, rawMaxZ, gMinX, gMaxX, gMinZ, gMaxZ);
+            if (fresh != null && !fresh.isEmpty()) {
+                this.approachWaypoints.clear();
+                this.approachWaypoints.addAll(fresh);
+                this.approachWpIdx = 0;
+                this.approachBestDist = Double.POSITIVE_INFINITY;
+                this.approachLastProgressMs = now;
+                return;
+            }
+        }
+        if ((now - approachLastProgressMs) > 6500L || (now - approachStartMs) > 22_000L) {
             stop(mc, "§e✦ Auto Farm berhenti: Tertahan saat mencoba masuk ke area ladang!", true);
             return;
         }
 
         boolean isLast = (approachWpIdx == approachWaypoints.size() - 1);
-        if (dist <= (isLast ? 0.45 : 0.75)) {
+        Vec3 vel = mc.player.getDeltaMovement();
+        double hSpeed = Math.hypot(vel.x, vel.z);
+        double arriveTol = (wpIsDoor || nextIsDoor) ? 0.28 : (isLast ? 0.38 : 0.55);
+        boolean speedOk = (!wpIsDoor && !nextIsDoor && !isLast) || hSpeed <= 0.14 || (now - approachLastProgressMs) > 1200L;
+        if (dist <= arriveTol && speedOk) {
             approachWpIdx++;
             approachBestDist = Double.POSITIVE_INFINITY;
             approachLastProgressMs = now;
@@ -8908,12 +8967,36 @@ public class AutoFarmManager {
         }
 
         float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        applySmoothTrackingCamera(mc, desiredYaw, 18.0F, 0.60F);
-        mc.options.keyUp.setDown(true);
-        mc.options.keyDown.setDown(false);
-        mc.options.keyLeft.setDown(false);
-        mc.options.keyRight.setDown(false);
-        boolean allowSprint = !"WALK".equals(cfg.presetAutoFarmMoveMode) && dist > 2.4;
+        applySmoothTrackingCamera(mc, desiredYaw, 18.0F, 0.72F);
+
+        double yawRad = Math.toRadians(mc.player.getYRot());
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad);
+        double rightZ = -Math.sin(yawRad);
+
+        double errFwd = dx * fwdX + dz * fwdZ;
+        double errRight = dx * rightX + dz * rightZ;
+        double velFwd = vel.x * fwdX + vel.z * fwdZ;
+        double velRight = vel.x * rightX + vel.z * rightZ;
+        double brake = (wpIsDoor || nextIsDoor || isLast)
+                ? (getCalibratedBrakeTicks(mc, cfg) * 0.90)
+                : (getCalibratedBrakeTicks(mc, cfg) * 0.50);
+        double predFwd = errFwd - velFwd * brake;
+        double predRight = errRight - velRight * brake;
+
+        boolean pressUp = predFwd > 0.08;
+        boolean allowSprint = pressUp
+                && !wpIsDoor
+                && !nextIsDoor
+                && !"WALK".equals(cfg.presetAutoFarmMoveMode)
+                && Math.abs(errRight) < 0.65
+                && dist > 3.2;
+
+        mc.options.keyUp.setDown(pressUp);
+        mc.options.keyDown.setDown(predFwd < -0.10);
+        mc.options.keyRight.setDown(predRight > 0.08);
+        mc.options.keyLeft.setDown(predRight < -0.08);
         mc.options.keySprint.setDown(allowSprint);
         mc.player.setSprinting(allowSprint);
         applyFlyAltitudeControl(mc, cfg, false, now);
@@ -8937,6 +9020,40 @@ public class AutoFarmManager {
         } else {
             stop(mc, stopMessage, true);
         }
+    }
+
+
+    // ==================== CHANGED: DOUBLE-DOOR & SINGLE-DOOR SAFE CENTERLINE HELPERS ====================
+
+    private boolean isDoorOrGateTile(Minecraft mc, int x, int z, int floorY) {
+        if (mc == null || mc.level == null) return false;
+        for (int dy = 1; dy <= 2; dy++) {
+            floorScanMutPos.set(x, floorY + dy, z);
+            if (!mc.level.hasChunkAt(floorScanMutPos)) continue;
+            Block b = mc.level.getBlockState(floorScanMutPos).getBlock();
+            if (b instanceof DoorBlock || b instanceof FenceGateBlock) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isDoorBlockAt(Minecraft mc, int x, int y, int z) {
+        floorScanMutPos.set(x, y, z);
+        if (!mc.level.hasChunkAt(floorScanMutPos)) return false;
+        return mc.level.getBlockState(floorScanMutPos).getBlock() instanceof DoorBlock;
+    }
+
+    private double[] resolveDoorSafeTargetXZ(Minecraft mc, int wx, int wz, int floorY) {
+        int doorY = floorY + 1;
+        if (!isDoorBlockAt(mc, wx, doorY, wz)) {
+            return new double[]{wx + 0.5, wz + 0.5};
+        }
+        boolean posX = isDoorBlockAt(mc, wx + 1, doorY, wz);
+        boolean negX = isDoorBlockAt(mc, wx - 1, doorY, wz);
+        boolean posZ = isDoorBlockAt(mc, wx, doorY, wz + 1);
+        boolean negZ = isDoorBlockAt(mc, wx, doorY, wz - 1);
+        return AutoFarmLogic.computeDoorwayPassPoint(wx, wz, posX, negX, posZ, negZ);
     }
 
 }

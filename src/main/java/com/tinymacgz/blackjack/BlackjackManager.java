@@ -1414,6 +1414,11 @@ public class BlackjackManager {
         return getActiveBlackjackScreen(screen) != null;
     }
 
+    // CHANGED: Allows AfkGuardManager to recognize both Blackjack table and Chip Picker screens as legitimate
+    public boolean isBlackjackOrChipScreen(Screen screen) {
+        return getActiveBlackjackScreen(screen) != null || getActiveChipPickerScreen(screen) != null;
+    }
+
     private AbstractContainerScreen<?> getActiveBlackjackScreen(Screen screen) {
         if (!(screen instanceof AbstractContainerScreen<?> cs)) {
             return null;
