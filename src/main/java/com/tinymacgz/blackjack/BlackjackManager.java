@@ -86,7 +86,17 @@ public class BlackjackManager {
         }
 
         public boolean isRoundFinished() {
-            return !isPlayerTurn() && (slotPlayAgain >= 0 || slotExitTable >= 0 || slotDoubleBet >= 0);
+            if (isPlayerTurn()) {
+                return false;
+            }
+            if (!(slotPlayAgain >= 0 || slotExitTable >= 0 || slotDoubleBet >= 0)) {
+                return false;
+            }
+            // Jangan pernah rekam ronde selesai saat kartu tertutup dealer (BOOK) masih ada / kartu dealer < 2
+            if (dealerHasHoleCard || dealerCards.size() < 2) {
+                return false;
+            }
+            return true;
         }
 
         public boolean canSafeExit() {
@@ -112,10 +122,13 @@ public class BlackjackManager {
     private long relaunchWaitUntilMs = 0L;
     private long guiWaitStartMs = 0L;
 
-    // Kontrol klik manusiawi & cache EV per fingerprint
+    // Kontrol klik manusiawi, anti-flicker, anti-double-record saat exit, & cache EV
+    private Screen ignoredClosingScreen = null;
     private String lastObservedFingerprint = "";
     private String lastSolvedFingerprint = "";
     private String lastClickedFingerprint = "";
+    private String lastClickedPlayCardsSig = "";
+    private long lastPlayClickMs = 0L;
     private long scheduledActionMs = 0L;
     private long clickRetryAfterMs = 0L;
 
@@ -189,6 +202,9 @@ public class BlackjackManager {
         this.switchingBetInGui = false;
         this.chipClickedAwaitingTable = false;
         this.sessionOpen = false;
+        this.ignoredClosingScreen = null;
+        this.lastClickedPlayCardsSig = "";
+        this.lastPlayClickMs = 0L;
         this.pendingBetToSend = clampBet(cfg.bjBaseBet, cfg.bjMaxBet);
         this.nextPlannedBet = this.pendingBetToSend;
         this.expectedNextRoundBet = this.pendingBetToSend;
@@ -199,14 +215,18 @@ public class BlackjackManager {
         this.state = BotState.WAITING_GUI_OPEN;
         this.guiWaitStartMs = System.currentTimeMillis();
         this.statusText = "Menunggu meja ($" + formatMoney(this.pendingBetToSend) + ")...";
-        appendLog("=== BJ SESSION START [SingleDeck-EV] | mode=" + cfg.bjBetMode
+        appendLog("=== BJ SESSION START [" + cfg.bjDeckModel + "-EV] | mode=" + cfg.bjBetMode
                 + " base=$" + cfg.bjBaseBet + " max=$" + cfg.bjMaxBet
                 + " dealer=" + cfg.bjDealerRule + " peek=" + cfg.bjDealerPeekRule + " ===", true);
         showToast("✦ BJ Mode dimulai (/blackjack " + this.pendingBetToSend + ") — menunggu GUI...", 0xFF55FF88, 5000L);
     }
 
     public void stopSession(Minecraft mc, String reason, int accentColor) {
+        if (mc != null && isBlackjackScreen(mc.screen)) {
+            this.ignoredClosingScreen = mc.screen;
+        }
         this.state = BotState.IDLE;
+        this.sessionOpen = false;
         this.manualOverride = false;
         this.exitNextRound = false;
         this.pendingExitAfterSurrender = false;
@@ -215,9 +235,10 @@ public class BlackjackManager {
         this.chipClickedAwaitingTable = false;
         this.scheduledActionMs = 0L;
         this.lastClickedFingerprint = "";
+        this.lastClickedPlayCardsSig = "";
+        this.lastPlayClickMs = 0L;
         this.lastSolvedFingerprint = "";
         this.awaitingNewRound = false;
-        this.lastFinishedCardsSig = "";
         this.statusText = (reason != null && !reason.isEmpty()) ? reason : "Dihentikan";
         if (reason != null && !reason.isEmpty()) {
             appendLog("=== BJ SESSION STOP: " + stripFormatting(reason)
@@ -243,6 +264,9 @@ public class BlackjackManager {
         this.roundRecorded = false;
         this.awaitingNewRound = false;
         this.lastFinishedCardsSig = "";
+        this.ignoredClosingScreen = null;
+        this.lastClickedPlayCardsSig = "";
+        this.lastPlayClickMs = 0L;
         this.lastSolvedFingerprint = "";
     }
 
@@ -327,6 +351,14 @@ public class BlackjackManager {
         long now = System.currentTimeMillis();
         ModConfig cfg = ModConfig.get();
 
+        // Abaikan layar meja yang baru saja diminta keluar agar ronde terakhir tidak pernah tercatat ganda
+        if (ignoredClosingScreen != null) {
+            if (mc.screen == ignoredClosingScreen) {
+                return;
+            }
+            ignoredClosingScreen = null;
+        }
+
         // 1. Cek apakah layar MEJA BLACKJACK (54 slot) sedang terbuka
         AbstractContainerScreen<?> bjScreen = getActiveBlackjackScreen(mc.screen);
         if (bjScreen != null) {
@@ -404,6 +436,8 @@ public class BlackjackManager {
         this.lastObservedFingerprint = "";
         this.lastSolvedFingerprint = "";
         this.lastClickedFingerprint = "";
+        this.lastClickedPlayCardsSig = "";
+        this.lastPlayClickMs = 0L;
         this.scheduledActionMs = 0L;
         this.roundInProgress = false;
         this.roundRecorded = false;
@@ -587,8 +621,9 @@ public class BlackjackManager {
                     boolean canSurrender = snap.slotSurrender() >= 0 && snap.playerCards().size() == 2;
                     boolean isH17 = resolveEffectiveH17(cfg);
                     boolean dealerPeeks = resolveEffectiveDealerPeeks(cfg);
-                    this.latestDecision = BlackjackStrategy.solveExactSingleDeck(
-                            snap.playerCards(), dealerUp, canDouble, canSurrender, isH17, dealerPeeks
+                    boolean infDeck = !"SINGLE".equals(cfg.bjDeckModel);
+                    this.latestDecision = BlackjackStrategy.solve(
+                            snap.playerCards(), dealerUp, canDouble, canSurrender, isH17, dealerPeeks, infDeck
                     );
                 } else {
                     this.latestDecision = null;
@@ -629,6 +664,8 @@ public class BlackjackManager {
                 roundInProgress = false;
                 awaitingNewRound = false;
                 lastFinishedCardsSig = snap.cardsSignature();
+                lastClickedPlayCardsSig = "";
+                lastPlayClickMs = 0L;
             }
         }
 
@@ -655,9 +692,13 @@ public class BlackjackManager {
             return;
         }
 
-        // Prioritas 2: Giliran Pemain (eksekusi keputusan Exact Single-Deck EV Solver)
+        // Prioritas 2: Giliran Pemain (eksekusi keputusan Exact EV Solver)
         if (snap.isPlayerTurn()) {
             if (latestDecision == null) {
+                return;
+            }
+            // Anti-flicker: cegah klik ganda (misal SURRENDER -> HIT) saat tombol berkedip selama server memproses klik
+            if (snap.cardsSignature().equals(lastClickedPlayCardsSig) && (now - lastPlayClickMs) < 2200L) {
                 return;
             }
             if (!waitHumanDelay(now, cfg.bjClickDelayMinMs, cfg.bjClickDelayMaxMs)) {
@@ -678,6 +719,8 @@ public class BlackjackManager {
 
             clickSlot(mc, menu, targetSlot);
             lastClickedFingerprint = snap.fingerprint();
+            lastClickedPlayCardsSig = snap.cardsSignature();
+            lastPlayClickMs = now;
             clickRetryAfterMs = now + 2200L;
             scheduledActionMs = 0L;
             statusText = "Aksi: " + latestDecision.action().label;
@@ -1219,6 +1262,9 @@ public class BlackjackManager {
 
     // ==================== GETTERS FOR OVERLAY & HUD ====================
     public boolean isBlackjackScreen(Screen screen) {
+        if (screen != null && screen == ignoredClosingScreen) {
+            return false;
+        }
         return getActiveBlackjackScreen(screen) != null;
     }
 

@@ -82,9 +82,10 @@ public final class BlackjackOverlay {
 
         // Mode taruhan & aturan aktif
         String modeName = formatBetModeShort(cfg.bjBetMode);
+        String deckStr = "SINGLE".equals(cfg.bjDeckModel) ? "1D" : "∞D";
         String ruleStr = (mgr.resolveEffectiveH17(cfg) ? "H17" : "S17")
                 + "/" + (mgr.resolveEffectiveDealerPeeks(cfg) ? "Pk" : "NoPk");
-        graphics.text(mc.font, Component.literal(trimText(mc, modeName + " | 1D " + ruleStr, panelW - 14)), lx, y, 0xFFDCE6F5);
+        graphics.text(mc.font, Component.literal(trimText(mc, modeName + " | " + deckStr + " " + ruleStr, panelW - 14)), lx, y, 0xFFDCE6F5);
         y += 11;
 
         long curBet = mgr.getCurrentTableBet();
@@ -116,7 +117,7 @@ public final class BlackjackOverlay {
             graphics.text(mc.font, Component.literal(trimText(mc, evLine1, panelW - 14)), lx + 1, y + 10, 0xFF9FB4CC);
             graphics.text(mc.font, Component.literal(trimText(mc, evLine2, panelW - 14)), lx + 1, y + 20, 0xFF8EA3BB);
         } else {
-            graphics.text(mc.font, Component.literal("Exact 1-Deck EV Solver"), lx + 1, y, 0xFF88AACC);
+            graphics.text(mc.font, Component.literal("Exact " + ("SINGLE".equals(cfg.bjDeckModel) ? "1-Deck" : "∞-Deck") + " EV Solver"), lx + 1, y, 0xFF88AACC);
             graphics.text(mc.font, Component.literal(trimText(mc, mgr.getStatusText(), panelW - 14)), lx + 1, y + 11, 0xFFCCDDEE);
             graphics.text(mc.font, Component.literal("Siap membaca kartu..."), lx + 1, y + 21, 0xFF7D90A8);
         }

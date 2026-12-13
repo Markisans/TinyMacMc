@@ -4,13 +4,13 @@ import java.util.List;
 import java.util.Locale;
 
 /**
- * Exact Single-Deck Composition-Dependent EV Solver untuk Blackjack acak per ronde:
- * - Setiap ronde menggunakan 1 dek penuh baru (52 kartu unik: 4x tiap 2..9, 16x nilai 10, 4x As).
- * - Menghapus seluruh kartu yang terlihat di meja pada ronde aktif (kartu pemain + kartu terbuka dealer),
- *   lalu menghitung Expected Value (EV) eksak untuk STAND, HIT, DOUBLE, dan SURRENDER.
- * - Mendukung aturan No-Split, No-Insurance, Late/Early Surrender (Peek vs No-Peek), S17/H17,
+ * Exact Blackjack EV Solver (Infinite-Deck & Single-Deck):
+ * - Mode ∞-Deck (Default, sesuai server yang mengacak kartu independen dengan kemungkinan duplikat rank+suit):
+ *   Menghitung Expected Value (EV) eksak via Dynamic Programming tanpa bias card-removal palsu.
+ * - Mode 1-Deck (Opsional untuk server dek 52 kartu murni tanpa duplikat):
+ *   Menghitung EV komposisi kartu tersisa di ronde berjalan.
+ * - Mendukung No-Split, No-Insurance, Late/Early Surrender (Peek / No-Peek), S17 / H17,
  *   serta payout 2.0x Win / 2.5x Natural Blackjack.
- * - Dieksekusi hanya 1x per perubahan kartu meja (< 1 ms di JVM), 0% lag pada client tick.
  */
 public final class BlackjackStrategy {
 
@@ -66,6 +66,11 @@ public final class BlackjackStrategy {
     }
 
     private static final double UNAVAILABLE_EV = -999.0;
+    private static final double[] INF_DRAW_PROB = {
+            0.0,
+            1.0 / 13.0, 1.0 / 13.0, 1.0 / 13.0, 1.0 / 13.0, 1.0 / 13.0,
+            1.0 / 13.0, 1.0 / 13.0, 1.0 / 13.0, 1.0 / 13.0, 4.0 / 13.0
+    };
 
     private BlackjackStrategy() {
     }
@@ -90,8 +95,236 @@ public final class BlackjackStrategy {
     }
 
     /**
-     * Menghitung EV eksak berbasis komposisi kartu tersisa pada 1 dek (52 kartu) di ronde ini,
-     * lalu memilih aksi dengan EV tertinggi (STAND / HIT / DOUBLE / SURRENDER).
+     * Entry point utama: pilih solver eksak ∞-Deck atau 1-Deck sesuai model dek server.
+     */
+    public static Decision solve(
+            List<Card> playerCards,
+            int dealerUpValue,
+            boolean canDouble,
+            boolean canSurrender,
+            boolean isH17,
+            boolean dealerPeeks,
+            boolean infiniteDeck
+    ) {
+        if (infiniteDeck) {
+            return solveExactInfiniteDeck(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks);
+        }
+        return solveExactSingleDeck(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks);
+    }
+
+    /**
+     * Exact Infinite-Deck DP EV Solver (optimal untuk server dengan penarikan kartu acak independen / multi-deck).
+     * Kompleksitas konstan (< 0.1 ms di JVM).
+     */
+    public static Decision solveExactInfiniteDeck(
+            List<Card> playerCards,
+            int dealerUpValue,
+            boolean canDouble,
+            boolean canSurrender,
+            boolean isH17,
+            boolean dealerPeeks
+    ) {
+        HandInfo hand = evaluateHand(playerCards);
+        int pt = hand.total();
+        boolean ps = hand.soft();
+        int du = (dealerUpValue == 11) ? 1 : Math.max(1, Math.min(10, dealerUpValue));
+
+        double[] dProbs = computeInfiniteDealerProbs(du, isH17, dealerPeeks);
+        double evStand = computeStandEv(pt, hand.naturalBlackjack(), dProbs);
+
+        if (pt >= 21) {
+            return new Decision(
+                    Action.STAND,
+                    hand.describe() + " (EV " + formatEvPct(evStand) + ")",
+                    evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, UNAVAILABLE_EV, evStand
+            );
+        }
+
+        double[][] memo = new double[22][2];
+        boolean[][] computed = new boolean[22][2];
+
+        double evHit = 0.0;
+        double dblAcc = 0.0;
+        for (int v = 1; v <= 10; v++) {
+            double pv = INF_DRAW_PROB[v];
+            int nt;
+            boolean ns;
+            if (v == 1) {
+                if (pt + 11 <= 21) {
+                    nt = pt + 11;
+                    ns = true;
+                } else {
+                    nt = pt + 1;
+                    ns = ps;
+                }
+            } else {
+                nt = pt + v;
+                ns = ps;
+                if (nt > 21 && ns) {
+                    nt -= 10;
+                    ns = false;
+                }
+            }
+
+            if (nt > 21) {
+                evHit += pv * (-1.0);
+                dblAcc += pv * (-2.0);
+            } else {
+                double stAfterV = computeStandEv(nt, false, dProbs);
+                dblAcc += pv * (2.0 * stAfterV);
+                evHit += pv * evalInfiniteDp(nt, ns, dProbs, memo, computed);
+            }
+        }
+
+        double evDouble = (canDouble && playerCards.size() == 2) ? dblAcc : UNAVAILABLE_EV;
+        double evSurrender = (canSurrender && playerCards.size() == 2) ? -0.50 : UNAVAILABLE_EV;
+
+        return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
+    }
+
+    private static double[] computeInfiniteDealerProbs(int dealerUp, boolean isH17, boolean dealerPeeks) {
+        double[][][] memo = new double[22][2][2];
+        boolean[][][] done = new boolean[22][2][2];
+        int initTotal = (dealerUp == 1) ? 11 : dealerUp;
+        boolean initSoft = (dealerUp == 1);
+        return infDealerRec(dealerUp, initTotal, initSoft, true, isH17, dealerPeeks, memo, done);
+    }
+
+    private static double[] infDealerRec(
+            int dealerUp,
+            int total,
+            boolean soft,
+            boolean isFirstDraw,
+            boolean isH17,
+            boolean dealerPeeks,
+            double[][][] memo,
+            boolean[][][] done
+    ) {
+        if (total > 21) {
+            double[] bust = new double[7];
+            bust[6] = 1.0;
+            return bust;
+        }
+        if (total >= 17 && !(isH17 && soft && total == 17)) {
+            double[] stand = new double[7];
+            stand[total - 17] = 1.0;
+            return stand;
+        }
+
+        int sIdx = soft ? 1 : 0;
+        int fIdx = isFirstDraw ? 1 : 0;
+        if (done[total][sIdx][fIdx]) {
+            return memo[total][sIdx][fIdx];
+        }
+
+        int forbidden = -1;
+        double norm = 1.0;
+        if (isFirstDraw && dealerPeeks) {
+            if (dealerUp == 1) {
+                forbidden = 10;
+            } else if (dealerUp == 10) {
+                forbidden = 1;
+            }
+            if (forbidden > 0) {
+                norm = 1.0 - INF_DRAW_PROB[forbidden];
+            }
+        }
+
+        double[] out = new double[7];
+        for (int v = 1; v <= 10; v++) {
+            if (v == forbidden) {
+                continue;
+            }
+            double p = INF_DRAW_PROB[v] / norm;
+            int nt;
+            boolean ns;
+            if (v == 1) {
+                if (total + 11 <= 21) {
+                    nt = total + 11;
+                    ns = true;
+                } else {
+                    nt = total + 1;
+                    ns = soft;
+                }
+            } else {
+                nt = total + v;
+                ns = soft;
+                if (nt > 21 && ns) {
+                    nt -= 10;
+                    ns = false;
+                }
+            }
+
+            if (isFirstDraw && nt == 21) {
+                // Natural BJ (hanya mungkin jika dealer tidak peek)
+                out[5] += p;
+            } else {
+                double[] sub = infDealerRec(dealerUp, nt, ns, false, isH17, dealerPeeks, memo, done);
+                for (int i = 0; i < 7; i++) {
+                    out[i] += p * sub[i];
+                }
+            }
+        }
+
+        done[total][sIdx][fIdx] = true;
+        memo[total][sIdx][fIdx] = out;
+        return out;
+    }
+
+    private static double evalInfiniteDp(
+            int total,
+            boolean soft,
+            double[] dProbs,
+            double[][] memo,
+            boolean[][] computed
+    ) {
+        if (total > 21) {
+            return -1.0;
+        }
+        int sIdx = soft ? 1 : 0;
+        if (computed[total][sIdx]) {
+            return memo[total][sIdx];
+        }
+
+        double st = computeStandEv(total, false, dProbs);
+        if (total == 21) {
+            computed[total][sIdx] = true;
+            memo[total][sIdx] = st;
+            return st;
+        }
+
+        double ht = 0.0;
+        for (int v = 1; v <= 10; v++) {
+            double pv = INF_DRAW_PROB[v];
+            int nt;
+            boolean ns;
+            if (v == 1) {
+                if (total + 11 <= 21) {
+                    nt = total + 11;
+                    ns = true;
+                } else {
+                    nt = total + 1;
+                    ns = soft;
+                }
+            } else {
+                nt = total + v;
+                ns = soft;
+                if (nt > 21 && ns) {
+                    nt -= 10;
+                    ns = false;
+                }
+            }
+            ht += pv * evalInfiniteDp(nt, ns, dProbs, memo, computed);
+        }
+
+        double best = Math.max(st, ht);
+        computed[total][sIdx] = true;
+        memo[total][sIdx] = best;
+        return best;
+    }
+
+    /**
+     * Exact Single-Deck Composition-Dependent EV Solver (opsional jika server memakai 1 dek 52 kartu murni).
      */
     public static Decision solveExactSingleDeck(
             List<Card> playerCards,
@@ -105,7 +338,6 @@ public final class BlackjackStrategy {
         int pt = hand.total();
         boolean ps = hand.soft();
 
-        // Bangun 1 dek penuh (52 kartu) lalu keluarkan seluruh kartu yang sedang terlihat di meja ronde ini
         int[] counts = new int[11];
         for (int v = 1; v <= 9; v++) {
             counts[v] = 4;
@@ -144,7 +376,6 @@ public final class BlackjackStrategy {
         double dblAcc = 0.0;
         double invRem = 1.0 / Math.max(1, remTotal);
 
-        // Evaluasi eksak 1-kartu ke depan (hapus kartu v dari dek lalu hitung ulang probabilitas dealer!)
         for (int v = 1; v <= 10; v++) {
             int c = counts[v];
             if (c <= 0) {
@@ -180,7 +411,6 @@ public final class BlackjackStrategy {
                 double stAfterV = computeStandEv(nt, false, dProbsAfterV);
                 dblAcc += pv * (2.0 * stAfterV);
 
-                // Kelanjutan multi-hit menggunakan DP optimal dengan komposisi dek setelah kartu v terambil
                 double[][] memo = new double[22][2];
                 boolean[][] computed = new boolean[22][2];
                 double bestAfterV = evalContinuationDp(nt, ns, counts, remTotal - 1, dProbsAfterV, memo, computed);
@@ -191,7 +421,17 @@ public final class BlackjackStrategy {
         }
 
         double evDouble = (canDouble && playerCards.size() == 2) ? dblAcc : UNAVAILABLE_EV;
+        return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
+    }
 
+    private static Decision buildBestDecision(
+            HandInfo hand,
+            int dealerUpValue,
+            double evStand,
+            double evHit,
+            double evDouble,
+            double evSurrender
+    ) {
         Action bestAction = Action.STAND;
         double bestEv = evStand;
 
@@ -213,10 +453,6 @@ public final class BlackjackStrategy {
         return new Decision(bestAction, reason, evStand, evHit, evDouble, evSurrender, bestEv);
     }
 
-    /**
-     * Distribusi probabilitas eksak hasil akhir dealer dari sisa 1 dek:
-     * index 0=17, 1=18, 2=19, 3=20, 4=21(non-BJ), 5=Natural BJ, 6=BUST.
-     */
     private static double[] computeDealerProbs(int dealerUp, int[] counts, int remTotal, boolean isH17, boolean dealerPeeks) {
         double[] probs = new double[7];
         int initTotal = (dealerUp == 1) ? 11 : dealerUp;
@@ -308,7 +544,6 @@ public final class BlackjackStrategy {
             return -1.0;
         }
         if (playerNaturalBj) {
-            // Natural BJ menang +1.5x (payout 2.5x) kecuali push lawan dealer natural BJ
             return (1.0 - dProbs[5]) * 1.5;
         }
         double ev = dProbs[6] - dProbs[5];

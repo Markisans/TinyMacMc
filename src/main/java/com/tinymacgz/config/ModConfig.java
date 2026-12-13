@@ -149,6 +149,8 @@ public class ModConfig {
     public int bjRoundDelayMaxMs = 1400;
     // Aturan dealer Soft 17: "AUTO", "S17", "H17"
     public String bjDealerRule = "AUTO";
+    // Model dek server: "INFINITE" (acak per kartu / duplikat mungkin muncul) atau "SINGLE" (1 dek 52 kartu murni)
+    public String bjDeckModel = "INFINITE";
     // Aturan dealer peek Natural BJ: "AUTO", "PEEK", "NO_PEEK"
     public String bjDealerPeekRule = "AUTO";
     public boolean bjShowOverlayWhenManual = true;
@@ -336,6 +338,9 @@ public class ModConfig {
         if (bjRoundDelayMaxMs > 8000) bjRoundDelayMaxMs = 8000;
         if (!"AUTO".equals(bjDealerRule) && !"S17".equals(bjDealerRule) && !"H17".equals(bjDealerRule)) {
             bjDealerRule = "AUTO";
+        }
+        if (!"INFINITE".equals(bjDeckModel) && !"SINGLE".equals(bjDeckModel)) {
+            bjDeckModel = "INFINITE";
         }
         if (!"AUTO".equals(bjDealerPeekRule) && !"PEEK".equals(bjDealerPeekRule) && !"NO_PEEK".equals(bjDealerPeekRule)) {
             bjDealerPeekRule = "AUTO";

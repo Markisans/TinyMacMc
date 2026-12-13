@@ -30,7 +30,7 @@ public class BlackjackConfigScreen extends Screen {
     private int feedbackColor = 0xFF55FF77;
 
     public BlackjackConfigScreen(Screen parent) {
-        super(Component.literal("TinyMacGz — BJ Mode (1-Deck EV Solver)"));
+        super(Component.literal("TinyMacGz — BJ Mode (Exact EV Solver)"));
         this.parent = parent;
     }
 
@@ -69,8 +69,22 @@ public class BlackjackConfigScreen extends Screen {
         // Kotak penjelasan risiko digambar di extractRenderState pada y = panelTop + 49 .. 113
         ly = panelTop + 117;
 
+        int thirdL = (leftW - 6) / 3;
+        int midW = leftW - thirdL * 2 - 6;
         this.addRenderableWidget(Button.builder(
-                Component.literal("Dealer: " + cfg.bjDealerRule),
+                Component.literal("Dek: " + ("SINGLE".equals(cfg.bjDeckModel) ? "1D" : "∞")),
+                b -> {
+                    saveFields();
+                    cfg.bjDeckModel = "SINGLE".equals(cfg.bjDeckModel) ? "INFINITE" : "SINGLE";
+                    ModConfig.save();
+                    feedbackText = "Model Dek: " + ("SINGLE".equals(cfg.bjDeckModel) ? "1-Deck (tanpa duplikat)" : "∞-Deck (acak per kartu)");
+                    feedbackColor = 0xFF66EEFF;
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX, ly, thirdL, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Dlr:" + cfg.bjDealerRule),
                 b -> {
                     saveFields();
                     cfg.bjDealerRule = nextDealerRule(cfg.bjDealerRule);
@@ -79,10 +93,10 @@ public class BlackjackConfigScreen extends Screen {
                     feedbackColor = 0xFF66EEFF;
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX, ly, halfL, 18).build());
+        ).bounds(leftX + thirdL + 3, ly, midW, 18).build());
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Peek: " + formatPeekRule(cfg.bjDealerPeekRule)),
+                Component.literal("Pk:" + formatPeekShort(cfg.bjDealerPeekRule)),
                 b -> {
                     saveFields();
                     cfg.bjDealerPeekRule = nextPeekRule(cfg.bjDealerPeekRule);
@@ -91,7 +105,7 @@ public class BlackjackConfigScreen extends Screen {
                     feedbackColor = 0xFF66EEFF;
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX + halfL + 4, ly, halfL, 18).build());
+        ).bounds(leftX + thirdL + 3 + midW + 3, ly, thirdL, 18).build());
 
         ly += 21;
 
@@ -257,7 +271,7 @@ public class BlackjackConfigScreen extends Screen {
         int bottomLimit = panelTop + panelHeight - 30;
         boolean isChip = BlackjackManager.isGuiChipPreset(cfg.bjBaseBet);
         if (panelTop + 197 <= bottomLimit) {
-            graphics.text(this.font, Component.literal("Exact 1-Deck EV Solver (acak tiap ronde)."), leftX, panelTop + 189, 0xFF88CCAA);
+            graphics.text(this.font, Component.literal("SINGLE".equals(cfg.bjDeckModel) ? "Exact 1-Deck EV Solver (52 kartu unik)." : "Exact ∞-Deck EV Solver (acak per kartu)."), leftX, panelTop + 189, 0xFF88CCAA);
         }
         if (panelTop + 208 <= bottomLimit) {
             graphics.text(this.font, Component.literal(isChip
@@ -335,6 +349,12 @@ public class BlackjackConfigScreen extends Screen {
     private String formatPeekRule(String rule) {
         if ("PEEK".equals(rule)) return "Peek";
         if ("NO_PEEK".equals(rule)) return "No-Peek";
+        return "AUTO";
+    }
+
+    private String formatPeekShort(String rule) {
+        if ("PEEK".equals(rule)) return "ON";
+        if ("NO_PEEK".equals(rule)) return "OFF";
         return "AUTO";
     }
 
