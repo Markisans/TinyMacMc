@@ -2,6 +2,7 @@ package com.tinymacgz.blackjack;
 
 import com.tinymacgz.config.ModConfig;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.core.component.DataComponents;
@@ -144,9 +145,10 @@ public class BlackjackManager {
     private long currentRoundBaseBet = 100L;
     private double balanceBeforeRound = -1.0;
 
-    // Auto-deteksi aturan meja server
+    // Auto-deteksi aturan meja server & Profil Self-Learning persisten per-server
     private boolean autoDetectedH17 = false;
     private boolean autoDetectedNoPeek = false;
+    private BlackjackProfile activeProfile = null;
 
     // Taruhan & streak
     private long nextPlannedBet = 100L;
@@ -186,6 +188,52 @@ public class BlackjackManager {
         return false;
     }
 
+    public static String resolveCurrentServerKey(Minecraft mc) {
+        if (mc != null) {
+            ServerData sd = mc.getCurrentServer();
+            if (sd != null && sd.ip != null && !sd.ip.isBlank()) {
+                return BlackjackProfile.sanitizeServerKey(sd.ip);
+            }
+        }
+        return "singleplayer";
+    }
+
+    public BlackjackProfile ensureProfileLoaded(Minecraft mc) {
+        String key = resolveCurrentServerKey(mc);
+        if (activeProfile == null || !key.equals(activeProfile.serverKey)) {
+            activeProfile = BlackjackProfile.loadOrCreate(key);
+        }
+        return activeProfile;
+    }
+
+    public BlackjackProfile getActiveProfile() {
+        return activeProfile;
+    }
+
+    public int reimportLogIntoActiveProfile(Minecraft mc) {
+        BlackjackProfile prof = ensureProfileLoaded(mc);
+        prof.resetAllData();
+        ModConfig cfg = ModConfig.get();
+        boolean includeLegacy = (cfg.bjLegacyLogClaimedBy == null || cfg.bjLegacyLogClaimedBy.isBlank())
+                || prof.serverKey.equals(cfg.bjLegacyLogClaimedBy);
+        int count = prof.importFromLogFile(ModConfig.getConfigDir().resolve("blackjack.log"), includeLegacy);
+        if (count > 0 && (cfg.bjLegacyLogClaimedBy == null || cfg.bjLegacyLogClaimedBy.isBlank())) {
+            cfg.bjLegacyLogClaimedBy = prof.serverKey;
+            ModConfig.save();
+        }
+        prof.save();
+        this.lastSolvedFingerprint = "";
+        return count;
+    }
+
+    public void resetActiveServerProfile(Minecraft mc) {
+        BlackjackProfile prof = ensureProfileLoaded(mc);
+        prof.resetAllData();
+        this.autoDetectedH17 = false;
+        this.autoDetectedNoPeek = false;
+        this.lastSolvedFingerprint = "";
+    }
+
     // ==================== PUBLIC CONTROLS ====================
     public void startAutoSession(Minecraft mc) {
         if (mc == null || mc.player == null || mc.player.connection == null) {
@@ -202,6 +250,7 @@ public class BlackjackManager {
         this.switchingBetInGui = false;
         this.chipClickedAwaitingTable = false;
         this.sessionOpen = false;
+        this.activeProfile = null;
         this.ignoredClosingScreen = null;
         this.lastClickedPlayCardsSig = "";
         this.lastPlayClickMs = 0L;
@@ -211,12 +260,14 @@ public class BlackjackManager {
         this.awaitingNewRound = false;
         this.lastFinishedCardsSig = "";
 
+        BlackjackProfile prof = ensureProfileLoaded(mc);
         sendBlackjackCommand(mc, this.pendingBetToSend);
         this.state = BotState.WAITING_GUI_OPEN;
         this.guiWaitStartMs = System.currentTimeMillis();
         this.statusText = "Menunggu meja ($" + formatMoney(this.pendingBetToSend) + ")...";
-        appendLog("=== BJ SESSION START [" + cfg.bjDeckModel + "-EV] | mode=" + cfg.bjBetMode
-                + " base=$" + cfg.bjBaseBet + " max=$" + cfg.bjMaxBet
+        appendLog("=== BJ SESSION START [" + cfg.bjDeckModel + "-EV] | server=" + prof.serverKey
+                + " ai=" + (cfg.bjAdaptiveLearning ? "ON(" + prof.totalRounds + "R)" : "OFF")
+                + " mode=" + cfg.bjBetMode + " base=$" + cfg.bjBaseBet + " max=$" + cfg.bjMaxBet
                 + " dealer=" + cfg.bjDealerRule + " peek=" + cfg.bjDealerPeekRule + " ===", true);
         showToast("✦ BJ Mode dimulai (/blackjack " + this.pendingBetToSend + ") — menunggu GUI...", 0xFF55FF88, 5000L);
     }
@@ -362,6 +413,7 @@ public class BlackjackManager {
         // 1. Cek apakah layar MEJA BLACKJACK (54 slot) sedang terbuka
         AbstractContainerScreen<?> bjScreen = getActiveBlackjackScreen(mc.screen);
         if (bjScreen != null) {
+            ensureProfileLoaded(mc);
             if (!sessionOpen) {
                 onBlackjackTableOpened(cfg);
             } else if (state == BotState.IN_CHIP_MENU) {
@@ -621,9 +673,10 @@ public class BlackjackManager {
                     boolean canSurrender = snap.slotSurrender() >= 0 && snap.playerCards().size() == 2;
                     boolean isH17 = resolveEffectiveH17(cfg);
                     boolean dealerPeeks = resolveEffectiveDealerPeeks(cfg);
-                    boolean infDeck = !"SINGLE".equals(cfg.bjDeckModel);
-                    this.latestDecision = BlackjackStrategy.solve(
-                            snap.playerCards(), dealerUp, canDouble, canSurrender, isH17, dealerPeeks, infDeck
+                    boolean infDeck = resolveEffectiveInfiniteDeck(cfg);
+                    this.latestDecision = BlackjackStrategy.solveAdaptive(
+                            snap.playerCards(), dealerUp, canDouble, canSurrender,
+                            isH17, dealerPeeks, infDeck, activeProfile, cfg.bjAdaptiveLearning
                     );
                 } else {
                     this.latestDecision = null;
@@ -928,6 +981,12 @@ public class BlackjackManager {
             this.lastKnownBalance = Math.max(0.0, balanceBeforeRound + baseBet + deltaProfit);
         } else if (lastKnownBalance >= 0.0) {
             this.lastKnownBalance = Math.max(0.0, lastKnownBalance + deltaProfit);
+        }
+
+        // Perbarui profil belajar per-server secara real-time (jalan di latar belakang untuk Auto & Manual!)
+        if (activeProfile != null && snap.playerCards().size() >= 2 && snap.dealerCards().size() >= 2) {
+            activeProfile.recordRound(snap.playerCards(), snap.dealerCards(), surrenderedThisRound, playerTookActionThisRound);
+            activeProfile.save();
         }
 
         this.nextPlannedBet = computeNextBet(cfg, baseBet, outcome);
@@ -1335,16 +1394,24 @@ public class BlackjackManager {
         return latestDecision;
     }
 
+    public boolean resolveEffectiveInfiniteDeck(ModConfig cfg) {
+        if ("SINGLE".equals(cfg.bjDeckModel)) return false;
+        if ("INFINITE".equals(cfg.bjDeckModel)) return true;
+        return activeProfile == null || activeProfile.inferredInfiniteDeck();
+    }
+
     public boolean resolveEffectiveH17(ModConfig cfg) {
         if ("H17".equals(cfg.bjDealerRule)) return true;
         if ("S17".equals(cfg.bjDealerRule)) return false;
-        return autoDetectedH17;
+        if (autoDetectedH17) return true;
+        return activeProfile != null && activeProfile.inferredH17();
     }
 
     public boolean resolveEffectiveDealerPeeks(ModConfig cfg) {
         if ("PEEK".equals(cfg.bjDealerPeekRule)) return true;
         if ("NO_PEEK".equals(cfg.bjDealerPeekRule)) return false;
-        return !autoDetectedNoPeek;
+        if (autoDetectedNoPeek) return false;
+        return activeProfile == null || activeProfile.inferredDealerPeeks();
     }
 
     public int getRoundsPlayed() {

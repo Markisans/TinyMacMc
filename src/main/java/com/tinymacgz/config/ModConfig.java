@@ -149,10 +149,14 @@ public class ModConfig {
     public int bjRoundDelayMaxMs = 1400;
     // Aturan dealer Soft 17: "AUTO", "S17", "H17"
     public String bjDealerRule = "AUTO";
-    // Model dek server: "INFINITE" (acak per kartu / duplikat mungkin muncul) atau "SINGLE" (1 dek 52 kartu murni)
-    public String bjDeckModel = "INFINITE";
+    // Model dek server: "AUTO" (belajar otomatis per server), "INFINITE", atau "SINGLE"
+    public String bjDeckModel = "AUTO";
     // Aturan dealer peek Natural BJ: "AUTO", "PEEK", "NO_PEEK"
     public String bjDealerPeekRule = "AUTO";
+    // Pembelajaran Bayesian per-server otomatis di latar belakang (default ON)
+    public boolean bjAdaptiveLearning = true;
+    // Server pertama yang mengimpor log lama (tanpa tag server=) agar tidak mencampur profil server lain
+    public String bjLegacyLogClaimedBy = "";
     public boolean bjShowOverlayWhenManual = true;
 
     public static ModConfig get() {
@@ -339,11 +343,14 @@ public class ModConfig {
         if (!"AUTO".equals(bjDealerRule) && !"S17".equals(bjDealerRule) && !"H17".equals(bjDealerRule)) {
             bjDealerRule = "AUTO";
         }
-        if (!"INFINITE".equals(bjDeckModel) && !"SINGLE".equals(bjDeckModel)) {
-            bjDeckModel = "INFINITE";
+        if (!"AUTO".equals(bjDeckModel) && !"INFINITE".equals(bjDeckModel) && !"SINGLE".equals(bjDeckModel)) {
+            bjDeckModel = "AUTO";
         }
         if (!"AUTO".equals(bjDealerPeekRule) && !"PEEK".equals(bjDealerPeekRule) && !"NO_PEEK".equals(bjDealerPeekRule)) {
             bjDealerPeekRule = "AUTO";
+        }
+        if (bjLegacyLogClaimedBy == null) {
+            bjLegacyLogClaimedBy = "";
         }
     }
 

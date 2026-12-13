@@ -1,6 +1,7 @@
 package com.tinymacgz.gui;
 
 import com.tinymacgz.blackjack.BlackjackManager;
+import com.tinymacgz.blackjack.BlackjackProfile;
 import com.tinymacgz.config.ModConfig;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
@@ -30,7 +31,7 @@ public class BlackjackConfigScreen extends Screen {
     private int feedbackColor = 0xFF55FF77;
 
     public BlackjackConfigScreen(Screen parent) {
-        super(Component.literal("TinyMacGz — BJ Mode (Exact EV Solver)"));
+        super(Component.literal("TinyMacGz — BJ Mode (Adaptive AI EV)"));
         this.parent = parent;
     }
 
@@ -38,20 +39,25 @@ public class BlackjackConfigScreen extends Screen {
     protected void init() {
         ModConfig cfg = ModConfig.get();
         boolean inWorld = this.minecraft != null && this.minecraft.player != null;
+        if (inWorld) {
+            BlackjackManager.getInstance().ensureProfileLoaded(this.minecraft);
+        }
 
-        this.panelWidth = Math.min(456, this.width - 16);
-        this.panelHeight = Math.min(272, this.height - 12);
+        this.panelWidth = Math.min(458, this.width - 14);
+        this.panelHeight = Math.min(282, this.height - 10);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
         int leftX = panelLeft + 10;
-        int leftW = 204;
+        int leftW = 206;
         int rightX = leftX + leftW + 14;
         int rightW = panelLeft + panelWidth - rightX - 10;
-        int bottomY = panelTop + panelHeight - 26;
+        int bottomY = panelTop + panelHeight - 25;
 
-        // ================= KOLOM KIRI: MODE TARUHAN, PENJELASAN RISIKO & MULAI =================
-        int ly = panelTop + 26;
+        // ================= KOLOM KIRI: MODE TARUHAN, AI BELAJAR & MULAI =================
+        int ly = panelTop + 25;
+        int thirdL = (leftW - 6) / 3;
+        int midW = leftW - thirdL * 2 - 6;
         int halfL = (leftW - 4) / 2;
 
         this.addRenderableWidget(Button.builder(
@@ -66,18 +72,16 @@ public class BlackjackConfigScreen extends Screen {
                 }
         ).bounds(leftX, ly, leftW, 19).build());
 
-        // Kotak penjelasan risiko digambar di extractRenderState pada y = panelTop + 49 .. 113
-        ly = panelTop + 117;
+        // Kotak penjelasan risiko digambar pada panelTop + 47 .. 109
+        ly = panelTop + 113;
 
-        int thirdL = (leftW - 6) / 3;
-        int midW = leftW - thirdL * 2 - 6;
         this.addRenderableWidget(Button.builder(
-                Component.literal("Dek: " + ("SINGLE".equals(cfg.bjDeckModel) ? "1D" : "∞")),
+                Component.literal("Dek:" + formatDeckShort(cfg.bjDeckModel)),
                 b -> {
                     saveFields();
-                    cfg.bjDeckModel = "SINGLE".equals(cfg.bjDeckModel) ? "INFINITE" : "SINGLE";
+                    cfg.bjDeckModel = nextDeckModel(cfg.bjDeckModel);
                     ModConfig.save();
-                    feedbackText = "Model Dek: " + ("SINGLE".equals(cfg.bjDeckModel) ? "1-Deck (tanpa duplikat)" : "∞-Deck (acak per kartu)");
+                    feedbackText = "Model Dek: " + cfg.bjDeckModel;
                     feedbackColor = 0xFF66EEFF;
                     this.rebuildWidgets();
                 }
@@ -101,7 +105,7 @@ public class BlackjackConfigScreen extends Screen {
                     saveFields();
                     cfg.bjDealerPeekRule = nextPeekRule(cfg.bjDealerPeekRule);
                     ModConfig.save();
-                    feedbackText = "Aturan Dealer Peek: " + formatPeekRule(cfg.bjDealerPeekRule);
+                    feedbackText = "Aturan Peek: " + formatPeekRule(cfg.bjDealerPeekRule);
                     feedbackColor = 0xFF66EEFF;
                     this.rebuildWidgets();
                 }
@@ -110,7 +114,21 @@ public class BlackjackConfigScreen extends Screen {
         ly += 21;
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Chip Cepat: $" + formatChipShort(cfg.bjBaseBet)),
+                Component.literal("AI:" + (cfg.bjAdaptiveLearning ? "ON" : "OFF")),
+                b -> {
+                    saveFields();
+                    cfg.bjAdaptiveLearning = !cfg.bjAdaptiveLearning;
+                    ModConfig.save();
+                    feedbackText = cfg.bjAdaptiveLearning
+                            ? "AI Adaptif aktif (belajar log + live)."
+                            : "AI Adaptif mati (mode teori murni).";
+                    feedbackColor = cfg.bjAdaptiveLearning ? 0xFF55FF77 : 0xFFFFCC44;
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX, ly, thirdL, 18).build());
+
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Chip:$" + formatChipShort(cfg.bjBaseBet)),
                 b -> {
                     saveFields();
                     cfg.bjBaseBet = nextGuiChip(cfg.bjBaseBet);
@@ -118,23 +136,53 @@ public class BlackjackConfigScreen extends Screen {
                         cfg.bjMaxBet = cfg.bjBaseBet;
                     }
                     ModConfig.save();
-                    feedbackText = "Bet Dasar -> Chip GUI $" + BlackjackManager.formatMoney(cfg.bjBaseBet);
+                    feedbackText = "Bet Dasar -> Chip $" + BlackjackManager.formatMoney(cfg.bjBaseBet);
                     feedbackColor = 0xFF55FF77;
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX, ly, halfL, 18).build());
+        ).bounds(leftX + thirdL + 3, ly, midW, 18).build());
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Panel: " + (cfg.bjShowOverlayWhenManual ? "Selalu" : "Auto")),
+                Component.literal("Pnl:" + (cfg.bjShowOverlayWhenManual ? "All" : "Auto")),
                 b -> {
                     saveFields();
                     cfg.bjShowOverlayWhenManual = !cfg.bjShowOverlayWhenManual;
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftX + halfL + 4, ly, halfL, 18).build());
+        ).bounds(leftX + thirdL + 3 + midW + 3, ly, thirdL, 18).build());
 
-        ly += 23;
+        ly += 21;
+
+        Button importLogBtn = Button.builder(
+                Component.literal("Impor Log"),
+                b -> {
+                    saveFields();
+                    int imported = BlackjackManager.getInstance().reimportLogIntoActiveProfile(this.minecraft);
+                    feedbackText = imported > 0
+                            ? ("Impor sukses: " + imported + " ronde dipelajari!")
+                            : "Tidak ada data baru di blackjack.log.";
+                    feedbackColor = imported > 0 ? 0xFF55FF77 : 0xFFFFCC44;
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX, ly, halfL, 17).build();
+        importLogBtn.active = inWorld;
+        this.addRenderableWidget(importLogBtn);
+
+        Button resetAiBtn = Button.builder(
+                Component.literal("Reset Profil AI"),
+                b -> {
+                    saveFields();
+                    BlackjackManager.getInstance().resetActiveServerProfile(this.minecraft);
+                    feedbackText = "Profil AI server ini direset ke 0.";
+                    feedbackColor = 0xFFFFAA44;
+                    this.rebuildWidgets();
+                }
+        ).bounds(leftX + halfL + 4, ly, halfL, 17).build();
+        resetAiBtn.active = inWorld;
+        this.addRenderableWidget(resetAiBtn);
+
+        ly += 21;
 
         boolean bjActive = BlackjackManager.getInstance().isSessionActive();
         Button startStopBtn = Button.builder(
@@ -151,7 +199,7 @@ public class BlackjackConfigScreen extends Screen {
                         BlackjackManager.getInstance().startAutoSession(this.minecraft);
                     }
                 }
-        ).bounds(leftX, ly, leftW, 21).build();
+        ).bounds(leftX, ly, leftW, 20).build();
         startStopBtn.active = inWorld || bjActive;
         this.addRenderableWidget(startStopBtn);
 
@@ -238,8 +286,9 @@ public class BlackjackConfigScreen extends Screen {
     @Override
     public void extractRenderState(GuiGraphicsExtractor graphics, int mouseX, int mouseY, float delta) {
         ModConfig cfg = ModConfig.get();
+        BlackjackManager mgr = BlackjackManager.getInstance();
         int leftX = panelLeft + 10;
-        int leftW = 204;
+        int leftW = 206;
         int dividerX = leftX + leftW + 7;
         int rightX = leftX + leftW + 14;
         int rightW = panelLeft + panelWidth - rightX - 10;
@@ -255,34 +304,49 @@ public class BlackjackConfigScreen extends Screen {
         graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
 
         // Kotak Penjelasan Mode Taruhan & Tingkat Risiko
-        int boxTop = panelTop + 49;
-        int boxBot = panelTop + 113;
+        int boxTop = panelTop + 47;
+        int boxBot = panelTop + 109;
         graphics.fill(leftX, boxTop, leftX + leftW, boxBot, 0xCC0E121D);
         graphics.fill(leftX, boxTop, leftX + 3, boxBot, riskAccentColor(cfg.bjBetMode));
 
         String[] desc = getBetModeDescription(cfg.bjBetMode);
-        graphics.text(this.font, Component.literal(desc[0]), leftX + 7, boxTop + 5, riskAccentColor(cfg.bjBetMode));
-        graphics.text(this.font, Component.literal(desc[1]), leftX + 7, boxTop + 18, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal(desc[2]), leftX + 7, boxTop + 29, 0xFFBBBBCC);
-        graphics.text(this.font, Component.literal(desc[3]), leftX + 7, boxTop + 40, 0xFFBBBBCC);
-        graphics.text(this.font, Component.literal(desc[4]), leftX + 7, boxTop + 51, 0xFF88AABB);
+        graphics.text(this.font, Component.literal(desc[0]), leftX + 7, boxTop + 4, riskAccentColor(cfg.bjBetMode));
+        graphics.text(this.font, Component.literal(desc[1]), leftX + 7, boxTop + 16, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal(desc[2]), leftX + 7, boxTop + 27, 0xFFBBBBCC);
+        graphics.text(this.font, Component.literal(desc[3]), leftX + 7, boxTop + 38, 0xFFBBBBCC);
+        graphics.text(this.font, Component.literal(desc[4]), leftX + 7, boxTop + 49, 0xFF88AABB);
 
-        // Info ringkas di bawah tombol Mulai (aman dari overlap di GUI Scale besar)
-        int bottomLimit = panelTop + panelHeight - 30;
-        boolean isChip = BlackjackManager.isGuiChipPreset(cfg.bjBaseBet);
-        if (panelTop + 197 <= bottomLimit) {
-            graphics.text(this.font, Component.literal("SINGLE".equals(cfg.bjDeckModel) ? "Exact 1-Deck EV Solver (52 kartu unik)." : "Exact ∞-Deck EV Solver (acak per kartu)."), leftX, panelTop + 189, 0xFF88CCAA);
-        }
-        if (panelTop + 208 <= bottomLimit) {
-            graphics.text(this.font, Component.literal(isChip
-                    ? "Bet cocok Chip GUI -> reset instan 0 cmd!"
-                    : "Tip: Chip $100/500/1k/5k/25k/100k instan."), leftX, panelTop + 200, isChip ? 0xFF55FF88 : 0xFFFFCC66);
-        }
-        if (panelTop + 219 <= bottomLimit) {
-            graphics.text(this.font, Component.literal("Auto-detect GUI (aman ping/animasi 5s)."), leftX, panelTop + 211, 0xFF99AABB);
-        }
-        if (panelTop + 230 <= bottomLimit) {
-            graphics.text(this.font, Component.literal("Statistik sesi reset otomatis tiap buka."), leftX, panelTop + 222, 0xFF8899AA);
+        // Kotak Status Profil AI Per-Server di bawah tombol Mulai
+        int infoTop = panelTop + 200;
+        int bottomLimit = panelTop + panelHeight - 28;
+        if (infoTop + 34 <= bottomLimit) {
+            BlackjackProfile prof = mgr.getActiveProfile();
+            boolean isH17 = mgr.resolveEffectiveH17(cfg);
+            boolean peeks = mgr.resolveEffectiveDealerPeeks(cfg);
+            boolean infDeck = mgr.resolveEffectiveInfiniteDeck(cfg);
+            int infoBot = Math.min(bottomLimit, infoTop + 50);
+            graphics.fill(leftX, infoTop, leftX + leftW, infoBot, 0xCC0E1420);
+            int aiCol = (prof != null) ? prof.getStatusBadgeColor(cfg.bjAdaptiveLearning, isH17, peeks) : 0xFF66EEFF;
+            graphics.fill(leftX, infoTop, leftX + 3, infoBot, aiCol);
+
+            String srvName = (prof != null) ? prof.serverKey : "offline";
+            if (srvName.length() > 22) srvName = srvName.substring(0, 20) + "..";
+            graphics.text(this.font, Component.literal("Profil: " + srvName), leftX + 7, infoTop + 4, 0xFF99EEFF);
+
+            String aiLine = (prof != null)
+                    ? prof.getStatusBadgeText(cfg.bjAdaptiveLearning, isH17, peeks)
+                    : "Masuk server utk muat profil AI";
+            graphics.text(this.font, Component.literal(aiLine), leftX + 7, infoTop + 15, aiCol);
+
+            String rulesLine = "Deteksi: " + (infDeck ? "∞-Deck" : "1-Deck")
+                    + " | " + (isH17 ? "H17" : "S17")
+                    + " | " + (peeks ? "Peek" : "NoPk");
+            if (infoTop + 34 <= infoBot) {
+                graphics.text(this.font, Component.literal(rulesLine), leftX + 7, infoTop + 26, 0xFFBBBBCC);
+            }
+            if (infoTop + 45 <= infoBot) {
+                graphics.text(this.font, Component.literal("Belajar otomatis: Log + Live per server."), leftX + 7, infoTop + 37, 0xFF8899AA);
+            }
         }
 
         // Label kolom kanan
@@ -306,12 +370,18 @@ public class BlackjackConfigScreen extends Screen {
         graphics.text(this.font, Component.literal("Delay Ronde Min:"), rightX, ry, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Max (ms):"), col2X, ry, 0xFFDDDDDD);
 
-        int feedbackY = panelTop + panelHeight - 41;
+        int feedbackY = panelTop + panelHeight - 40;
         if (panelTop + 196 <= feedbackY - 2) {
             graphics.text(this.font, Component.literal("Isi 0/kosong pada batas = nonaktif."), rightX, panelTop + 188, 0xFF8899AA);
         }
         if (panelTop + 207 <= feedbackY - 2) {
             graphics.text(this.font, Component.literal("Batas taruhan server: $100 - $1.000.000."), rightX, panelTop + 199, 0xFF8899AA);
+        }
+        if (panelTop + 218 <= feedbackY - 2) {
+            boolean isChip = BlackjackManager.isGuiChipPreset(cfg.bjBaseBet);
+            graphics.text(this.font, Component.literal(isChip
+                    ? "Chip GUI cocok -> reset bet instan!"
+                    : "Tip: Chip $100/500/1k/5k/25k/100k."), rightX, panelTop + 210, isChip ? 0xFF55FF88 : 0xFFFFCC66);
         }
 
         if (!feedbackText.isEmpty()) {
@@ -335,6 +405,18 @@ public class BlackjackConfigScreen extends Screen {
             case "MARTINGALE" -> "PAROLI";
             default -> "FLAT";
         };
+    }
+
+    private String formatDeckShort(String model) {
+        if ("SINGLE".equals(model)) return "1D";
+        if ("INFINITE".equals(model)) return "∞";
+        return "AUTO";
+    }
+
+    private String nextDeckModel(String model) {
+        if ("AUTO".equals(model)) return "INFINITE";
+        if ("INFINITE".equals(model)) return "SINGLE";
+        return "AUTO";
     }
 
     private String nextDealerRule(String rule) {
@@ -416,7 +498,7 @@ public class BlackjackConfigScreen extends Screen {
                 "Taruhan selalu tetap tiap ronde.",
                 "Langsung klik MAIN LAGI tanpa delay 5s.",
                 "Fluktuasi saldo paling kecil & konsisten.",
-                "Cocok untuk sesi panjang + EV eksak."
+                "Cocok untuk sesi panjang + AI Adaptif."
         };
     }
 

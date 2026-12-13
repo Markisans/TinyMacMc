@@ -106,10 +106,265 @@ public final class BlackjackStrategy {
             boolean dealerPeeks,
             boolean infiniteDeck
     ) {
+        return solveAdaptive(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks, infiniteDeck, null, false);
+    }
+
+    /**
+     * Entry point utama v1.8.0: memadukan teori EV eksak (∞-Deck / 1-Deck) dengan profil belajar Bayesian per-server.
+     */
+    public static Decision solveAdaptive(
+            List<Card> playerCards,
+            int dealerUpValue,
+            boolean canDouble,
+            boolean canSurrender,
+            boolean isH17,
+            boolean dealerPeeks,
+            boolean infiniteDeck,
+            BlackjackProfile profile,
+            boolean adaptiveEnabled
+    ) {
+        boolean useAdaptive = adaptiveEnabled && profile != null && profile.hasEnoughDataForAdaptation();
         if (infiniteDeck) {
+            if (useAdaptive) {
+                return solveAdaptiveInfiniteDeck(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks, profile);
+            }
             return solveExactInfiniteDeck(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks);
         }
+        if (useAdaptive) {
+            return solveAdaptiveSingleDeck(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks, profile);
+        }
         return solveExactSingleDeck(playerCards, dealerUpValue, canDouble, canSurrender, isH17, dealerPeeks);
+    }
+
+    /**
+     * Adaptive Infinite-Deck EV Solver: menggunakan distribusi hasil dealer (Hierarchical Empirical Bayes)
+     * & distribusi kartu hit pemain yang dipelajari dari riwayat log + permainan live di server aktif.
+     */
+    public static Decision solveAdaptiveInfiniteDeck(
+            List<Card> playerCards,
+            int dealerUpValue,
+            boolean canDouble,
+            boolean canSurrender,
+            boolean isH17,
+            boolean dealerPeeks,
+            BlackjackProfile profile
+    ) {
+        HandInfo hand = evaluateHand(playerCards);
+        int pt = hand.total();
+        boolean ps = hand.soft();
+        int du = (dealerUpValue == 11) ? 1 : Math.max(1, Math.min(10, dealerUpValue));
+
+        double[] fairProbs = computeInfiniteDealerProbs(du, isH17, dealerPeeks);
+        double[] dProbs = profile.computeAdaptiveDealerProbs(du, fairProbs, isH17, dealerPeeks);
+        double[] drawProbs = profile.computeAdaptivePlayerDrawProbs();
+
+        double evStand = computeStandEv(pt, hand.naturalBlackjack(), dProbs);
+        if (pt >= 21) {
+            return new Decision(
+                    Action.STAND,
+                    hand.describe() + " (EV " + formatEvPct(evStand) + ")",
+                    evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, UNAVAILABLE_EV, evStand
+            );
+        }
+
+        double[][] memo = new double[22][2];
+        boolean[][] computed = new boolean[22][2];
+
+        double evHit = 0.0;
+        double dblAcc = 0.0;
+        for (int v = 1; v <= 10; v++) {
+            double pv = drawProbs[v];
+            int nt;
+            boolean ns;
+            if (v == 1) {
+                if (pt + 11 <= 21) {
+                    nt = pt + 11;
+                    ns = true;
+                } else {
+                    nt = pt + 1;
+                    ns = ps;
+                }
+            } else {
+                nt = pt + v;
+                ns = ps;
+                if (nt > 21 && ns) {
+                    nt -= 10;
+                    ns = false;
+                }
+            }
+
+            if (nt > 21) {
+                evHit += pv * (-1.0);
+                dblAcc += pv * (-2.0);
+            } else {
+                double stAfterV = computeStandEv(nt, false, dProbs);
+                dblAcc += pv * (2.0 * stAfterV);
+                evHit += pv * evalWeightedDp(nt, ns, dProbs, drawProbs, memo, computed);
+            }
+        }
+
+        double evDouble = (canDouble && playerCards.size() == 2) ? dblAcc : UNAVAILABLE_EV;
+        double evSurrender = (canSurrender && playerCards.size() == 2) ? -0.50 : UNAVAILABLE_EV;
+        return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
+    }
+
+    /**
+     * Adaptive Single-Deck EV Solver: menjaga efek card-removal 1 dek + koreksi Bayesian terhadap bias dealer.
+     */
+    public static Decision solveAdaptiveSingleDeck(
+            List<Card> playerCards,
+            int dealerUpValue,
+            boolean canDouble,
+            boolean canSurrender,
+            boolean isH17,
+            boolean dealerPeeks,
+            BlackjackProfile profile
+    ) {
+        HandInfo hand = evaluateHand(playerCards);
+        int pt = hand.total();
+        boolean ps = hand.soft();
+
+        int[] counts = new int[11];
+        for (int v = 1; v <= 9; v++) {
+            counts[v] = 4;
+        }
+        counts[10] = 16;
+
+        for (Card c : playerCards) {
+            int idx = c.deckIndex();
+            if (counts[idx] > 0) {
+                counts[idx]--;
+            }
+        }
+        int du = (dealerUpValue == 11) ? 1 : Math.max(1, Math.min(10, dealerUpValue));
+        if (counts[du] > 0) {
+            counts[du]--;
+        }
+
+        int remTotal = 0;
+        for (int v = 1; v <= 10; v++) {
+            remTotal += counts[v];
+        }
+
+        double[] baseFairProbs = computeDealerProbs(du, counts, remTotal, isH17, dealerPeeks);
+        double[] baseAdaptiveProbs = profile.computeAdaptiveDealerProbs(du, baseFairProbs, isH17, dealerPeeks);
+        double evStand = computeStandEv(pt, hand.naturalBlackjack(), baseAdaptiveProbs);
+
+        if (pt >= 21) {
+            return new Decision(
+                    Action.STAND,
+                    hand.describe() + " (EV " + formatEvPct(evStand) + ")",
+                    evStand, UNAVAILABLE_EV, UNAVAILABLE_EV, UNAVAILABLE_EV, evStand
+            );
+        }
+
+        double evSurrender = (canSurrender && playerCards.size() == 2) ? -0.50 : UNAVAILABLE_EV;
+        double evHit = 0.0;
+        double dblAcc = 0.0;
+        double invRem = 1.0 / Math.max(1, remTotal);
+
+        for (int v = 1; v <= 10; v++) {
+            int c = counts[v];
+            if (c <= 0) {
+                continue;
+            }
+            double pv = c * invRem;
+            counts[v] = c - 1;
+
+            int nt;
+            boolean ns;
+            if (v == 1) {
+                if (pt + 11 <= 21) {
+                    nt = pt + 11;
+                    ns = true;
+                } else {
+                    nt = pt + 1;
+                    ns = ps;
+                }
+            } else {
+                nt = pt + v;
+                ns = ps;
+                if (nt > 21 && ns) {
+                    nt -= 10;
+                    ns = false;
+                }
+            }
+
+            if (nt > 21) {
+                evHit += pv * (-1.0);
+                dblAcc += pv * (-2.0);
+            } else {
+                double[] fairAfterV = computeDealerProbs(du, counts, remTotal - 1, isH17, dealerPeeks);
+                double[] adaptAfterV = profile.computeAdaptiveDealerProbs(du, fairAfterV, isH17, dealerPeeks);
+                double stAfterV = computeStandEv(nt, false, adaptAfterV);
+                dblAcc += pv * (2.0 * stAfterV);
+
+                double[][] memo = new double[22][2];
+                boolean[][] computed = new boolean[22][2];
+                double bestAfterV = evalContinuationDp(nt, ns, counts, remTotal - 1, adaptAfterV, memo, computed);
+                evHit += pv * bestAfterV;
+            }
+            counts[v] = c;
+        }
+
+        double evDouble = (canDouble && playerCards.size() == 2) ? dblAcc : UNAVAILABLE_EV;
+        return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
+    }
+
+    private static double evalWeightedDp(
+            int total,
+            boolean soft,
+            double[] dProbs,
+            double[] drawProbs,
+            double[][] memo,
+            boolean[][] computed
+    ) {
+        if (total > 21) {
+            return -1.0;
+        }
+        int sIdx = soft ? 1 : 0;
+        if (computed[total][sIdx]) {
+            return memo[total][sIdx];
+        }
+
+        double st = computeStandEv(total, false, dProbs);
+        if (total == 21) {
+            computed[total][sIdx] = true;
+            memo[total][sIdx] = st;
+            return st;
+        }
+
+        double ht = 0.0;
+        for (int v = 1; v <= 10; v++) {
+            double pv = drawProbs[v];
+            if (pv <= 0.0) {
+                continue;
+            }
+            int nt;
+            boolean ns;
+            if (v == 1) {
+                if (total + 11 <= 21) {
+                    nt = total + 11;
+                    ns = true;
+                } else {
+                    nt = total + 1;
+                    ns = soft;
+                }
+            } else {
+                nt = total + v;
+                ns = soft;
+                if (nt > 21 && ns) {
+                    nt -= 10;
+                    ns = false;
+                }
+            }
+            ht += pv * evalWeightedDp(nt, ns, dProbs, drawProbs, memo, computed);
+        }
+
+        double best = Math.max(st, ht);
+        computed[total][sIdx] = true;
+        memo[total][sIdx] = best;
+        return best;
     }
 
     /**
@@ -182,7 +437,7 @@ public final class BlackjackStrategy {
         return buildBestDecision(hand, dealerUpValue, evStand, evHit, evDouble, evSurrender);
     }
 
-    private static double[] computeInfiniteDealerProbs(int dealerUp, boolean isH17, boolean dealerPeeks) {
+    public static double[] computeInfiniteDealerProbs(int dealerUp, boolean isH17, boolean dealerPeeks) {
         double[][][][] memo = new double[22][2][2][];
         boolean[][][] done = new boolean[22][2][2];
         int initTotal = (dealerUp == 1) ? 11 : dealerUp;

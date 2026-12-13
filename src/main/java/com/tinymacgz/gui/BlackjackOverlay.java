@@ -1,6 +1,7 @@
 package com.tinymacgz.gui;
 
 import com.tinymacgz.blackjack.BlackjackManager;
+import com.tinymacgz.blackjack.BlackjackProfile;
 import com.tinymacgz.blackjack.BlackjackStrategy;
 import com.tinymacgz.config.ModConfig;
 import net.minecraft.client.Minecraft;
@@ -20,7 +21,7 @@ import java.util.Locale;
  */
 public final class BlackjackOverlay {
     private static final int PANEL_W = 152;
-    private static final int PANEL_H = 216;
+    private static final int PANEL_H = 228;
 
     private static boolean panelVisible = false;
     private static int btnTakeoverX, btnTakeoverY, btnTakeoverW, btnTakeoverH;
@@ -80,12 +81,24 @@ public final class BlackjackOverlay {
         int y = py + 23;
         int lx = px + 7;
 
-        // Mode taruhan & aturan aktif
+        // Mode taruhan, aturan aktif, & status AI Self-Learning per server
+        boolean isH17 = mgr.resolveEffectiveH17(cfg);
+        boolean peeks = mgr.resolveEffectiveDealerPeeks(cfg);
+        boolean infDeck = mgr.resolveEffectiveInfiniteDeck(cfg);
         String modeName = formatBetModeShort(cfg.bjBetMode);
-        String deckStr = "SINGLE".equals(cfg.bjDeckModel) ? "1D" : "∞D";
-        String ruleStr = (mgr.resolveEffectiveH17(cfg) ? "H17" : "S17")
-                + "/" + (mgr.resolveEffectiveDealerPeeks(cfg) ? "Pk" : "NoPk");
+        String deckStr = infDeck ? "∞D" : "1D";
+        String ruleStr = (isH17 ? "H17" : "S17") + "/" + (peeks ? "Pk" : "NoPk");
         graphics.text(mc.font, Component.literal(trimText(mc, modeName + " | " + deckStr + " " + ruleStr, panelW - 14)), lx, y, 0xFFDCE6F5);
+        y += 11;
+
+        BlackjackProfile prof = mgr.getActiveProfile();
+        String aiText = (prof != null)
+                ? prof.getStatusBadgeText(cfg.bjAdaptiveLearning, isH17, peeks)
+                : (cfg.bjAdaptiveLearning ? "AI: Memuat..." : "AI: OFF (Teori)");
+        int aiCol = (prof != null)
+                ? prof.getStatusBadgeColor(cfg.bjAdaptiveLearning, isH17, peeks)
+                : 0xFF99AABB;
+        graphics.text(mc.font, Component.literal(trimText(mc, aiText, panelW - 14)), lx, y, aiCol);
         y += 11;
 
         long curBet = mgr.getCurrentTableBet();
@@ -117,7 +130,7 @@ public final class BlackjackOverlay {
             graphics.text(mc.font, Component.literal(trimText(mc, evLine1, panelW - 14)), lx + 1, y + 10, 0xFF9FB4CC);
             graphics.text(mc.font, Component.literal(trimText(mc, evLine2, panelW - 14)), lx + 1, y + 20, 0xFF8EA3BB);
         } else {
-            graphics.text(mc.font, Component.literal("Exact " + ("SINGLE".equals(cfg.bjDeckModel) ? "1-Deck" : "∞-Deck") + " EV Solver"), lx + 1, y, 0xFF88AACC);
+            graphics.text(mc.font, Component.literal(cfg.bjAdaptiveLearning ? "Bayesian Adaptive EV" : ("Exact " + (infDeck ? "∞-Deck" : "1-Deck") + " EV")), lx + 1, y, 0xFF88AACC);
             graphics.text(mc.font, Component.literal(trimText(mc, mgr.getStatusText(), panelW - 14)), lx + 1, y + 11, 0xFFCCDDEE);
             graphics.text(mc.font, Component.literal("Siap membaca kartu..."), lx + 1, y + 21, 0xFF7D90A8);
         }
