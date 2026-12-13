@@ -7,9 +7,11 @@ import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.StatusHudOverlay;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.macro.MacroManager;
+import com.tinymacgz.preset.AutoFarmManager;
 import com.tinymacgz.preset.PresetMacroManager;
 import net.fabricmc.api.ClientModInitializer;
 import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.message.v1.ClientReceiveMessageEvents;
 import net.fabricmc.fabric.api.client.keymapping.v1.KeyMappingHelper;
 import net.fabricmc.fabric.api.client.rendering.v1.hud.HudElementRegistry;
 import net.minecraft.client.KeyMapping;
@@ -67,6 +69,11 @@ public class TinyMacGzClient implements ClientModInitializer {
                     StatusHudOverlay.render(graphics);
                 }
         );
+
+        // Dengarkan pesan chat & actionbar server untuk radar ClearLag otomatis (mode Full Money)
+        ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
+            AutoFarmManager.getInstance().onServerGameMessage(message);
+        });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {
             // Auto-Login tetap berjalan meskipun client.player == null (Configuration Phase / Dialog Login)

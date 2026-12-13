@@ -7,12 +7,24 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.item.Items;
+import net.minecraft.world.item.component.ItemLore;
+import net.minecraft.world.item.enchantment.Enchantment;
+import net.minecraft.world.item.enchantment.ItemEnchantments;
+import net.minecraft.world.scores.DisplaySlot;
+import net.minecraft.world.scores.Objective;
+import net.minecraft.world.scores.PlayerScoreEntry;
+import net.minecraft.world.scores.PlayerTeam;
+import net.minecraft.world.scores.Scoreboard;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.CropBlock;
@@ -33,11 +45,16 @@ import java.nio.file.StandardOpenOption;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.Random;
 import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 public class AutoFarmManager {
     private static final AutoFarmManager INSTANCE = new AutoFarmManager();
@@ -222,6 +239,12 @@ public class AutoFarmManager {
         }
     }
 
+    private record LootDrop(int entityId, double x, double y, double z, int count, boolean isSeed) {
+    }
+
+    private record LootScan(int entityCount, int totalItems, int seedItems, int estimatedStacks, List<LootDrop> drops) {
+    }
+
     private enum FarmState {
         IDLE,
         MOVE_TO_START_CORNER,
@@ -231,6 +254,7 @@ public class AutoFarmManager {
         SWEEP_STRIP,
         MID_STRIP_RECOVER,
         END_EDGE_CLICK,
+        VACUUM_LOOT,
         WAIT_SELL_SETTLE,
         FINAL_SELL_COMPLETE,
         CALIBRATING_MOTION,
@@ -372,6 +396,41 @@ public class AutoFarmManager {
 
     // Detected crop & seed budget for current sector
     private CropKind activeCrop = CropKind.CARROT;
+
+    // ==================== FULL MONEY: DUAL-TOOL, PICKUP VACUUM & CLEARLAG RADAR ====================
+    private static final int FULL_MONEY_MIN_FORTUNE = 7;
+    private static final int CLEARLAG_EMERGENCY_SEC = 18;
+    private static final int CLEARLAG_CAUTION_SEC = 35;
+
+    private static final Pattern STRIP_COLOR_PATTERN = Pattern.compile("§[0-9a-fk-orxA-FK-ORX]");
+    private static final Pattern FORTUNE_LORE_PATTERN = Pattern.compile("(?i)fortune\\s+([ivxlcdm]+|\\d+)\\b");
+    private static final Pattern PLANTER_WORD_PATTERN = Pattern.compile("(?i)(?<![a-z])planter\\b");
+    private static final Pattern PLANTER_LEVEL_PATTERN = Pattern.compile("(?i)(?<![a-z])planter\\s+([ivxlcdm]+|\\d+)\\b");
+    private static final Pattern CLEARLAG_TIME_PATTERN = Pattern.compile(
+            "(?i)(?:clear\\s*lag|clearlag|clag|rlag|entity\\s*clear|hapus\\s*item|pembersihan)[^0-9]{0,28}(?:(\\d+)\\s*m(?:in|enit)?\\s*)?(\\d+)\\s*(?:s|sec|detik|dtk)?\\b"
+    );
+    private static final Pattern CLEARLAG_CHAT_WARN_PATTERN = Pattern.compile(
+            "(?i)(?:ground\\s*items?|dropped\\s*items?|entit(?:y|ies)|item\\s*di\\s*lantai|semua\\s*item).{0,40}?(?:will\\s*be\\s*removed|removed|cleared|akan\\s*dihapus|dihapus|dibersihkan).{0,25}?(?:(\\d+)\\s*m(?:in|enit)?\\s*)?(\\d+)\\s*(?:s|sec|second|detik|dtk)"
+    );
+    private static final Pattern CLEARLAG_CLEARED_PATTERN = Pattern.compile(
+            "(?i)(?:clear\\s*lag|clearlag|clag|rlag|ground\\s*items?|entit(?:y|ies)|item\\s*di\\s*lantai).{0,35}?(?:removed\\s+\\d+|cleared\\s+\\d+|berhasil\\s+dihapus|telah\\s+dihapus|dibersihkan)"
+    );
+
+    private int fullMoneyPickaxeSlot = -1;
+    private int fullMoneyHoeSlot = -1;
+    private String fullMoneyPickaxeName = "";
+    private String fullMoneyHoeName = "";
+    private volatile int clearLagLastSec = -1;
+    private volatile long clearLagUpdatedMs = 0L;
+    private long lastClearLagPollMs = 0L;
+    private volatile boolean clearLagPanicMode = false;
+    private boolean vacuumFullFarm = false;
+    private int vacuumRowLowBlk = Integer.MIN_VALUE;
+    private int vacuumRowHighBlk = Integer.MAX_VALUE;
+    private int vacuumTargetEntityId = -1;
+    private long vacuumTargetStartMs = 0L;
+    private long vacuumStateStartMs = 0L;
+    private final Map<Integer, Long> vacuumIgnoredEntities = new HashMap<>();
     private int sectorSeedNeeded = 0;
     private int sectorHarvestedStrips = 0;
     private boolean earlyPlantTriggered = false;
@@ -594,24 +653,36 @@ public class AutoFarmManager {
         if (state == FarmState.TESTING_RADIUS) {
             return "Farm:TesRadius";
         }
+        boolean fullMoney = isFullMoneyMode(cfg);
+        int clSec = fullMoney ? getEffectiveClearLagSec(System.currentTimeMillis()) : -1;
+        String clTag = (clSec >= 0) ? (" CL:" + clSec + "s") : "";
         if (state == FarmState.WAIT_SELL_SETTLE) {
-            return "Farm:Jual";
+            return "Farm:Jual" + (fullMoney ? "$" : "") + clTag;
+        }
+        if (state == FarmState.VACUUM_LOOT) {
+            if (clearLagPanicMode && clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC && vacuumTargetEntityId < 0) {
+                return "Farm:TungguCLag " + clSec + "s";
+            }
+            return (clearLagPanicMode ? "Farm:PanicSedot" : "Farm:Sedot") + clTag;
         }
         if (state != FarmState.IDLE) {
             String p = (state == FarmState.MID_STRIP_RECOVER)
                     ? "Tambal"
-                    : ((phase == Phase.PLANT) ? (revisitSlowMode ? "UlangT" : "Tanam") : (revisitSlowMode ? "Ulang" : "Panen"));
+                    : ((phase == Phase.PLANT)
+                        ? (revisitSlowMode ? "UlangT" : (fullMoney ? "Tanam$" : "Tanam"))
+                        : (revisitSlowMode ? "Ulang" : (fullMoney ? "Panen$" : "Panen")));
             int taskNum = (phase == Phase.PLANT) ? (completedPlantTasks + 1) : (completedHarvestTasks + 1);
             String axisInfo = "";
             if (activeTask != null || (currentStripIndex >= 0 && currentStripIndex < stripCenters.size())) {
                 String ax = sweepAlongX ? "Z" : "X";
                 axisInfo = String.format(" %s=%.1f", ax, getActiveStripShift());
             }
-            return "Farm:" + p + " #" + taskNum + axisInfo;
+            return "Farm:" + p + " #" + taskNum + axisInfo + clTag;
         }
         String mode = switch (cfg.presetAutoFarmCycleMode) {
             case "PLANT" -> "Tanam";
             case "HARVEST" -> "Panen";
+            case "FULL_MONEY" -> "FullMoney$";
             default -> "Penuh";
         };
         return "Farm:" + mode;
@@ -626,7 +697,9 @@ public class AutoFarmManager {
         int lZ = cfg.getAutoFarmLengthZ();
         int longLen = Math.max(wX, lZ);
         int shortLen = Math.min(wX, lZ);
-        int secWidth = computeOptimalSectorWidth(shortLen, longLen, cfg.presetAutoFarmHarvestStep, cfg.presetAutoFarmPlantStep, usableSlots);
+        int hStep = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? 1 : cfg.presetAutoFarmHarvestStep;
+        int pStep = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? 3 : cfg.presetAutoFarmPlantStep;
+        int secWidth = computeOptimalSectorWidth(shortLen, longLen, hStep, pStep, usableSlots);
         return Math.max(1, (int) Math.ceil(shortLen / (double) secWidth));
     }
 
@@ -961,6 +1034,16 @@ public class AutoFarmManager {
         pauseSavedSweep = Double.NaN;
         pauseSavedShift = Double.NaN;
         resetStripTelemetry();
+        fullMoneyPickaxeSlot = -1;
+        fullMoneyHoeSlot = -1;
+        fullMoneyPickaxeName = "";
+        fullMoneyHoeName = "";
+        clearLagLastSec = -1;
+        clearLagUpdatedMs = 0L;
+        clearLagPanicMode = false;
+        vacuumFullFarm = false;
+        vacuumTargetEntityId = -1;
+        vacuumIgnoredEntities.clear();
         bellRingsRemaining = 0;
     }
 
@@ -1021,6 +1104,14 @@ public class AutoFarmManager {
         pauseSavedSweep = Double.NaN;
         pauseSavedShift = Double.NaN;
         resetStripTelemetry();
+        fullMoneyPickaxeSlot = -1;
+        fullMoneyHoeSlot = -1;
+        fullMoneyPickaxeName = "";
+        fullMoneyHoeName = "";
+        clearLagPanicMode = false;
+        vacuumFullFarm = false;
+        vacuumTargetEntityId = -1;
+        vacuumIgnoredEntities.clear();
 
         ModConfig cfg = ModConfig.get();
         if (cfg.presetAutoFarmEnabled) {
@@ -1171,14 +1262,25 @@ public class AutoFarmManager {
             return;
         }
 
-        // Failsafe durability Hoe kritis (< 3%)
-        ItemStack held = mc.player.getMainHandItem();
-        if (!held.isEmpty() && held.isDamageableItem() && held.getMaxDamage() > 0) {
-            int rem = Math.max(0, held.getMaxDamage() - held.getDamageValue());
-            double pct = (rem * 100.0) / held.getMaxDamage();
-            if (pct <= 3.0 && !cfg.presetAutoRepairEnabled) {
-                stop(mc, "§c✦ Auto Farm berhenti: Durability Hoe kritis (<3%)!", true);
+        // Poll ClearLag scoreboard tiap 500ms & cek Panic Vacuum saat mode Full Money aktif
+        if (isFullMoneyMode(cfg)) {
+            pollClearLagScoreboard(mc, now);
+            if (!checkFullMoneyDualToolDurability(mc, cfg)) {
                 return;
+            }
+            if (checkAndTriggerClearLagPanic(mc, cfg, now)) {
+                return;
+            }
+        } else {
+            // Failsafe durability Hoe kritis (< 3%) untuk mode standar
+            ItemStack held = mc.player.getMainHandItem();
+            if (!held.isEmpty() && held.isDamageableItem() && held.getMaxDamage() > 0) {
+                int rem = Math.max(0, held.getMaxDamage() - held.getDamageValue());
+                double pct = (rem * 100.0) / held.getMaxDamage();
+                if (pct <= 3.0 && !cfg.presetAutoRepairEnabled) {
+                    stop(mc, "§c✦ Auto Farm berhenti: Durability Hoe kritis (<3%)!", true);
+                    return;
+                }
             }
         }
 
@@ -1200,6 +1302,7 @@ public class AutoFarmManager {
             case SWEEP_STRIP -> tickSweepStrip(mc, cfg, now);
             case MID_STRIP_RECOVER -> tickMidStripRecover(mc, cfg, now);
             case END_EDGE_CLICK -> tickEdgeClick(mc, cfg, now, false);
+            case VACUUM_LOOT -> tickVacuumLoot(mc, cfg, now);
             case WAIT_SELL_SETTLE -> tickWaitSellSettle(mc, cfg, now);
             case FINAL_SELL_COMPLETE -> finishWithLayerAuditSummary(mc, cfg, now);
             default -> {
@@ -1238,7 +1341,8 @@ public class AutoFarmManager {
         buildFloorObstacleMap(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
 
         double ceilingY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
-        double minSafeFlyY = this.lockedFloorY + 0.22;
+        boolean fullMoney = isFullMoneyMode(cfg);
+        double minSafeFlyY = this.lockedFloorY + (fullMoney ? 0.14 : 0.22);
         this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.15, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
 
         if ("FLY".equals(cfg.presetAutoFarmMoveMode) && !mc.player.getAbilities().flying) {
@@ -1247,7 +1351,8 @@ public class AutoFarmManager {
             }
         }
 
-        double optimalFlyY = Math.max(minSafeFlyY, Math.min(this.lockedMaxFlyY, this.lockedFloorY + 0.42));
+        double optimalOffset = fullMoney ? 0.20 : 0.42;
+        double optimalFlyY = Math.max(minSafeFlyY, Math.min(this.lockedMaxFlyY, this.lockedFloorY + optimalOffset));
         if (mc.player.getAbilities().flying) {
             this.lockedFlyY = cfg.presetAutoFarmOptimalFlyHeight
                     ? optimalFlyY
@@ -1284,6 +1389,22 @@ public class AutoFarmManager {
 
         // Deteksi jenis tanaman mayoritas di area P1-P2 (atau manual override GUI)
         this.activeCrop = detectFloorCrop(mc, cfg, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
+
+        // Reset state khusus Full Money & auto-detect dual tool (Pickaxe Fortune VII + Hoe CE Planter sesuai crop)
+        this.fullMoneyPickaxeSlot = -1;
+        this.fullMoneyHoeSlot = -1;
+        this.fullMoneyPickaxeName = "";
+        this.fullMoneyHoeName = "";
+        this.clearLagPanicMode = false;
+        this.vacuumFullFarm = false;
+        this.vacuumTargetEntityId = -1;
+        this.vacuumIgnoredEntities.clear();
+        if (fullMoney) {
+            pollClearLagScoreboard(mc, now);
+            if (!resolveAndValidateFullMoneyTools(mc, true)) {
+                return;
+            }
+        }
 
         // Reset seluruh state sesi
         this.sectors.clear();
@@ -1356,11 +1477,11 @@ public class AutoFarmManager {
         LayerAuditResult startAudit = auditFullLayer(mc);
         appendFarmLog(String.format(
                 "=== SESSION START [WorldDriven+Rolling%dx%d] | mode=%s crop=%s P1=(%d,%d) P2=(%d,%d) stepH=%d stepP=%d flyY=%.2f(%s) | Map(farm=%d waterObs=%d) | Layer(farmland=%d mature=%d young=%d empty=%d seeds=%d unloaded=%d) ===",
-                cfg.presetAutoFarmPlantStep, cfg.presetAutoFarmPlantStep,
+                getEffectivePlantStep(cfg), getEffectivePlantStep(cfg),
                 cfg.presetAutoFarmCycleMode, activeCrop.displayName,
                 cfg.presetAutoFarmP1X, cfg.presetAutoFarmP1Z,
                 cfg.presetAutoFarmP2X, cfg.presetAutoFarmP2Z,
-                cfg.presetAutoFarmHarvestStep, cfg.presetAutoFarmPlantStep,
+                getEffectiveHarvestStep(cfg), getEffectivePlantStep(cfg),
                 this.lockedFlyY, cfg.presetAutoFarmOptimalFlyHeight ? "OPT" : "MAN",
                 mappedFarmlandCount, mappedObstacleCount,
                 startAudit.totalFarmland(), startAudit.matureCrops(), startAudit.youngCrops(),
@@ -1719,26 +1840,30 @@ public class AutoFarmManager {
      * -> meluncurkannya dengan Forward Sprint-Fly dan Segment Clamping, atau menyelesaikan sesi bila seluruh layer tuntas!
      */
     private void dispatchNextWorkTask(Minecraft mc, ModConfig cfg, long now, boolean isInitialStart) {
-        if (++consecutivePlannerDispatches > 260) {
-            appendFarmLog("[PLANNER_FAILSAFE] Batas maksimum 260 tugas dalam 1 sesi tercapai.", false);
+        int maxDispatches = isFullMoneyMode(cfg) ? 1200 : 260;
+        if (++consecutivePlannerDispatches > maxDispatches) {
+            appendFarmLog("[PLANNER_FAILSAFE] Batas maksimum " + maxDispatches + " tugas dalam 1 sesi tercapai.", false);
             finishWithLayerAuditSummary(mc, cfg, now);
             return;
         }
 
         List<RowProfile> profiles = scanAllRowProfiles(mc);
         boolean preferHighToLow = (this.shiftDirection < 0);
+        boolean fullMoney = isFullMoneyMode(cfg);
         boolean harvestOnly = "HARVEST".equals(cfg.presetAutoFarmCycleMode);
         boolean plantOnly = "PLANT".equals(cfg.presetAutoFarmCycleMode);
+        int effHarvestStep = getEffectiveHarvestStep(cfg);
+        int effPlantStep = getEffectivePlantStep(cfg);
 
         List<WorkTask> hTasks = plantOnly
                 ? new ArrayList<>()
-                : buildHarvestWorkTasks(profiles, cfg.presetAutoFarmHarvestStep, preferHighToLow);
+                : buildHarvestWorkTasks(profiles, effHarvestStep, preferHighToLow);
         List<WorkTask> fullPTasks = harvestOnly
                 ? new ArrayList<>()
-                : buildPlantWorkTasks(profiles, cfg.presetAutoFarmPlantStep, true, preferHighToLow, plantOnly);
+                : buildPlantWorkTasks(profiles, effPlantStep, true, preferHighToLow, plantOnly);
         List<WorkTask> allPTasks = harvestOnly
                 ? new ArrayList<>()
-                : buildPlantWorkTasks(profiles, cfg.presetAutoFarmPlantStep, false, preferHighToLow, plantOnly);
+                : buildPlantWorkTasks(profiles, effPlantStep, false, preferHighToLow, plantOnly);
 
         int totalMatureReady = 0;
         int totalEmpty = 0;
@@ -1793,36 +1918,120 @@ public class AutoFarmManager {
             }
             chosen = pickNearestTask(hTasks, curSweep, curShift);
         } else {
-            // Mode FULL: Rolling Planter 5x5 + Nearest Harvest 3x3
-            if (hTasks.isEmpty()) {
-                if (allPTasks.isEmpty()) {
-                    if (isInitialStart) {
-                        stop(mc, "§e✦ Lantai ini sudah dipanen & tertanam — tidak ada yang perlu dikerjakan!", true);
-                    } else {
-                        finishWithLayerAuditSummary(mc, cfg, now);
+            // Mode FULL_MONEY: Rolling Sector 3 baris (Pickaxe 1x1 -> Hoe 3x3 + Vacuum) + Radar ClearLag Live
+            if (fullMoney) {
+                int clSec = getEffectiveClearLagSec(now);
+                LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
+
+                // 1. ClearLag Darurat (<= 18s): sedot SEMUA loot lantai dulu, lalu tanam (aman) atau tunggu ClearLag lewat!
+                if (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC) {
+                    if (fieldLoot.entityCount() > 0) {
+                        enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
+                        return;
                     }
-                    return;
-                }
-                if (seedsInAllSlots <= 0) {
-                    if (isInitialStart) {
-                        stop(mc, "§e✦ Tanaman masih muda & bibit " + activeCrop.displayName + " di tas kosong!", true);
-                    } else {
-                        finishWithLayerAuditSummary(mc, cfg, now);
-                    }
-                    return;
-                }
-                chosen = pickNearestTask(allPTasks, curSweep, curShift);
-            } else {
-                // Masih ada panen: langsung jalankan Rolling Plant 5x5 begitu 1 pita penuh 5 baris siap & bibit cukup!
-                if (!fullPTasks.isEmpty()) {
-                    WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
-                    if (seedsInAllSlots >= outerBand.estimatedBlocks()
-                            || (seedsInAllSlots >= Math.max(128, (int) (maxCap * 0.52)) && emptySlots <= 3)) {
-                        chosen = outerBand;
+                    if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
+                        chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                    } else if (!hTasks.isEmpty()) {
+                        enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
+                        return;
                     }
                 }
+
+                // 2. ClearLag Waspada (19..35s): jangan buka sektor panen baru bila masih ada loot / pita tanam siap!
+                if (chosen == null && clSec > CLEARLAG_EMERGENCY_SEC && clSec <= CLEARLAG_CAUTION_SEC) {
+                    if (fieldLoot.entityCount() > 0) {
+                        enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                        return;
+                    }
+                    if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
+                        chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                    }
+                }
+
+                // 3. Alur normal Rolling Sector 3 baris
                 if (chosen == null) {
-                    chosen = pickNearestTask(hTasks, curSweep, curShift);
+                    if (hTasks.isEmpty()) {
+                        if (allPTasks.isEmpty()) {
+                            if (fieldLoot.entityCount() > 0) {
+                                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                                return;
+                            }
+                            if (isInitialStart) {
+                                stop(mc, "§e✦ Lantai ini sudah dipanen & tertanam — tidak ada yang perlu dikerjakan!", true);
+                            } else {
+                                finishWithLayerAuditSummary(mc, cfg, now);
+                            }
+                            return;
+                        }
+                        if (seedsInAllSlots <= 0) {
+                            if (fieldLoot.seedItems() > 0) {
+                                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                                return;
+                            }
+                            if (isInitialStart) {
+                                stop(mc, "§e✦ Tanaman masih muda & bibit " + activeCrop.displayName + " di tas kosong!", true);
+                            } else {
+                                finishWithLayerAuditSummary(mc, cfg, now);
+                            }
+                            return;
+                        }
+                        chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                    } else {
+                        // Begitu 1 pita penuh 3 baris selesai dipanen -> langsung balik Tanam 3x3 (Hoe) + Sedot Loot!
+                        if (!fullPTasks.isEmpty()) {
+                            WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
+                            int minSeedNeed = Math.min(64, Math.max(16, outerBand.estimatedBlocks() / 3));
+                            if (seedsInAllSlots < minSeedNeed) {
+                                LootScan bandLoot = scanFarmLootItems(mc, false, outerBand.rowLowBlk() - 1, outerBand.rowHighBlk() + 1);
+                                if (bandLoot.seedItems() > 0) {
+                                    enterVacuumLoot(mc, cfg, false, outerBand.rowLowBlk() - 1, outerBand.rowHighBlk() + 1, now, false);
+                                    return;
+                                }
+                                if (fieldLoot.seedItems() > 0) {
+                                    enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                                    return;
+                                }
+                            }
+                            if (seedsInAllSlots > 0) {
+                                chosen = outerBand;
+                            }
+                        }
+                        if (chosen == null) {
+                            chosen = pickNearestTask(hTasks, curSweep, curShift);
+                        }
+                    }
+                }
+            } else {
+                // Mode FULL standar: Rolling Planter 5x5 + Nearest Harvest 3x3 (tidak diubah!)
+                if (hTasks.isEmpty()) {
+                    if (allPTasks.isEmpty()) {
+                        if (isInitialStart) {
+                            stop(mc, "§e✦ Lantai ini sudah dipanen & tertanam — tidak ada yang perlu dikerjakan!", true);
+                        } else {
+                            finishWithLayerAuditSummary(mc, cfg, now);
+                        }
+                        return;
+                    }
+                    if (seedsInAllSlots <= 0) {
+                        if (isInitialStart) {
+                            stop(mc, "§e✦ Tanaman masih muda & bibit " + activeCrop.displayName + " di tas kosong!", true);
+                        } else {
+                            finishWithLayerAuditSummary(mc, cfg, now);
+                        }
+                        return;
+                    }
+                    chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                } else {
+                    if (!fullPTasks.isEmpty()) {
+                        WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
+                        if (seedsInAllSlots >= outerBand.estimatedBlocks()
+                                || (seedsInAllSlots >= Math.max(128, (int) (maxCap * 0.52)) && emptySlots <= 3)) {
+                            chosen = outerBand;
+                        }
+                    }
+                    if (chosen == null) {
+                        chosen = pickNearestTask(hTasks, curSweep, curShift);
+                    }
                 }
             }
         }
@@ -1830,14 +2039,22 @@ public class AutoFarmManager {
         // Pre-Sell Antar-Strip yang bersih: bila akan memulai panen, tas sudah >50% terisi (atau <= safeSlots),
         // dan sisa panen di layer masih cukup menjamin seluruh bibit tanam -> jual dulu SEBELUM terbang!
         boolean queuedPreSell = false;
-        if (chosen.phase() == Phase.HARVEST) {
+        if (chosen.phase() == Phase.HARVEST || fullMoney) {
+            int dynamicExtra = 0;
+            if (fullMoney) {
+                LootScan preLoot = scanFarmLootItems(mc, true, 0, 0);
+                dynamicExtra = Math.min(10, preLoot.estimatedStacks());
+            }
             int preSellThreshold = isInitialStart
-                    ? effSafeSlots
-                    : Math.max(effSafeSlots + 4, usableSlots / 2);
+                    ? Math.max(effSafeSlots, effSafeSlots + dynamicExtra / 2)
+                    : Math.max(effSafeSlots + 4 + dynamicExtra / 2, usableSlots / 2);
             if (emptySlots <= preSellThreshold) {
                 String preSellCmd = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, harvestOnly);
                 if (preSellCmd != null) {
                     launchWorkTask(mc, cfg, chosen, now, isInitialStart, false);
+                    if (this.state == FarmState.IDLE) {
+                        return;
+                    }
                     appendFarmLog("[PRE_SELL] emptySlots=" + emptySlots + "/" + usableSlots
                             + " remMature=" + totalMatureReady + " curEmpty=" + totalEmpty + " cmd=/" + preSellCmd, false);
                     queuedPreSell = queueSmartSell(mc, preSellCmd, emptySlots, now, FarmState.ROTATE_SMOOTH, true);
@@ -1853,6 +2070,7 @@ public class AutoFarmManager {
             String modeDesc = switch (cfg.presetAutoFarmCycleMode) {
                 case "PLANT" -> "Tanam";
                 case "HARVEST" -> "Panen";
+                case "FULL_MONEY" -> "Full Money";
                 default -> "Penuh";
             };
             String ax = sweepAlongX ? "Z" : "X";
@@ -1877,7 +2095,8 @@ public class AutoFarmManager {
         }
         Inventory inv = mc.player.getInventory();
         int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
-        int estFuture = (int) Math.floor(totalMatureReady * getConservativeYieldPerBlock(mc));
+        int floorSeeds = isFullMoneyMode(cfg) ? scanFarmLootItems(mc, true, 0, 0).seedItems() : 0;
+        int estFuture = (int) Math.floor(totalMatureReady * getConservativeYieldPerBlock(mc)) + floorSeeds;
         int seedLockNeed = (int) Math.ceil((totalEmpty + totalMatureReady) * 1.15) + 96;
 
         if (activeCrop.separateSeed) {
@@ -1913,6 +2132,11 @@ public class AutoFarmManager {
     private void launchWorkTask(Minecraft mc, ModConfig cfg, WorkTask task, long now, boolean isInitialCorner, boolean slowRevisit) {
         this.activeTask = task;
         this.phase = task.phase();
+        if (isFullMoneyMode(cfg)) {
+            if (!ensureFullMoneyToolForPhase(mc, task.phase())) {
+                return;
+            }
+        }
         this.stripCenters.clear();
         this.stripCenters.add(task.plannedShift());
         this.currentStripIndex = 0;
@@ -2323,7 +2547,7 @@ public class AutoFarmManager {
      */
     private BlockPos findNearbyMatureBypassForObstacle(Minecraft mc, ModConfig cfg, double curSweep, double plannedShift) {
         if (mc == null || mc.level == null) return null;
-        int halfR = cfg.presetAutoFarmHarvestStep / 2;
+        int halfR = getEffectiveHarvestStep(cfg) / 2;
         int cShiftBlk = (int) Math.floor(plannedShift);
         int cropY = this.lockedFloorBlockY + 1;
 
@@ -2519,6 +2743,11 @@ public class AutoFarmManager {
      * selama maksimal 6 tick (300 ms) agar blok #1 dan blok terakhir di tiap belokan 100% terpanen/tertanam!
      */
     private void tickEdgeClick(Minecraft mc, ModConfig cfg, long now, boolean isStartEdge) {
+        if (isFullMoneyMode(cfg)) {
+            if (!ensureFullMoneyToolForPhase(mc, phase)) {
+                return;
+            }
+        }
         if (phase == Phase.HARVEST) {
             if (handleSmartSellCheck(mc, cfg, now)) {
                 return;
@@ -2594,12 +2823,12 @@ public class AutoFarmManager {
         boolean edgeVerifiedDone;
         if (phase == Phase.HARVEST) {
             boolean worldClear = (edgeCloseTicks >= 2)
-                    && !edgeAreaHasMatureCrop(mc, edgeTargetX, edgeTargetZ, cfg.presetAutoFarmHarvestStep);
+                    && !edgeAreaHasMatureCrop(mc, edgeTargetX, edgeTargetZ, getEffectiveHarvestStep(cfg));
             edgeVerifiedDone = (closeToEdge && edgeCloseTicks >= 2 && (edgeClicksFired >= 1 || worldClear))
                     || edgeClickTicks >= 12;
         } else {
             boolean worldPlanted = (edgeCloseTicks >= 2)
-                    && !edgeAreaHasEmptyFarmland(mc, edgeTargetX, edgeTargetZ, cfg.presetAutoFarmPlantStep);
+                    && !edgeAreaHasEmptyFarmland(mc, edgeTargetX, edgeTargetZ, getEffectivePlantStep(cfg));
             edgeVerifiedDone = (closeToEdge && plantSneakSynced && edgeCloseTicks >= 2 && (edgeClicksFired >= 1 || worldPlanted))
                     || edgeClickTicks >= 24;
         }
@@ -2653,12 +2882,24 @@ public class AutoFarmManager {
     }
 
     private void tickSweepStrip(Minecraft mc, ModConfig cfg, long now) {
-        // 1. Cek Smart Sell & Seed Lock sebelum melakukan aksi panen
+        // 0. Pastikan tool yang dipegang selalu tepat di mode Full Money (Pickaxe saat panen, Hoe saat tanam)
+        if (isFullMoneyMode(cfg)) {
+            if (!ensureFullMoneyToolForPhase(mc, phase)) {
+                return;
+            }
+        }
+
+        // 1. Cek Smart Sell & Seed Lock sebelum melakukan aksi panen (dan saat tas hampir penuh waktu sedot/tanam di Full Money)
         if (phase == Phase.HARVEST) {
             if (handleSmartSellCheck(mc, cfg, now)) {
                 return;
             }
         } else {
+            if (isFullMoneyMode(cfg) && countEmptySlots(mc.player.getInventory()) <= 2) {
+                if (handleSmartSellCheck(mc, cfg, now)) {
+                    return;
+                }
+            }
             if (countItemAllSlots(mc.player.getInventory(), activeCrop.seedItem) <= 0) {
                 handleOutOfSeedsDuringPlant(mc, cfg, now);
                 return;
@@ -2741,11 +2982,14 @@ public class AutoFarmManager {
         boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
         boolean shouldSprint;
         if (isFlying) {
+            int effH = getEffectiveHarvestStep(cfg);
+            int effP = getEffectivePlantStep(cfg);
             boolean canSprintPhase = !revisitSlowMode
                     && !(phase == Phase.HARVEST && obstacleAheadOnCenter)
+                    && !(isFullMoneyMode(cfg) && phase == Phase.HARVEST)
                     && ((phase == Phase.HARVEST)
-                        ? (mouseGrabbed || cfg.presetAutoFarmHarvestStep >= 5)
-                        : (cfg.presetAutoFarmPlantStep >= 5));
+                        ? (effH >= 3 && (mouseGrabbed || effH >= 5))
+                        : (effP >= 5));
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
@@ -2866,7 +3110,7 @@ public class AutoFarmManager {
         }
 
         double plannedShift = (activeTask != null) ? activeTask.plannedShift() : stripCenters.get(currentStripIndex);
-        int step = (phase == Phase.PLANT) ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
+        int step = (phase == Phase.PLANT) ? getEffectivePlantStep(cfg) : getEffectiveHarvestStep(cfg);
         int halfR = step / 2;
         int cShiftBlk = (int) Math.floor(plannedShift);
 
@@ -2949,6 +3193,11 @@ public class AutoFarmManager {
      * verifikasi langsung di world, lalu lanjut menyapu maju tanpa perlu menunggu sampai ujung 96 blok!).
      */
     private void tickMidStripRecover(Minecraft mc, ModConfig cfg, long now) {
+        if (isFullMoneyMode(cfg)) {
+            if (!ensureFullMoneyToolForPhase(mc, phase)) {
+                return;
+            }
+        }
         if (phase == Phase.HARVEST) {
             if (handleSmartSellCheck(mc, cfg, now)) {
                 return;
@@ -3060,7 +3309,7 @@ public class AutoFarmManager {
             return false;
         }
         double plannedShift = (activeTask != null) ? activeTask.plannedShift() : stripCenters.get(currentStripIndex);
-        int step = (phase == Phase.PLANT) ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
+        int step = (phase == Phase.PLANT) ? getEffectivePlantStep(cfg) : getEffectiveHarvestStep(cfg);
         int halfR = step / 2;
         int cShiftBlk = (int) Math.floor(plannedShift);
 
@@ -3220,7 +3469,8 @@ public class AutoFarmManager {
             }
         }
 
-        // Bersih / cap revisit tercapai -> serahkan ke World-Driven Planner untuk memilih kerja berikutnya!
+        WorkTask finishedTask = this.activeTask;
+        // Bersih / cap revisit tercapai -> bersihkan sisa loot sektor di mode Full Money sebelum lanjut!
         this.activeTask = null;
         this.currentStripRevisits = 0;
         this.revisitSlowMode = false;
@@ -3228,6 +3478,16 @@ public class AutoFarmManager {
         this.activeStartSweep = Double.NaN;
         this.activeEndSweep = Double.NaN;
         resetStripTelemetry();
+
+        if (isFullMoneyMode(cfg) && finishedTask != null && finishedTask.phase() == Phase.PLANT) {
+            int bandLow = finishedTask.rowLowBlk() - 1;
+            int bandHigh = finishedTask.rowHighBlk() + 1;
+            LootScan leftover = scanFarmLootItems(mc, false, bandLow, bandHigh);
+            if (leftover.entityCount() > 0) {
+                enterVacuumLoot(mc, cfg, false, bandLow, bandHigh, now, false);
+                return;
+            }
+        }
 
         dispatchNextWorkTask(mc, cfg, now, false);
     }
@@ -3355,13 +3615,23 @@ public class AutoFarmManager {
      */
     private void handleOutOfSeedsDuringPlant(Minecraft mc, ModConfig cfg, long now) {
         releaseKeys(mc, true, false);
-        if (!"FULL".equals(cfg.presetAutoFarmCycleMode)) {
+        if (!"FULL".equals(cfg.presetAutoFarmCycleMode) && !isFullMoneyMode(cfg)) {
             stop(mc, "§e✦ Auto Farm berhenti: Bibit " + activeCrop.displayName + " habis!", true);
             return;
         }
 
+        // Di mode Full Money, cek dulu apakah masih ada bibit/crop jatuh di lantai untuk disedot!
+        if (isFullMoneyMode(cfg)) {
+            LootScan floorSeeds = scanFarmLootItems(mc, true, 0, 0);
+            if (floorSeeds.seedItems() > 0) {
+                this.activeTask = null;
+                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                return;
+            }
+        }
+
         List<RowProfile> profiles = scanAllRowProfiles(mc);
-        List<WorkTask> hTasks = buildHarvestWorkTasks(profiles, cfg.presetAutoFarmHarvestStep, this.shiftDirection < 0);
+        List<WorkTask> hTasks = buildHarvestWorkTasks(profiles, getEffectiveHarvestStep(cfg), this.shiftDirection < 0);
         if (!hTasks.isEmpty()) {
             double curSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
             double curShift = sweepAlongX ? mc.player.getZ() : mc.player.getX();
@@ -3441,7 +3711,14 @@ public class AutoFarmManager {
         Inventory inv = mc.player.getInventory();
         int usableSlots = Math.max(6, countUsableCropSlots(inv, activeCrop));
         int emptySlots = countEmptySlots(inv);
+        boolean fullMoney = isFullMoneyMode(cfg);
         int effSafeSlots = Math.min(cfg.presetAutoFarmSafeEmptySlots, Math.max(2, usableSlots / 3));
+        LootScan liveFloorLoot = fullMoney ? scanFarmLootItems(mc, true, 0, 0) : null;
+        if (fullMoney && liveFloorLoot != null) {
+            // Dynamic Smart Sell: naikkan slot aman otomatis mengikuti jumlah tumpukan loot yang sedang di lantai!
+            int dynamicTarget = Math.min(Math.max(4, usableSlots / 2), 4 + Math.min(10, liveFloorLoot.estimatedStacks()));
+            effSafeSlots = Math.max(effSafeSlots, dynamicTarget);
+        }
 
         if (emptySlots > effSafeSlots) {
             return false;
@@ -3474,7 +3751,8 @@ public class AutoFarmManager {
             }
         }
 
-        int estFutureYield = (int) Math.floor(remMature * getConservativeYieldPerBlock(mc));
+        int floorSeedReserve = (liveFloorLoot != null) ? liveFloorLoot.seedItems() : 0;
+        int estFutureYield = (int) Math.floor(remMature * getConservativeYieldPerBlock(mc)) + floorSeedReserve;
         int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
         int seedLockNeed = (int) Math.ceil((curEmpty + remMature) * 1.15) + 96;
         boolean safeToSellSeeds = (estFutureYield + offhandBackup) >= seedLockNeed;
@@ -3504,7 +3782,7 @@ public class AutoFarmManager {
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
 
-            if (emptySlots <= 1 && !safeToSellSeeds && seedCount >= 64) {
+            if (phase != Phase.PLANT && emptySlots <= 1 && !safeToSellSeeds && seedCount >= 64) {
                 if (tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, false)) {
                     return true;
                 }
@@ -3518,10 +3796,10 @@ public class AutoFarmManager {
         } else {
             // Carrot / Potato / Nether Wart (crop == seed)
             int cropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
-            List<WorkTask> fullPTasks = buildPlantWorkTasks(profiles, cfg.presetAutoFarmPlantStep, true, preferHighToLow, false);
+            List<WorkTask> fullPTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), true, preferHighToLow, false);
 
-            // 1. Jika 1 pita penuh 5 baris sudah siap & bibit cukup + (area kosong sudah luas atau tas <= 2 slot) -> langsung Rolling Plant!
-            if (!fullPTasks.isEmpty()) {
+            // 1. Jika 1 pita penuh sudah siap & bibit cukup -> Rolling Plant (HANYA saat sedang HARVEST, jangan interupsi saat sudah PLANT!)
+            if (phase != Phase.PLANT && !fullPTasks.isEmpty()) {
                 WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
                 if (cropCount >= outerBand.estimatedBlocks() && (curEmpty >= (int) (maxCap * 0.45) || emptySlots <= 2)) {
                     appendFarmLog("[ROLL_PLANT_MID] Interupsi panen utk tanam 5x5 rows["
@@ -3542,8 +3820,8 @@ public class AutoFarmManager {
 
             // 3. Tas kritis (<= 1 slot kosong) di fase kunci bibit
             if (emptySlots <= 1) {
-                // Coba Rolling Plant pita penuh 5 baris dulu
-                if (!fullPTasks.isEmpty() && cropCount >= 64) {
+                // Coba Rolling Plant pita penuh dulu (HANYA saat HARVEST agar tidak loop saat sudah PLANT!)
+                if (phase != Phase.PLANT && !fullPTasks.isEmpty() && cropCount >= 64) {
                     if (tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, true)) {
                         return true;
                     }
@@ -3556,7 +3834,7 @@ public class AutoFarmManager {
                     return false;
                 }
                 // Jika ada pita kosong parsial di belakang -> tanam utk kosongkan slot tanpa menjual bibit wajib!
-                if (cropCount >= 64 && tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, false)) {
+                if (phase != Phase.PLANT && cropCount >= 64 && tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, false)) {
                     return true;
                 }
                 // Jika benar-benar tidak ada pita kosong yang bisa ditanam -> jual agar tidak berhenti
@@ -3585,7 +3863,7 @@ public class AutoFarmManager {
             long now,
             boolean fullBandsOnly
     ) {
-        List<WorkTask> pTasks = buildPlantWorkTasks(profiles, cfg.presetAutoFarmPlantStep, fullBandsOnly, preferHighToLow, false);
+        List<WorkTask> pTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), fullBandsOnly, preferHighToLow, false);
         if (pTasks.isEmpty()) {
             return false;
         }
@@ -3624,7 +3902,7 @@ public class AutoFarmManager {
         if (!Double.isNaN(lastYieldTrackSweep)) {
             double ds = Math.abs(curSweep - lastYieldTrackSweep);
             if (ds > 0.05 && ds < 4.0) {
-                sessionHarvestedBlocksEst += ds * cfg.presetAutoFarmHarvestStep;
+                sessionHarvestedBlocksEst += ds * getEffectiveHarvestStep(cfg);
             }
         }
         lastYieldTrackSweep = curSweep;
@@ -4018,30 +4296,32 @@ public class AutoFarmManager {
         double velY = mc.player.getDeltaMovement().y;
         double predY = curY + velY * 1.5;
 
+        boolean pickupLowGuard = isFullMoneyMode(cfg) && (state == FarmState.VACUUM_LOOT || phase == Phase.PLANT);
+        double targetFlyY = pickupLowGuard
+                ? Math.max(lockedFloorY + 0.15, Math.min(lockedMaxFlyY, lockedFloorY + 0.19))
+                : lockedFlyY;
+
         if (needSneakForPlant) {
-            // #4. Pengunci ketinggian presisi saat TANAM (anti-naik!):
-            // 1. Jika terlalu dekat tanah (< +0.14), beri dorongan singkat 1-tick ke atas agar /fly tidak batal
-            if (curY < lockedFloorY + 0.14) {
+            if (curY < lockedFloorY + 0.13) {
                 mc.options.keyShift.setDown(false);
                 setJumpKeySafe(mc, true, now);
                 return;
             }
-            // 2. Jika karakter terdeteksi naik di atas ketinggian optimal lockedFlyY (+0.18),
-            //    turunkan halus dengan menahan Shift SAJA (Space lepas -> tetap sneak utk Planter III sambil turun pas ke lockedFlyY!)
-            if (predY > lockedFlyY + 0.18 || curY > lockedMaxFlyY + 0.08) {
+            double maxUpTol = pickupLowGuard ? 0.10 : 0.18;
+            if (predY > targetFlyY + maxUpTol || curY > lockedMaxFlyY + 0.08) {
                 setJumpKeySafe(mc, false, now);
                 mc.options.keyShift.setDown(true);
                 return;
             }
-            // 3. Ketinggian pas di lockedFlyY: tekan Space + Shift SERENTAK di tick yg sama (akselerasi Y = 0.00!)
             boolean jumpActive = setJumpKeySafe(mc, true, now);
             mc.options.keyShift.setDown(jumpActive);
         } else {
-            // #4. Kunci rapat di sekitar lockedFlyY optimal (±0.16) agar sebelum masuk TANAM ketinggian sudah datar sempurna!
-            if (predY < lockedFlyY - 0.16) {
+            double tol = pickupLowGuard ? 0.09 : 0.16;
+            double minDescendY = pickupLowGuard ? (lockedFloorY + 0.14) : (lockedFloorY + 0.20);
+            if (predY < targetFlyY - tol) {
                 mc.options.keyShift.setDown(false);
                 setJumpKeySafe(mc, true, now);
-            } else if (predY > lockedFlyY + 0.16 && curY > lockedFloorY + 0.20) {
+            } else if (predY > targetFlyY + tol && curY > minDescendY) {
                 setJumpKeySafe(mc, false, now);
                 mc.options.keyShift.setDown(true);
             } else {
@@ -4076,7 +4356,7 @@ public class AutoFarmManager {
         if (isWaterCoverState(st) || isObstacleTile(mc, pos.getX(), pos.getZ())) {
             return false;
         }
-        int plantRadius = Math.max(1, ModConfig.get().presetAutoFarmPlantStep / 2);
+        int plantRadius = Math.max(1, getEffectivePlantStep(ModConfig.get()) / 2);
 
         if (st.is(Blocks.FARMLAND) || st.is(Blocks.SOUL_SAND)) {
             // Langsung klik jika blok ini kosong, atau masih ada farmland kosong dalam jangkauan AoE Planter
@@ -4481,7 +4761,10 @@ public class AutoFarmManager {
      * agar saat terbang cepat tidak pernah belang/bolong dan saat pelan tidak spam klik berlebih.
      */
     private long getCalibratedClickIntervalMs(Minecraft mc, ModConfig cfg, boolean isPlant) {
-        int step = isPlant ? cfg.presetAutoFarmPlantStep : cfg.presetAutoFarmHarvestStep;
+        int step = isPlant ? getEffectivePlantStep(cfg) : getEffectiveHarvestStep(cfg);
+        if (!isPlant && isFullMoneyMode(cfg)) {
+            return 35L;
+        }
         double calSpeed = getActiveSpeedBps(mc, cfg);
         double liveSpeed = 0.0;
         if (mc != null && mc.player != null) {
@@ -4759,4 +5042,688 @@ public class AutoFarmManager {
         if (res < -180.0F) res += 360.0F;
         return res;
     }
+
+    // ==================== MODE FULL MONEY: DUAL-TOOL AUTO-DETECT, VACUUM & CLEARLAG RADAR ====================
+
+    public boolean isFullMoneyMode(ModConfig cfg) {
+        return cfg != null && "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode);
+    }
+
+    private int getEffectiveHarvestStep(ModConfig cfg) {
+        return isFullMoneyMode(cfg) ? 1 : cfg.presetAutoFarmHarvestStep;
+    }
+
+    private int getEffectivePlantStep(ModConfig cfg) {
+        return isFullMoneyMode(cfg) ? 3 : cfg.presetAutoFarmPlantStep;
+    }
+
+    public String getFullMoneyToolPreview(Minecraft mc) {
+        if (mc == null || mc.player == null) {
+            return "Full Money: Masuk world utk deteksi Pickaxe & Hoe.";
+        }
+        Inventory inv = mc.player.getInventory();
+        CropKind previewCrop = activeCrop;
+        ModConfig cfg = ModConfig.get();
+        if (!"AUTO".equals(cfg.presetAutoFarmCropOverride)) {
+            for (CropKind k : CropKind.values()) {
+                if (k.name().equals(cfg.presetAutoFarmCropOverride)) {
+                    previewCrop = k;
+                    break;
+                }
+            }
+        }
+        int pSlot = findFullMoneyPickaxeSlot(inv);
+        int hSlot = findFullMoneyHoeSlot(inv, previewCrop);
+        if (pSlot >= 0 && hSlot >= 0) {
+            return "Tools ✓: Pick[#" + (pSlot + 1) + "] + Hoe " + previewCrop.displayName + "[#" + (hSlot + 1) + "]";
+        }
+        if (pSlot < 0 && hSlot < 0) {
+            return "⚠ Butuh Pick Fort VII+ & Hoe Planter!";
+        }
+        if (pSlot < 0) {
+            return "⚠ Pick Fort VII+ (non-Telep) tak ada!";
+        }
+        return "⚠ Hoe " + previewCrop.displayName + " Planter tak ada!";
+    }
+
+    private boolean resolveAndValidateFullMoneyTools(Minecraft mc, boolean notifyOnSuccess) {
+        if (mc == null || mc.player == null) {
+            return false;
+        }
+        Inventory inv = mc.player.getInventory();
+        int pSlot = findFullMoneyPickaxeSlot(inv);
+        if (pSlot < 0) {
+            stop(mc, "§c✦ Full Money berhenti: Tidak ditemukan Pickaxe Fortune VII+ (tanpa Telepathy) di hotbar (slot 1–9)!", true);
+            return false;
+        }
+        int hSlot = findFullMoneyHoeSlot(inv, activeCrop);
+        if (hSlot < 0) {
+            stop(mc, "§c✦ Full Money berhenti: Tidak ditemukan Hoe CE " + activeCrop.displayName + " Planter di hotbar (slot 1–9)!", true);
+            return false;
+        }
+        this.fullMoneyPickaxeSlot = pSlot;
+        this.fullMoneyHoeSlot = hSlot;
+        this.fullMoneyPickaxeName = stripColorCodes(inv.getItem(pSlot).getHoverName().getString());
+        this.fullMoneyHoeName = stripColorCodes(inv.getItem(hSlot).getHoverName().getString());
+        if (notifyOnSuccess) {
+            appendFarmLog("[FULL_MONEY_TOOLS] Pickaxe=slot#" + (pSlot + 1) + "(" + fullMoneyPickaxeName
+                    + ") | Hoe=slot#" + (hSlot + 1) + "(" + fullMoneyHoeName + ") crop=" + activeCrop.displayName, false);
+            notifyFarm(mc,
+                    "§6✦ Full Money Tools: §bPick #" + (pSlot + 1) + " (Fort VII+) §7+ §aHoe #" + (hSlot + 1)
+                            + " (" + activeCrop.displayName + " Planter)",
+                    0xFFFFCC44, 5000L);
+        }
+        return true;
+    }
+
+    private boolean ensureFullMoneyToolForPhase(Minecraft mc, Phase targetPhase) {
+        if (mc == null || mc.player == null) {
+            return false;
+        }
+        Inventory inv = mc.player.getInventory();
+        int desiredSlot;
+        if (targetPhase == Phase.HARVEST) {
+            if (fullMoneyPickaxeSlot < 0 || fullMoneyPickaxeSlot > 8 || !isQualifyingFullMoneyPickaxe(inv.getItem(fullMoneyPickaxeSlot))) {
+                fullMoneyPickaxeSlot = findFullMoneyPickaxeSlot(inv);
+                if (fullMoneyPickaxeSlot < 0) {
+                    stop(mc, "§c✦ Full Money berhenti: Pickaxe Fortune VII+ (tanpa Telepathy) hilang dari hotbar!", true);
+                    return false;
+                }
+            }
+            desiredSlot = fullMoneyPickaxeSlot;
+        } else {
+            if (fullMoneyHoeSlot < 0 || fullMoneyHoeSlot > 8 || scoreHoePlanterForCrop(inv.getItem(fullMoneyHoeSlot), activeCrop) <= 0) {
+                fullMoneyHoeSlot = findFullMoneyHoeSlot(inv, activeCrop);
+                if (fullMoneyHoeSlot < 0) {
+                    stop(mc, "§c✦ Full Money berhenti: Hoe CE " + activeCrop.displayName + " Planter hilang dari hotbar!", true);
+                    return false;
+                }
+            }
+            desiredSlot = fullMoneyHoeSlot;
+        }
+        if (inv.getSelectedSlot() != desiredSlot) {
+            inv.setSelectedSlot(desiredSlot);
+        }
+        return true;
+    }
+
+    private boolean checkFullMoneyDualToolDurability(Minecraft mc, ModConfig cfg) {
+        if (cfg.presetAutoRepairEnabled) {
+            return true;
+        }
+        Inventory inv = mc.player.getInventory();
+        int[] slots = {fullMoneyPickaxeSlot, fullMoneyHoeSlot};
+        String[] labels = {"Pickaxe Panen", "Hoe Tanam"};
+        for (int i = 0; i < slots.length; i++) {
+            int s = slots[i];
+            if (s < 0 || s > 8) continue;
+            ItemStack st = inv.getItem(s);
+            if (!st.isEmpty() && !st.has(DataComponents.UNBREAKABLE) && st.isDamageableItem() && st.getMaxDamage() > 0) {
+                int rem = Math.max(0, st.getMaxDamage() - st.getDamageValue());
+                double pct = (rem * 100.0) / st.getMaxDamage();
+                if (pct <= 3.0) {
+                    stop(mc, "§c✦ Full Money berhenti: Durability " + labels[i] + " kritis (<3%)!", true);
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    private int findFullMoneyPickaxeSlot(Inventory inv) {
+        int bestSlot = -1;
+        int bestScore = -1;
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack st = inv.getItem(slot);
+            if (!isQualifyingFullMoneyPickaxe(st)) {
+                continue;
+            }
+            int fort = getFortuneLevel(st);
+            int score = fort * 100;
+            String nameLow = stripColorCodes(st.getHoverName().getString()).toLowerCase(Locale.ROOT);
+            if (nameLow.contains("monsoon")) {
+                score += 50;
+            }
+            if (!st.isDamageableItem()) {
+                score += 20;
+            }
+            if (score > bestScore) {
+                bestScore = score;
+                bestSlot = slot;
+            }
+        }
+        return bestSlot;
+    }
+
+    private boolean isQualifyingFullMoneyPickaxe(ItemStack st) {
+        if (st == null || st.isEmpty() || !isPickaxeStack(st)) {
+            return false;
+        }
+        if (hasTelepathyEnchant(st)) {
+            return false;
+        }
+        return getFortuneLevel(st) >= FULL_MONEY_MIN_FORTUNE;
+    }
+
+    private int findFullMoneyHoeSlot(Inventory inv, CropKind crop) {
+        int bestSlot = -1;
+        int bestScore = 0;
+        for (int slot = 0; slot < 9; slot++) {
+            ItemStack st = inv.getItem(slot);
+            int score = scoreHoePlanterForCrop(st, crop);
+            if (score > bestScore) {
+                bestScore = score;
+                bestSlot = slot;
+            }
+        }
+        return bestSlot;
+    }
+
+    private int scoreHoePlanterForCrop(ItemStack st, CropKind crop) {
+        if (st == null || st.isEmpty() || !isHoeStack(st) || crop == null) {
+            return 0;
+        }
+        List<String> lines = extractTooltipLinesLower(st);
+        boolean matchedExactCrop = false;
+        boolean matchedUniversal = false;
+        int planterLvl = 1;
+
+        for (String line : lines) {
+            if (!PLANTER_WORD_PATTERN.matcher(line).find()) {
+                continue;
+            }
+            Matcher lm = PLANTER_LEVEL_PATTERN.matcher(line);
+            if (lm.find()) {
+                planterLvl = Math.max(planterLvl, parseRomanOrInt(lm.group(1)));
+            }
+            boolean mentionsTarget = lineMatchesCropKeyword(line, crop);
+            boolean mentionsOtherCrop = false;
+            for (CropKind other : CropKind.values()) {
+                if (other != crop && lineMatchesCropKeyword(line, other)) {
+                    mentionsOtherCrop = true;
+                    break;
+                }
+            }
+            if (mentionsTarget) {
+                matchedExactCrop = true;
+            } else if (!mentionsOtherCrop) {
+                matchedUniversal = true;
+            }
+        }
+
+        if (matchedExactCrop) {
+            return 200 + planterLvl * 10;
+        }
+        if (matchedUniversal) {
+            return 100 + planterLvl * 10;
+        }
+        return 0;
+    }
+
+    private boolean lineMatchesCropKeyword(String lowLine, CropKind crop) {
+        return switch (crop) {
+            case CARROT -> lowLine.contains("carrot") || lowLine.contains("wortel");
+            case POTATO -> lowLine.contains("potato") || lowLine.contains("kentang");
+            case WHEAT -> lowLine.contains("wheat") || lowLine.contains("gandum")
+                    || (lowLine.contains("seed") && !lowLine.contains("beet"));
+            case BEETROOT -> lowLine.contains("beetroot") || lowLine.contains("beet");
+            case NETHER_WART -> lowLine.contains("nether wart") || lowLine.contains("nether_wart")
+                    || lowLine.contains("netherwart") || lowLine.contains("wart");
+        };
+    }
+
+    private boolean isPickaxeStack(ItemStack st) {
+        if (st == null || st.isEmpty()) return false;
+        Item it = st.getItem();
+        if (it == Items.NETHERITE_PICKAXE || it == Items.DIAMOND_PICKAXE || it == Items.IRON_PICKAXE
+                || it == Items.GOLDEN_PICKAXE || it == Items.STONE_PICKAXE || it == Items.WOODEN_PICKAXE) {
+            return true;
+        }
+        return it.toString().toLowerCase(Locale.ROOT).contains("pickaxe");
+    }
+
+    private boolean isHoeStack(ItemStack st) {
+        if (st == null || st.isEmpty()) return false;
+        Item it = st.getItem();
+        if (it == Items.NETHERITE_HOE || it == Items.DIAMOND_HOE || it == Items.IRON_HOE
+                || it == Items.GOLDEN_HOE || it == Items.STONE_HOE || it == Items.WOODEN_HOE) {
+            return true;
+        }
+        String id = it.toString().toLowerCase(Locale.ROOT);
+        return id.contains("_hoe") || id.endsWith(":hoe");
+    }
+
+    private int getFortuneLevel(ItemStack st) {
+        int maxLvl = 0;
+        ItemEnchantments ench = st.get(DataComponents.ENCHANTMENTS);
+        if (ench != null && !ench.isEmpty()) {
+            for (var entry : ench.entrySet()) {
+                Holder<Enchantment> holder = entry.getKey();
+                int lvl = entry.getIntValue();
+                String reg = holder.getRegisteredName().toLowerCase(Locale.ROOT);
+                String desc = stripColorCodes(holder.value().description().getString()).toLowerCase(Locale.ROOT);
+                if (reg.endsWith(":fortune") || reg.equals("fortune") || desc.contains("fortune")) {
+                    if (lvl > maxLvl) {
+                        maxLvl = lvl;
+                    }
+                }
+            }
+        }
+        for (String line : extractTooltipLinesLower(st)) {
+            Matcher m = FORTUNE_LORE_PATTERN.matcher(line);
+            if (m.find()) {
+                int lvl = parseRomanOrInt(m.group(1));
+                if (lvl > maxLvl) {
+                    maxLvl = lvl;
+                }
+            }
+        }
+        return maxLvl;
+    }
+
+    private boolean hasTelepathyEnchant(ItemStack st) {
+        for (String line : extractTooltipLinesLower(st)) {
+            if (line.contains("telepathy") || line.contains("telekinesis") || line.contains("magnet")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private List<String> extractTooltipLinesLower(ItemStack st) {
+        List<String> out = new ArrayList<>();
+        if (st == null || st.isEmpty()) {
+            return out;
+        }
+        out.add(stripColorCodes(st.getHoverName().getString()).toLowerCase(Locale.ROOT));
+
+        ItemEnchantments ench = st.get(DataComponents.ENCHANTMENTS);
+        if (ench != null && !ench.isEmpty()) {
+            for (var entry : ench.entrySet()) {
+                Holder<Enchantment> holder = entry.getKey();
+                int lvl = entry.getIntValue();
+                String reg = holder.getRegisteredName().toLowerCase(Locale.ROOT).replace('_', ' ');
+                String desc = stripColorCodes(holder.value().description().getString()).toLowerCase(Locale.ROOT);
+                out.add(reg + " " + lvl);
+                out.add(desc + " " + lvl);
+            }
+        }
+
+        ItemLore lore = st.get(DataComponents.LORE);
+        if (lore != null && !lore.lines().isEmpty()) {
+            for (Component c : lore.lines()) {
+                if (c != null) {
+                    out.add(stripColorCodes(c.getString()).toLowerCase(Locale.ROOT));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static int parseRomanOrInt(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return 0;
+        }
+        String t = raw.trim().toUpperCase(Locale.ROOT);
+        try {
+            return Integer.parseInt(t);
+        } catch (NumberFormatException ignored) {
+        }
+        int total = 0;
+        int prev = 0;
+        for (int i = t.length() - 1; i >= 0; i--) {
+            int val = switch (t.charAt(i)) {
+                case 'I' -> 1;
+                case 'V' -> 5;
+                case 'X' -> 10;
+                case 'L' -> 50;
+                case 'C' -> 100;
+                default -> 0;
+            };
+            if (val == 0) {
+                return 0;
+            }
+            if (val < prev) {
+                total -= val;
+            } else {
+                total += val;
+            }
+            prev = val;
+        }
+        return total;
+    }
+
+    private static String stripColorCodes(String s) {
+        if (s == null || s.isEmpty()) {
+            return "";
+        }
+        return STRIP_COLOR_PATTERN.matcher(s).replaceAll("").trim();
+    }
+
+    // ==================== RADAR CLEARLAG LIVE (SCOREBOARD + CHAT/ACTIONBAR) ====================
+
+    public void onServerGameMessage(Component message) {
+        if (message == null) {
+            return;
+        }
+        String plain = stripColorCodes(message.getString());
+        if (plain.isEmpty()) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (CLEARLAG_CLEARED_PATTERN.matcher(plain).find()) {
+            this.clearLagLastSec = -1;
+            this.clearLagUpdatedMs = now;
+            this.clearLagPanicMode = false;
+            return;
+        }
+        int parsed = parseClearLagSecondsFromLine(plain, true);
+        if (parsed >= 0) {
+            this.clearLagLastSec = parsed;
+            this.clearLagUpdatedMs = now;
+        }
+    }
+
+    private void pollClearLagScoreboard(Minecraft mc, long now) {
+        if (mc == null || mc.level == null || (now - lastClearLagPollMs) < 500L) {
+            return;
+        }
+        lastClearLagPollMs = now;
+        try {
+            Scoreboard sb = mc.level.getScoreboard();
+            Objective sidebar = sb.getDisplayObjective(DisplaySlot.SIDEBAR);
+            if (sidebar == null) {
+                return;
+            }
+            Collection<PlayerScoreEntry> entries = sb.listPlayerScores(sidebar);
+            for (PlayerScoreEntry entry : entries) {
+                String owner = entry.owner();
+                StringBuilder line = new StringBuilder();
+                if (entry.display() != null) {
+                    line.append(entry.display().getString());
+                } else {
+                    PlayerTeam team = sb.getPlayersTeam(owner);
+                    if (team != null) {
+                        line.append(team.getPlayerPrefix().getString());
+                    }
+                    line.append(owner);
+                    if (team != null) {
+                        line.append(team.getPlayerSuffix().getString());
+                    }
+                }
+                String clean = stripColorCodes(line.toString());
+                int parsed = parseClearLagSecondsFromLine(clean, false);
+                if (parsed >= 0) {
+                    this.clearLagLastSec = parsed;
+                    this.clearLagUpdatedMs = now;
+                    if (parsed > CLEARLAG_EMERGENCY_SEC + 4) {
+                        this.clearLagPanicMode = false;
+                    }
+                    return;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private int parseClearLagSecondsFromLine(String cleanText, boolean allowChatWarnPattern) {
+        if (cleanText == null || cleanText.isEmpty()) {
+            return -1;
+        }
+        Matcher m = CLEARLAG_TIME_PATTERN.matcher(cleanText);
+        if (m.find()) {
+            return parseMinSecMatch(m.group(1), m.group(2));
+        }
+        if (allowChatWarnPattern) {
+            Matcher cm = CLEARLAG_CHAT_WARN_PATTERN.matcher(cleanText);
+            if (cm.find()) {
+                return parseMinSecMatch(cm.group(1), cm.group(2));
+            }
+        }
+        return -1;
+    }
+
+    private static int parseMinSecMatch(String minStr, String secStr) {
+        try {
+            int mins = (minStr != null && !minStr.isEmpty()) ? Integer.parseInt(minStr) : 0;
+            int secs = (secStr != null && !secStr.isEmpty()) ? Integer.parseInt(secStr) : 0;
+            int total = mins * 60 + secs;
+            return (total >= 0 && total <= 3600) ? total : -1;
+        } catch (NumberFormatException e) {
+            return -1;
+        }
+    }
+
+    private int getEffectiveClearLagSec(long now) {
+        int baseSec = this.clearLagLastSec;
+        long updatedMs = this.clearLagUpdatedMs;
+        if (baseSec < 0 || updatedMs <= 0L) {
+            return -1;
+        }
+        long elapsedSec = Math.max(0L, (now - updatedMs) / 1000L);
+        int rawRem = baseSec - (int) elapsedSec;
+        // Jika sudah lewat >3 detik dari 0s (ClearLag sudah selesai), otomatis reset agar tidak nyangkut di 0s!
+        if (rawRem < -3) {
+            this.clearLagLastSec = -1;
+            this.clearLagPanicMode = false;
+            return -1;
+        }
+        return Math.max(0, rawRem);
+    }
+
+    private boolean checkAndTriggerClearLagPanic(Minecraft mc, ModConfig cfg, long now) {
+        if (state == FarmState.IDLE || state == FarmState.VACUUM_LOOT
+                || state == FarmState.WAIT_SELL_SETTLE || state == FarmState.FINAL_SELL_COMPLETE
+                || state == FarmState.CALIBRATING_MOTION || state == FarmState.TESTING_RADIUS) {
+            return false;
+        }
+        int clSec = getEffectiveClearLagSec(now);
+        if (clSec < 0 || clSec > CLEARLAG_EMERGENCY_SEC) {
+            return false;
+        }
+        boolean criticalWindow = clSec <= 10;
+        if (phase == Phase.HARVEST || criticalWindow) {
+            LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
+            if (fieldLoot.entityCount() > 0) {
+                releaseKeys(mc, true, false);
+                this.activeTask = null;
+                appendFarmLog("[CLEARLAG_PANIC] Sisa " + clSec + "s! Interupsi panen -> sedot "
+                        + fieldLoot.totalItems() + " item (" + fieldLoot.entityCount() + " entitas)", false);
+                notifyFarm(mc, "§6⚠ ClearLag " + clSec + "s! Sedot " + fieldLoot.totalItems() + " loot di lantai!", 0xFFFF9933, 4200L);
+                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ==================== ENTITY-GUIDED VACUUM LOOT (PICKUP ALTITUDE GUARD) ====================
+
+    private boolean isFarmLootItem(Item it) {
+        return it == Items.CARROT || it == Items.POTATO || it == Items.POISONOUS_POTATO
+                || it == Items.WHEAT || it == Items.WHEAT_SEEDS
+                || it == Items.BEETROOT || it == Items.BEETROOT_SEEDS
+                || it == Items.NETHER_WART;
+    }
+
+    private LootScan scanFarmLootItems(Minecraft mc, boolean fullFarm, int bandRowLowBlk, int bandRowHighBlk) {
+        List<LootDrop> drops = new ArrayList<>();
+        if (mc == null || mc.level == null) {
+            return new LootScan(0, 0, 0, 0, drops);
+        }
+        long now = System.currentTimeMillis();
+        ModConfig cfg = ModConfig.get();
+        double minX = cfg.getAutoFarmMinX() - 1.5;
+        double maxX = cfg.getAutoFarmMaxX() + 2.5;
+        double minZ = cfg.getAutoFarmMinZ() - 1.5;
+        double maxZ = cfg.getAutoFarmMaxZ() + 2.5;
+        double minY = this.lockedFloorY - 1.5;
+        double maxY = this.lockedFloorY + 3.2;
+
+        int totalItems = 0;
+        int seedItems = 0;
+        for (Entity e : mc.level.entitiesForRendering()) {
+            if (!(e instanceof ItemEntity ie) || ie.isRemoved() || !ie.isAlive()) {
+                continue;
+            }
+            Long ignoredUntil = vacuumIgnoredEntities.get(ie.getId());
+            if (ignoredUntil != null && now < ignoredUntil) {
+                continue;
+            }
+            ItemStack st = ie.getItem();
+            if (st.isEmpty() || !isFarmLootItem(st.getItem())) {
+                continue;
+            }
+            double ex = ie.getX();
+            double ey = ie.getY();
+            double ez = ie.getZ();
+            if (ex < minX || ex > maxX || ez < minZ || ez > maxZ || ey < minY || ey > maxY) {
+                continue;
+            }
+            if (!fullFarm) {
+                double shiftCoord = sweepAlongX ? ez : ex;
+                if (shiftCoord < (bandRowLowBlk - 0.5) || shiftCoord > (bandRowHighBlk + 1.5)) {
+                    continue;
+                }
+            }
+            int cnt = st.getCount();
+            boolean isSeed = st.is(activeCrop.seedItem);
+            totalItems += cnt;
+            if (isSeed) {
+                seedItems += cnt;
+            }
+            drops.add(new LootDrop(ie.getId(), ex, ey, ez, cnt, isSeed));
+        }
+        int estStacks = (totalItems <= 0) ? 0 : (int) Math.ceil(totalItems / 64.0);
+        return new LootScan(drops.size(), totalItems, seedItems, estStacks, drops);
+    }
+
+    private void enterVacuumLoot(
+            Minecraft mc,
+            ModConfig cfg,
+            boolean fullFarm,
+            int rowLowBlk,
+            int rowHighBlk,
+            long now,
+            boolean panicClearLag
+    ) {
+        releaseKeys(mc, true, false);
+        this.vacuumFullFarm = fullFarm;
+        this.vacuumRowLowBlk = rowLowBlk;
+        this.vacuumRowHighBlk = rowHighBlk;
+        this.clearLagPanicMode = panicClearLag;
+        this.vacuumTargetEntityId = -1;
+        this.vacuumTargetStartMs = now;
+        this.vacuumStateStartMs = now;
+        this.lastMoveCheckX = mc.player.getX();
+        this.lastMoveCheckZ = mc.player.getZ();
+        this.lastMovedMs = now;
+        this.state = FarmState.VACUUM_LOOT;
+    }
+
+    private void tickVacuumLoot(Minecraft mc, ModConfig cfg, long now) {
+        mc.options.keyAttack.setDown(false);
+        mc.options.keyUse.setDown(false);
+
+        Inventory inv = mc.player.getInventory();
+        int emptySlots = countEmptySlots(inv);
+        int clSec = getEffectiveClearLagSec(now);
+
+        // 1. Dynamic Sell di tengah Vacuum bila tas hampir penuh agar tidak ada 1 item pun yang mental di lantai!
+        if (emptySlots <= 2) {
+            List<RowProfile> profiles = scanAllRowProfiles(mc);
+            int remMature = 0;
+            int curEmpty = 0;
+            for (RowProfile rp : profiles) {
+                if (rp.isHarvestReady() && !exhaustedHarvestRows.contains(rp.rowBlk())) remMature += rp.matureCount();
+                if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmpty += rp.emptyCount();
+            }
+            String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false);
+            if (sellCmd == null && emptySlots == 0) {
+                sellCmd = pickBestSellCommandForInventory(mc, cfg, true);
+            }
+            if (sellCmd != null) {
+                appendFarmLog("[VACUUM_SELL] Tas penuh (" + emptySlots + " slot) saat sedot -> /" + sellCmd, false);
+                queueSmartSell(mc, sellCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                return;
+            }
+        }
+
+        // 2. Pindai target loot aktif (seluruh ladang saat panic/akhir lantai, atau khusus pita sektor yang baru selesai)
+        boolean scanAll = vacuumFullFarm || (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC);
+        LootScan scan = scanFarmLootItems(mc, scanAll, vacuumRowLowBlk, vacuumRowHighBlk);
+
+        if (scan.drops().isEmpty()) {
+            releaseKeys(mc, true, false);
+            if (clearLagPanicMode && clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC) {
+                this.vacuumTargetEntityId = -1;
+                applyFlyAltitudeControl(mc, cfg, false, now);
+                return;
+            }
+            this.clearLagPanicMode = false;
+            this.vacuumTargetEntityId = -1;
+            dispatchNextWorkTask(mc, cfg, now, false);
+            return;
+        }
+
+        if (!clearLagPanicMode && (now - vacuumStateStartMs) > 28_000L) {
+            releaseKeys(mc, true, false);
+            this.vacuumTargetEntityId = -1;
+            dispatchNextWorkTask(mc, cfg, now, false);
+            return;
+        }
+
+        // 3. Pilih tumpukan loot terdekat (nearest-neighbor)
+        double px = mc.player.getX();
+        double pz = mc.player.getZ();
+        LootDrop nearest = scan.drops().get(0);
+        double bestDistSq = Double.POSITIVE_INFINITY;
+        for (LootDrop d : scan.drops()) {
+            double dSq = (d.x() - px) * (d.x() - px) + (d.z() - pz) * (d.z() - pz);
+            if (dSq < bestDistSq) {
+                bestDistSq = dSq;
+                nearest = d;
+            }
+        }
+
+        if (nearest.entityId() != vacuumTargetEntityId) {
+            vacuumTargetEntityId = nearest.entityId();
+            vacuumTargetStartMs = now;
+        } else if ((now - vacuumTargetStartMs) > 2600L) {
+            vacuumIgnoredEntities.put(nearest.entityId(), now + 15_000L);
+            vacuumTargetEntityId = -1;
+            return;
+        }
+
+        // 4. Terbang presisi di ketinggian sedot optimal (+0.19 blok) menuju koordinat loot
+        double dx = nearest.x() - px;
+        double dz = nearest.z() - pz;
+        double dist = Math.hypot(dx, dz);
+        float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        applySmoothTrackingCamera(mc, desiredYaw, 52.0F, 0.72F);
+
+        double yawRad = Math.toRadians(desiredYaw);
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad);
+        double rightZ = -Math.sin(yawRad);
+        Vec3 vel = mc.player.getDeltaMovement();
+        double brake = getCalibratedBrakeTicks(mc, cfg) * 0.65;
+        double predFwd = (dx * fwdX + dz * fwdZ) - (vel.x * fwdX + vel.z * fwdZ) * brake;
+        double predRight = (dx * rightX + dz * rightZ) - (vel.x * rightX + vel.z * rightZ) * brake;
+
+        boolean pressUp = predFwd > 0.12 || dist > 0.85;
+        boolean allowSprint = pressUp && !"WALK".equals(cfg.presetAutoFarmMoveMode) && dist > 4.2;
+        mc.options.keyUp.setDown(pressUp);
+        mc.options.keyDown.setDown(!pressUp && predFwd < -0.18);
+        mc.options.keyRight.setDown(predRight > 0.14);
+        mc.options.keyLeft.setDown(predRight < -0.14);
+        mc.options.keySprint.setDown(allowSprint);
+        if (allowSprint) {
+            mc.player.setSprinting(true);
+        }
+        applyFlyAltitudeControl(mc, cfg, false, now);
+        keysControlled = true;
+    }
+
 }

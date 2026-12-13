@@ -400,10 +400,11 @@ public class PresetMacroScreen extends Screen {
             case PRESET_FARM -> {
                 int halfR = (rightW - 4) / 2;
 
-                // Baris 1: Siklus (Penuh / Panen / Tanam) & Gerak (Fly / Lari / Jalan)
+                // Baris 1: Siklus (Penuh / Panen / Tanam / Full Money) & Gerak (Fly / Lari / Jalan)
                 String cycleLabel = switch (cfg.presetAutoFarmCycleMode) {
                     case "HARVEST" -> "Siklus: Panen";
                     case "PLANT" -> "Siklus: Tanam";
+                    case "FULL_MONEY" -> "Siklus: Full Money";
                     default -> "Siklus: Penuh";
                 };
                 this.addRenderableWidget(Button.builder(
@@ -414,6 +415,7 @@ public class PresetMacroScreen extends Screen {
                             cfg.presetAutoFarmCycleMode = switch (cfg.presetAutoFarmCycleMode) {
                                 case "FULL" -> "HARVEST";
                                 case "HARVEST" -> "PLANT";
+                                case "PLANT" -> "FULL_MONEY";
                                 default -> "FULL";
                             };
                             ModConfig.save();
@@ -772,8 +774,10 @@ public class PresetMacroScreen extends Screen {
                     int wX = cfg.getAutoFarmWidthX();
                     int lZ = cfg.getAutoFarmLengthZ();
                     int sec = AutoFarmManager.estimateSectorCount(cfg, AutoFarmManager.countCurrentUsableSlots(this.minecraft));
-                    areaLine = "Area: " + wX + "×" + lZ + " (~" + sec + " sek) | Step "
-                            + cfg.presetAutoFarmHarvestStep + "/" + cfg.presetAutoFarmPlantStep;
+                    String stepTag = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
+                            ? "1×1/3×3 ($)"
+                            : (cfg.presetAutoFarmHarvestStep + "/" + cfg.presetAutoFarmPlantStep);
+                    areaLine = "Area: " + wX + "×" + lZ + " (~" + sec + " sek) | Step " + stepTag;
                     areaColor = 0xFF55FF77;
                 } else {
                     areaLine = "Area: Belum diset (Setup Gold ON -> Shift+Klik)";
@@ -784,7 +788,11 @@ public class PresetMacroScreen extends Screen {
                         : "Kalibrasi Gerak: Belum (buka Atur & Kalibrasi)";
                 graphics.text(this.font, Component.literal(areaLine), rightX, cfgY + 76, areaColor);
                 graphics.text(this.font, Component.literal(calLine), rightX, cfgY + 90, 0xFF99AABB);
-                graphics.text(this.font, Component.literal("All Crops + Smart Sell + Bel 1s saat selesai."), rightX, cfgY + 104, 0xFF8899AA);
+                String farmFooter = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
+                        ? "Full Money: Auto Pick Fort VII + Hoe Planter + ClearLag AI."
+                        : "All Crops + Smart Sell + Bel 1s saat selesai.";
+                graphics.text(this.font, Component.literal(farmFooter), rightX, cfgY + 104,
+                        "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? 0xFFFFDD66 : 0xFF8899AA);
             }
         }
 

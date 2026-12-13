@@ -276,7 +276,8 @@ public class ModConfig {
 
         if (!"FULL".equals(presetAutoFarmCycleMode)
                 && !"HARVEST".equals(presetAutoFarmCycleMode)
-                && !"PLANT".equals(presetAutoFarmCycleMode)) {
+                && !"PLANT".equals(presetAutoFarmCycleMode)
+                && !"FULL_MONEY".equals(presetAutoFarmCycleMode)) {
             presetAutoFarmCycleMode = "FULL";
         }
         if (!"FLY".equals(presetAutoFarmMoveMode)

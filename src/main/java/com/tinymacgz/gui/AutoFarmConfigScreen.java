@@ -321,7 +321,13 @@ public class AutoFarmConfigScreen extends Screen {
         } else {
             graphics.text(this.font, Component.literal("⚠ Tambah {item} agar bibit tak terjual!"), rightX, ry + 33, 0xFFFFAA44);
         }
-        graphics.text(this.font, Component.literal("Selesai 1 lantai: Stop + Bel 1 detik."), rightX, ry + 45, 0xFF8899AA);
+        if ("FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)) {
+            String toolPreview = AutoFarmManager.getInstance().getFullMoneyToolPreview(this.minecraft);
+            graphics.text(this.font, Component.literal(toolPreview), rightX, ry + 45,
+                    toolPreview.contains("✓") ? 0xFF55FF88 : 0xFFFFAA55);
+        } else {
+            graphics.text(this.font, Component.literal("Selesai 1 lantai: Stop + Bel 1 detik."), rightX, ry + 45, 0xFF8899AA);
+        }
 
         if (!feedbackText.isEmpty()) {
             graphics.text(this.font, Component.literal(feedbackText), rightX, panelTop + panelHeight - 44, 0xFF55FF77);
