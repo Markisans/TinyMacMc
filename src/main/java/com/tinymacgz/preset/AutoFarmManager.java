@@ -7,6 +7,7 @@ import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.PlayerInfo;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.core.BlockPos;
+import net.minecraft.core.Direction;
 import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
@@ -434,9 +435,11 @@ public class AutoFarmManager {
     private long vacuumLastProgressMs = 0L;
     private long vacuumLastPickupMs = 0L;
     private int vacuumLastEntityCount = -1;
-    // CHANGED: Throttle timestamps to prevent per-tick full-farm row scans during sell/ClearLag wait
+    // CHANGED: Throttle timestamps + 1x1 hysteresis sprint flag + reusable MutableBlockPos for 0-alloc row assist
     private long lastSmartSellRowScanMs = 0L;
     private long lastVacuumRowScanMs = 0L;
+    private boolean harvest1x1Sprinting = false;
+    private final BlockPos.MutableBlockPos rowAssistMutPos = new BlockPos.MutableBlockPos();
     private final Map<Integer, Long> vacuumIgnoredEntities = new HashMap<>();
     private int sectorSeedNeeded = 0;
     private int sectorHarvestedStrips = 0;
@@ -1057,6 +1060,7 @@ public class AutoFarmManager {
         vacuumLastEntityCount = -1;
         lastSmartSellRowScanMs = 0L;
         lastVacuumRowScanMs = 0L;
+        harvest1x1Sprinting = false;
         vacuumIgnoredEntities.clear();
         bellRingsRemaining = 0;
     }
@@ -1132,6 +1136,7 @@ public class AutoFarmManager {
         vacuumLastEntityCount = -1;
         lastSmartSellRowScanMs = 0L;
         lastVacuumRowScanMs = 0L;
+        harvest1x1Sprinting = false;
         vacuumIgnoredEntities.clear();
 
         ModConfig cfg = ModConfig.get();
@@ -1425,6 +1430,7 @@ public class AutoFarmManager {
         this.vacuumLastEntityCount = -1;
         this.lastSmartSellRowScanMs = 0L;
         this.lastVacuumRowScanMs = 0L;
+        this.harvest1x1Sprinting = false;
         this.vacuumIgnoredEntities.clear();
         if (fullMoney) {
             pollClearLagScoreboard(mc, now);
@@ -3062,8 +3068,10 @@ public class AutoFarmManager {
             boolean canSprintPhase;
             if (phase == Phase.HARVEST) {
                 if (effH <= 1) {
-                    // CHANGED: Use pure AutoFarmLogic velocity-capped Sprint-Fly (~18-19 b/s, <0.94 blk/tick)
-                    canSprintPhase = AutoFarmLogic.shouldSprintHarvest1x1(revisitSlowMode, obstacleAheadOnCenter, velSweep);
+                    // CHANGED: Hysteresis velocity-capped Sprint-Fly [0.80..0.91] (~16.5-17.5 b/s, 0 FOV stutter, 0 skipped blocks)
+                    harvest1x1Sprinting = AutoFarmLogic.shouldSprintHarvest1x1(
+                            revisitSlowMode, obstacleAheadOnCenter, velSweep, harvest1x1Sprinting);
+                    canSprintPhase = harvest1x1Sprinting;
                 } else {
                     canSprintPhase = !revisitSlowMode
                             && !obstacleAheadOnCenter;
@@ -3556,6 +3564,7 @@ public class AutoFarmManager {
         this.activeTask = null;
         this.currentStripRevisits = 0;
         this.revisitSlowMode = false;
+        this.harvest1x1Sprinting = false;
         this.activeFlightShift = Double.NaN;
         this.activeStartSweep = Double.NaN;
         this.activeEndSweep = Double.NaN;
@@ -4272,20 +4281,42 @@ public class AutoFarmManager {
         boolean mouseGrabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
 
         if (phase == Phase.HARVEST) {
-            // HARVEST IX: Klik Kiri biasa (TANPA Shift), HANYA jika crosshair membidik blok tanaman!
-            // Gunakan real click pulse (MouseHandlerInvoker) agar menembus destroyDelay=5 tick vanilla saat Sprint-Fly!
             applyFlyAltitudeControl(mc, cfg, false, now);
             mc.options.keyUse.setDown(false);
+            int effHStep = getEffectiveHarvestStep(cfg);
             BlockPos cropPos = getCrosshairCropPos(mc);
+            Direction breakFace = Direction.UP;
+            boolean usedRowAssist = false;
+
+            if (cropPos != null && mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
+                breakFace = bhr.getDirection();
+            } else if (cropPos == null && effHStep <= 1 && state == FarmState.SWEEP_STRIP) {
+                // CHANGED: 1x1 Row-Target Assist when crosshair hits the 9/16 farmland gap (max 1 block/tick, strictly on active row within 4.05 reach)
+                cropPos = findRowAssistCropPos(mc, now);
+                usedRowAssist = (cropPos != null);
+            }
+
             if (cropPos != null) {
                 boolean newBlock = !cropPos.equals(lastHarvestPulsePos);
                 long elapsed = now - lastHarvestPulseMs;
-                int effHStep = getEffectiveHarvestStep(cfg);
                 long harvestIntervalMs = (effHStep <= 1 && newBlock) ? 0L : getCalibratedClickIntervalMs(mc, cfg, false);
-                long sameBlockRetryMs = (effHStep <= 1) ? 110L : (harvestIntervalMs + 65L);
+                long sameBlockRetryMs = (effHStep <= 1) ? 105L : (harvestIntervalMs + 65L);
                 boolean readyToClick = (newBlock && elapsed >= harvestIntervalMs) || elapsed >= sameBlockRetryMs;
 
-                if (mouseGrabbed) {
+                // CHANGED: For 1x1 harvest, ALWAYS use direct 0-lag startDestroyBlock + swing (eliminates 1-tick pulseRealMouseClick lag that caused checkerboard skips!)
+                if (effHStep <= 1 && mc.gameMode != null) {
+                    mc.options.keyAttack.setDown(false);
+                    if (readyToClick) {
+                        mc.gameMode.startDestroyBlock(cropPos, breakFace);
+                        mc.player.swing(InteractionHand.MAIN_HAND);
+                        lastHarvestPulseMs = now;
+                        lastHarvestPulsePos = cropPos;
+                        stripClicksFired++;
+                        return true;
+                    } else {
+                        stripSkipCooldown++;
+                    }
+                } else if (mouseGrabbed && !usedRowAssist) {
                     mc.options.keyAttack.setDown(false);
                     if (readyToClick) {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
@@ -4298,7 +4329,6 @@ public class AutoFarmManager {
                     }
                 } else if (mc.gameMode != null && mc.hitResult instanceof BlockHitResult bhr
                         && bhr.getType() == HitResult.Type.BLOCK && bhr.getBlockPos().equals(cropPos)) {
-                    // Saat di-minimize / Alt-Tab: pecah langsung tiap blok baru 20 TPS (tembus destroyDelay 5-tick vanilla!)
                     mc.options.keyAttack.setDown(false);
                     if (readyToClick) {
                         mc.gameMode.startDestroyBlock(cropPos, bhr.getDirection());
@@ -4385,6 +4415,65 @@ public class AutoFarmManager {
             return null;
         }
         return isMatureCropState(st) ? pos : null;
+    }
+
+    /**
+     * CHANGED: Fallback 1x1 row targeter when crosshair momentarily touches the farmland gap between broken crops.
+     * Scans strictly along the active row from trailing (-1.1 blk) to front (+3.4 blk) within 4.05 3D reach so
+     * Sprint-Fly 1x1 leaves 0 skipped crops behind and avoids costly mid-strip stops / Ulang revisits.
+     */
+    private BlockPos findRowAssistCropPos(Minecraft mc, long now) {
+        if (mc == null || mc.level == null || mc.player == null) {
+            return null;
+        }
+        double plannedShift = getActiveStripShift();
+        if (Double.isNaN(plannedShift)) {
+            return null;
+        }
+        int rowBlk = (int) Math.floor(plannedShift);
+        int cropY = this.lockedFloorBlockY + 1;
+        double curSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+        int swMinBlk = (int) Math.floor(sweepMin);
+        int swMaxBlk = (int) Math.ceil(sweepMax) - 1;
+
+        double eyeX = mc.player.getX();
+        double eyeY = mc.player.getEyeY();
+        double eyeZ = mc.player.getZ();
+        double maxReachSq = 4.05 * 4.05;
+
+        // Scan trailing-to-front along currentSweepDir so any crop about to pass under us is caught FIRST!
+        int startOff = -1;
+        int endOff = 4;
+        for (int step = startOff; step <= endOff; step++) {
+            int s = (int) Math.floor(curSweep) + step * currentSweepDir;
+            if (s < swMinBlk || s > swMaxBlk) {
+                continue;
+            }
+            int bx = sweepAlongX ? s : rowBlk;
+            int bz = sweepAlongX ? rowBlk : s;
+            rowAssistMutPos.set(bx, cropY, bz);
+            if (!mc.level.hasChunkAt(rowAssistMutPos)) {
+                continue;
+            }
+            BlockState st = mc.level.getBlockState(rowAssistMutPos);
+            if (!isMatureCropState(st) || isWaterCoverState(st)) {
+                continue;
+            }
+            if (lastHarvestPulsePos != null
+                    && lastHarvestPulsePos.getX() == bx
+                    && lastHarvestPulsePos.getY() == cropY
+                    && lastHarvestPulsePos.getZ() == bz
+                    && (now - lastHarvestPulseMs) < 105L) {
+                continue;
+            }
+            double dx = (bx + 0.5) - eyeX;
+            double dy = (cropY + 0.35) - eyeY;
+            double dz = (bz + 0.5) - eyeZ;
+            if (dx * dx + dy * dy + dz * dz <= maxReachSq) {
+                return rowAssistMutPos.immutable();
+            }
+        }
+        return null;
     }
 
     private boolean isCrosshairOnImmatureCrop(Minecraft mc) {
@@ -5609,18 +5698,20 @@ public class AutoFarmManager {
             Collection<PlayerScoreEntry> entries = sb.listPlayerScores(sidebar);
             for (PlayerScoreEntry entry : entries) {
                 String owner = entry.owner();
+                // CHANGED: Always combine team prefix + display/owner + team suffix for modern Paper/TAB scoreboards
                 StringBuilder line = new StringBuilder();
+                PlayerTeam team = sb.getPlayersTeam(owner);
+                if (team != null) {
+                    line.append(team.getPlayerPrefix().getString());
+                }
                 if (entry.display() != null) {
-                    line.append(entry.display().getString());
+                    String disp = entry.display().getString();
+                    line.append(disp.isEmpty() ? owner : disp);
                 } else {
-                    PlayerTeam team = sb.getPlayersTeam(owner);
-                    if (team != null) {
-                        line.append(team.getPlayerPrefix().getString());
-                    }
                     line.append(owner);
-                    if (team != null) {
-                        line.append(team.getPlayerSuffix().getString());
-                    }
+                }
+                if (team != null) {
+                    line.append(team.getPlayerSuffix().getString());
                 }
                 String clean = stripColorCodes(line.toString());
                 int parsed = parseClearLagSecondsFromLine(clean, false);

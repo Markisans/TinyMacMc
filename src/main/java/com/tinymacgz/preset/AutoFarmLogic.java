@@ -9,11 +9,32 @@ public final class AutoFarmLogic {
     }
 
     /**
-     * Adaptive velocity-capped Sprint-Fly for 1x1 harvesting:
-     * keeps movement below 0.94 blocks/tick so every crop block is visited at 20 TPS.
+     * Hysteresis-based velocity-capped Sprint-Fly for 1x1 harvesting (~16.5-17.5 b/s):
+     * - Turns sprint ON when velSweep < 0.80 blocks/tick
+     * - Turns sprint OFF when velSweep >= 0.91 blocks/tick
+     * Prevents rapid 2-tick sprint packet/FOV oscillation while staying strictly below 1.0 block/tick.
+     */
+    // CHANGED: Added hysteresis band [0.80..0.91] to stop rapid sprint toggling & FOV pulsing
+    public static boolean shouldSprintHarvest1x1(
+            boolean revisitSlowMode,
+            boolean obstacleAhead,
+            double velSweep,
+            boolean currentlySprinting
+    ) {
+        if (revisitSlowMode || obstacleAhead) {
+            return false;
+        }
+        if (currentlySprinting) {
+            return velSweep < 0.91;
+        }
+        return velSweep < 0.80;
+    }
+
+    /**
+     * Backward-compatible overload without explicit hysteresis state.
      */
     public static boolean shouldSprintHarvest1x1(boolean revisitSlowMode, boolean obstacleAhead, double velSweep) {
-        return !revisitSlowMode && !obstacleAhead && velSweep < 0.94;
+        return shouldSprintHarvest1x1(revisitSlowMode, obstacleAhead, velSweep, false);
     }
 
     /**
