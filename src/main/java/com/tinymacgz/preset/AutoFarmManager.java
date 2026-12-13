@@ -11,6 +11,7 @@ import net.minecraft.core.Holder;
 import net.minecraft.core.component.DataComponents;
 import net.minecraft.network.chat.Component;
 import net.minecraft.sounds.SoundEvents;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.player.Inventory;
@@ -201,14 +202,14 @@ public class AutoFarmManager {
             if (matureCount <= 0 || farmSpots <= 0) {
                 return false;
             }
-            if (matureRatio() >= 0.35) {
+            if (matureRatio() >= 0.30 || matureCount >= 12) {
                 return true;
             }
-            if (emptyCount >= 10 && youngCount <= farmSpots * 0.25) {
+            if (emptyCount >= 8 && youngCount <= farmSpots * 0.35) {
                 return true;
             }
             int planted = matureCount + youngCount;
-            return planted > 0 && (matureCount / (double) planted) >= 0.50 && matureCount >= 4;
+            return planted > 0 && (matureCount / (double) planted) >= 0.45 && matureCount >= 3;
         }
 
         boolean isUnknownMaturity() {
@@ -343,6 +344,7 @@ public class AutoFarmManager {
     private boolean layerAuditMode = false;
     private int layerAuditPasses = 0;
     private final List<Double> layerAuditJustHarvestedCenters = new ArrayList<>();
+    private int finalAuditRecoveryPasses = 0;
     private boolean pendingFinalSellBeforeStop = false;
     private boolean finalSellSucceeded = false;
 
@@ -432,6 +434,9 @@ public class AutoFarmManager {
     private long vacuumLastProgressMs = 0L;
     private long vacuumLastPickupMs = 0L;
     private int vacuumLastEntityCount = -1;
+    // CHANGED: Throttle timestamps to prevent per-tick full-farm row scans during sell/ClearLag wait
+    private long lastSmartSellRowScanMs = 0L;
+    private long lastVacuumRowScanMs = 0L;
     private final Map<Integer, Long> vacuumIgnoredEntities = new HashMap<>();
     private int sectorSeedNeeded = 0;
     private int sectorHarvestedStrips = 0;
@@ -1018,6 +1023,7 @@ public class AutoFarmManager {
         layerAuditMode = false;
         layerAuditPasses = 0;
         layerAuditJustHarvestedCenters.clear();
+        finalAuditRecoveryPasses = 0;
         pendingFinalSellBeforeStop = false;
         finalSellSucceeded = false;
         floorGrid = null;
@@ -1049,6 +1055,8 @@ public class AutoFarmManager {
         vacuumLastProgressMs = 0L;
         vacuumLastPickupMs = 0L;
         vacuumLastEntityCount = -1;
+        lastSmartSellRowScanMs = 0L;
+        lastVacuumRowScanMs = 0L;
         vacuumIgnoredEntities.clear();
         bellRingsRemaining = 0;
     }
@@ -1092,6 +1100,7 @@ public class AutoFarmManager {
         layerAuditMode = false;
         layerAuditPasses = 0;
         layerAuditJustHarvestedCenters.clear();
+        finalAuditRecoveryPasses = 0;
         pendingFinalSellBeforeStop = false;
         finalSellSucceeded = false;
         floorGrid = null;
@@ -1121,6 +1130,8 @@ public class AutoFarmManager {
         vacuumLastProgressMs = 0L;
         vacuumLastPickupMs = 0L;
         vacuumLastEntityCount = -1;
+        lastSmartSellRowScanMs = 0L;
+        lastVacuumRowScanMs = 0L;
         vacuumIgnoredEntities.clear();
 
         ModConfig cfg = ModConfig.get();
@@ -1412,6 +1423,8 @@ public class AutoFarmManager {
         this.vacuumLastProgressMs = 0L;
         this.vacuumLastPickupMs = 0L;
         this.vacuumLastEntityCount = -1;
+        this.lastSmartSellRowScanMs = 0L;
+        this.lastVacuumRowScanMs = 0L;
         this.vacuumIgnoredEntities.clear();
         if (fullMoney) {
             pollClearLagScoreboard(mc, now);
@@ -1464,6 +1477,7 @@ public class AutoFarmManager {
         this.layerAuditMode = false;
         this.layerAuditPasses = 0;
         this.layerAuditJustHarvestedCenters.clear();
+        this.finalAuditRecoveryPasses = 0;
         this.pendingFinalSellBeforeStop = false;
         this.finalSellSucceeded = false;
         this.edgeCloseTicks = 0;
@@ -1519,6 +1533,9 @@ public class AutoFarmManager {
         int floorY = this.lockedFloorBlockY;
         int cropY = floorY + 1;
 
+        // CHANGED: Reuse MutableBlockPos to avoid thousands of BlockPos allocations per full-farm scan
+        BlockPos.MutableBlockPos fp = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos cp = new BlockPos.MutableBlockPos();
         for (int rowBlk = shMinBlk; rowBlk <= shMaxBlk; rowBlk++) {
             int farm = 0;
             int mature = 0;
@@ -1533,20 +1550,22 @@ public class AutoFarmManager {
             for (int s = swMinBlk; s <= swMaxBlk; s++) {
                 int bx = sweepAlongX ? s : rowBlk;
                 int bz = sweepAlongX ? rowBlk : s;
-                if (isObstacleTile(mc, bx, bz)) {
-                    continue;
-                }
-                BlockPos fp = new BlockPos(bx, floorY, bz);
+                fp.set(bx, floorY, bz);
                 if (!mc.level.hasChunkAt(fp)) {
                     unloaded++;
                     continue;
                 }
+                cp.set(bx, cropY, bz);
+                BlockState cst = mc.level.getBlockState(cp);
+                boolean liveCropHere = isCropState(cst);
+                if (!liveCropHere && isObstacleTile(mc, bx, bz)) {
+                    continue;
+                }
                 BlockState fst = mc.level.getBlockState(fp);
-                if (!fst.is(Blocks.FARMLAND) && !fst.is(Blocks.SOUL_SAND)) {
+                if (!liveCropHere && !fst.is(Blocks.FARMLAND) && !fst.is(Blocks.SOUL_SAND)) {
                     continue;
                 }
                 farm++;
-                BlockState cst = mc.level.getBlockState(new BlockPos(bx, cropY, bz));
                 double swC = s + 0.5;
                 if (isCropState(cst)) {
                     if (isMatureCropState(cst)) {
@@ -1579,6 +1598,16 @@ public class AutoFarmManager {
      * masing-masing dengan Segment Clamping (hanya menyapu segmen yang masih punya tanaman matang!).
      */
     private List<WorkTask> buildHarvestWorkTasks(List<RowProfile> profiles, int stepH, boolean preferHighToLow) {
+        return buildHarvestWorkTasks(profiles, stepH, preferHighToLow, false);
+    }
+
+    // CHANGED: Added includePartialMature overload using AutoFarmLogic so final audit recovery never drops 4..11 mature rows
+    private List<WorkTask> buildHarvestWorkTasks(
+            List<RowProfile> profiles,
+            int stepH,
+            boolean preferHighToLow,
+            boolean includePartialMature
+    ) {
         List<WorkTask> tasks = new ArrayList<>();
         int n = profiles.size();
         if (n == 0) return tasks;
@@ -1586,7 +1615,9 @@ public class AutoFarmManager {
         boolean[] eligible = new boolean[n];
         for (int i = 0; i < n; i++) {
             RowProfile p = profiles.get(i);
-            eligible[i] = (p.isHarvestReady() || p.isUnknownMaturity()) && !exhaustedHarvestRows.contains(p.rowBlk());
+            eligible[i] = AutoFarmLogic.isRowEligibleForHarvest(
+                    p.isHarvestReady(), p.matureCount(), p.matureRatio(), p.isUnknownMaturity(), includePartialMature)
+                    && !exhaustedHarvestRows.contains(p.rowBlk());
         }
 
         int rad = Math.max(0, stepH / 2);
@@ -1854,7 +1885,7 @@ public class AutoFarmManager {
      * -> meluncurkannya dengan Forward Sprint-Fly dan Segment Clamping, atau menyelesaikan sesi bila seluruh layer tuntas!
      */
     private void dispatchNextWorkTask(Minecraft mc, ModConfig cfg, long now, boolean isInitialStart) {
-        int maxDispatches = isFullMoneyMode(cfg) ? 1200 : 260;
+        int maxDispatches = isFullMoneyMode(cfg) ? 2500 : 500;
         if (++consecutivePlannerDispatches > maxDispatches) {
             appendFarmLog("[PLANNER_FAILSAFE] Batas maksimum " + maxDispatches + " tugas dalam 1 sesi tercapai.", false);
             finishWithLayerAuditSummary(mc, cfg, now);
@@ -1970,6 +2001,20 @@ public class AutoFarmManager {
                     }
                     if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
                         chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                    } else if (!hTasks.isEmpty() && AutoFarmLogic.shouldHoldNewHarvestBeforeClearLag(clSec, CLEARLAG_EMERGENCY_SEC, 5)) {
+                        // CHANGED: Do not start a new harvest strip at 23..27s right before 22s panic; proactively sell or wait cleanly
+                        if (emptySlots <= Math.max(effSafeSlots + 2, usableSlots / 2)) {
+                            String clSell = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, false);
+                            if (clSell != null) {
+                                appendFarmLog("[CLEARLAG_PRE_HOLD_SELL] Sisa " + clSec + "s -> jual proaktif /" + clSell, false);
+                                this.clearLagPanicMode = true;
+                                this.vacuumFullFarm = true;
+                                queueSmartSell(mc, clSell, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                                return;
+                            }
+                        }
+                        enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
+                        return;
                     }
                 }
 
@@ -2246,6 +2291,9 @@ public class AutoFarmManager {
         double minMatSw = Double.POSITIVE_INFINITY;
         double maxMatSw = Double.NEGATIVE_INFINITY;
 
+        // CHANGED: Reuse MutableBlockPos in scanBandMatureExact
+        BlockPos.MutableBlockPos floorPos = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos cropPosMut = new BlockPos.MutableBlockPos();
         for (int s = sMin; s <= sMax; s++) {
             for (int rowBlk = rowLowBlk; rowBlk <= rowHighBlk; rowBlk++) {
                 int rIdx = rowBlk - rowLowBlk;
@@ -2254,13 +2302,14 @@ public class AutoFarmManager {
                 if (isObstacleTile(mc, bx, bz)) {
                     continue;
                 }
-                BlockPos floorPos = new BlockPos(bx, floorY, bz);
+                floorPos.set(bx, floorY, bz);
                 if (!mc.level.hasChunkAt(floorPos)) {
                     unloadedSpots++;
                     continue;
                 }
                 BlockState floorSt = mc.level.getBlockState(floorPos);
-                BlockState cropSt = mc.level.getBlockState(new BlockPos(bx, cropY, bz));
+                cropPosMut.set(bx, cropY, bz);
+                BlockState cropSt = mc.level.getBlockState(cropPosMut);
                 if (isCropState(cropSt)) {
                     totalFarmSpots++;
                     rowFarmSpots[rIdx]++;
@@ -2416,9 +2465,12 @@ public class AutoFarmManager {
         int empty = 0;
         int unloaded = 0;
 
+        // CHANGED: Reuse MutableBlockPos in auditFullLayer
+        BlockPos.MutableBlockPos fp = new BlockPos.MutableBlockPos();
+        BlockPos.MutableBlockPos cp = new BlockPos.MutableBlockPos();
         for (int x = xMin; x <= xMax; x++) {
             for (int z = zMin; z <= zMax; z++) {
-                BlockPos fp = new BlockPos(x, floorY, z);
+                fp.set(x, floorY, z);
                 if (!mc.level.hasChunkAt(fp)) {
                     unloaded++;
                     continue;
@@ -2428,7 +2480,8 @@ public class AutoFarmManager {
                     continue;
                 }
                 totalFarmland++;
-                BlockState cst = mc.level.getBlockState(new BlockPos(x, cropY, z));
+                cp.set(x, cropY, z);
+                BlockState cst = mc.level.getBlockState(cp);
                 if (isCropState(cst)) {
                     if (isMatureCropState(cst)) {
                         mature++;
@@ -2505,6 +2558,9 @@ public class AutoFarmManager {
         }
         BlockState floorSt = mc.level.getBlockState(fp);
         BlockState aboveSt = mc.level.getBlockState(fp.above());
+        if (isCropState(aboveSt)) {
+            return CELL_FARMLAND;
+        }
         if (isWaterCoverState(floorSt) || isWaterCoverState(aboveSt)) {
             return CELL_OBSTACLE;
         }
@@ -2711,10 +2767,9 @@ public class AutoFarmManager {
                 && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                 && Math.abs(errRight) < (navIsTransitMode ? 1.6 : 1.2)
                 && predFwd > (navIsTransitMode ? Math.max(2.0, sprintLead * 0.85) : sprintLead);
+        // CHANGED: Explicitly setSprinting(false) so releasing keySprint while holding W actually stops Sprint-Fly
         mc.options.keySprint.setDown(allowSprint);
-        if (allowSprint) {
-            mc.player.setSprinting(true);
-        }
+        mc.player.setSprinting(allowSprint);
         mc.options.keyAttack.setDown(false);
         mc.options.keyUse.setDown(false);
         applyFlyAltitudeControl(mc, cfg, false, now);
@@ -2963,7 +3018,9 @@ public class AutoFarmManager {
         float lockedYaw = getSweepYaw(currentSweepDir);
         float aimYaw = lockedYaw;
         float aimPitch = computeSmoothEdgePitch(mc, cfg, distFromStart, remainingSweep);
-        boolean obstacleAheadOnCenter = hasObstacleAheadOnCenterRow(mc, curSweep, desiredShift, 0.8, 4.2);
+        int effHarvestStepNow = getEffectiveHarvestStep(cfg);
+        double obsLookAhead = (phase == Phase.HARVEST && effHarvestStepNow <= 1) ? 2.0 : 4.2;
+        boolean obstacleAheadOnCenter = hasObstacleAheadOnCenterRow(mc, curSweep, desiredShift, 0.6, obsLookAhead);
 
         if (phase == Phase.HARVEST && (isCrosshairOnWaterCover(mc) || isCrosshairOnMappedObstacle(mc))) {
             // Crosshair menyentuh air/slab/stair -> arahkan langsung ke wortel matang di sebelah/depannya!
@@ -3002,11 +3059,19 @@ public class AutoFarmManager {
         if (isFlying) {
             int effH = getEffectiveHarvestStep(cfg);
             int effP = getEffectivePlantStep(cfg);
-            boolean canSprintPhase = !revisitSlowMode
-                    && !(phase == Phase.HARVEST && obstacleAheadOnCenter)
-                    && ((phase == Phase.HARVEST)
-                        ? (effH >= 3 && (mouseGrabbed || effH >= 5))
-                        : (effP >= 3 && (mouseGrabbed || effP >= 5)));
+            boolean canSprintPhase;
+            if (phase == Phase.HARVEST) {
+                if (effH <= 1) {
+                    // CHANGED: Use pure AutoFarmLogic velocity-capped Sprint-Fly (~18-19 b/s, <0.94 blk/tick)
+                    canSprintPhase = AutoFarmLogic.shouldSprintHarvest1x1(revisitSlowMode, obstacleAheadOnCenter, velSweep);
+                } else {
+                    canSprintPhase = !revisitSlowMode
+                            && !obstacleAheadOnCenter;
+                }
+            } else {
+                canSprintPhase = !revisitSlowMode
+                        && (effP >= 3 && (mouseGrabbed || effP >= 5));
+            }
             shouldSprint = pressUp
                     && !"WALK".equals(cfg.presetAutoFarmMoveMode)
                     && canSprintPhase
@@ -3036,10 +3101,9 @@ public class AutoFarmManager {
         mc.options.keyDown.setDown(!holdForPlantShift && predRemaining < -0.15);
         mc.options.keyRight.setDown(predRight > 0.06);
         mc.options.keyLeft.setDown(predRight < -0.06);
+        // CHANGED: Explicitly sync player sprinting state (both true & false) so velocity cap & obstacle braking actually take effect
         mc.options.keySprint.setDown(shouldSprint);
-        if (shouldSprint) {
-            mc.player.setSprinting(true);
-        }
+        mc.player.setSprinting(shouldSprint);
         keysControlled = true;
 
         // Perbarui deteksi jenis crop & ukur rata-rata hasil drop asli (Fortune III / CE) secara live
@@ -3399,9 +3463,10 @@ public class AutoFarmManager {
                 StripMatureScan verify = scanBandMatureExact(
                         mc, task.rowLowBlk(), task.rowHighBlk(), task.plannedShift(), this.lockedFloorBlockY);
                 double revisitShift = verify.recommendedFlightShift(task.plannedShift());
+                int maxRevisits = (getEffectiveHarvestStep(cfg) <= 1) ? 3 : MAX_STRIP_REVISITS;
                 boolean shiftedToNewRow = Math.abs(revisitShift - prevFlightShift) > 0.25;
-                boolean zeroClickStall = (currentStripRevisits > 0 && stripClicksFired == 0 && !shiftedToNewRow);
-                boolean needRevisit = verify.matureCount() >= 1 && currentStripRevisits < MAX_STRIP_REVISITS && !zeroClickStall;
+                boolean zeroClickStall = (currentStripRevisits > 0 && stripClicksFired == 0 && !shiftedToNewRow && verify.matureCount() < 15);
+                boolean needRevisit = verify.matureCount() >= 1 && currentStripRevisits < maxRevisits && !zeroClickStall;
                 logCompletedTask(cfg, task, prevFlightShift, verify, null, needRevisit ? "REVISIT" : "NEXT");
 
                 if (needRevisit) {
@@ -3426,13 +3491,13 @@ public class AutoFarmManager {
                     setTargetXZFromAxes(this.activeStartSweep, revisitShift);
                     notifyFarm(mc,
                             "§e✦ Verifikasi Panen #" + (completedHarvestTasks + 1) + ": sisa "
-                                    + verify.matureCount() + " matang — sapu ulang (" + currentStripRevisits + "/" + MAX_STRIP_REVISITS + ")",
+                                    + verify.matureCount() + " matang — sapu ulang (" + currentStripRevisits + "/" + maxRevisits + ")",
                             0xFFFFCC44, 3200L);
                     beginMoveToStripTarget(mc, cfg, now, false);
                     return;
                 }
 
-                if (verify.matureCount() >= 1 && (currentStripRevisits >= MAX_STRIP_REVISITS || zeroClickStall)) {
+                if (verify.matureCount() >= 1 && (currentStripRevisits >= maxRevisits || zeroClickStall)) {
                     for (int rb = task.rowLowBlk(); rb <= task.rowHighBlk(); rb++) {
                         exhaustedHarvestRows.add(rb);
                     }
@@ -3516,6 +3581,58 @@ public class AutoFarmManager {
     private void finishWithLayerAuditSummary(Minecraft mc, ModConfig cfg, long now) {
         LayerAuditResult finalAudit = auditFullLayer(mc);
 
+        // AUDIT AKHIR WAJIB: jangan pernah berhenti jika masih ada barisan tanaman matang (atau chunk belum dicek) di lantai!
+        if (!pendingFinalSellBeforeStop
+                && !"PLANT".equals(cfg.presetAutoFarmCycleMode)
+                && finalAuditRecoveryPasses < 2) {
+            List<RowProfile> auditProfiles = scanAllRowProfiles(mc);
+            int recoverableRows = 0;
+            int recoverableMature = 0;
+            for (RowProfile rp : auditProfiles) {
+                // CHANGED: Use unified AutoFarmLogic.isRowEligibleForHarvest(..., true) matching recovery buildHarvestWorkTasks
+                boolean hasMatureRow = AutoFarmLogic.isRowEligibleForHarvest(
+                        rp.isHarvestReady(), rp.matureCount(), rp.matureRatio(), rp.isUnknownMaturity(), true);
+                if (hasMatureRow) {
+                    exhaustedHarvestRows.remove(rp.rowBlk());
+                    recoverableRows++;
+                    recoverableMature += rp.matureCount();
+                }
+            }
+            if (recoverableRows > 0) {
+                finalAuditRecoveryPasses++;
+                this.floorGrid = null;
+                buildFloorObstacleMap(mc, cfg.getAutoFarmMinX(), cfg.getAutoFarmMaxX(),
+                        cfg.getAutoFarmMinZ(), cfg.getAutoFarmMaxZ(), this.lockedFloorBlockY);
+                appendFarmLog(String.format(
+                        "[FINAL_AUDIT_RECOVERY #%d] Terdeteksi %d baris (%d matang, %d unloaded) belum terpanen -> sapu ulang!",
+                        finalAuditRecoveryPasses, recoverableRows, recoverableMature, finalAudit.unloadedBlocks()
+                ), false);
+                notifyFarm(mc,
+                        "§e✦ Audit akhir: masih ada " + recoverableRows + " baris (" + recoverableMature
+                                + " matang) — menyapu bersih!",
+                        0xFFFFCC44, 4200L);
+                // CHANGED: Pass includePartialMature=true so partial-mature rows (4..11 mature) are actually harvested
+                List<RowProfile> freshProfiles = scanAllRowProfiles(mc);
+                List<WorkTask> recoveryTasks = buildHarvestWorkTasks(
+                        freshProfiles, getEffectiveHarvestStep(cfg), this.shiftDirection < 0, true);
+                if (!recoveryTasks.isEmpty()) {
+                    double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+                    double curSh = sweepAlongX ? mc.player.getZ() : mc.player.getX();
+                    launchWorkTask(mc, cfg, pickNearestTask(recoveryTasks, curSw, curSh), now, false, false);
+                    return;
+                }
+            }
+            // Di mode Full Money, pastikan 0 loot tersisa di lantai sebelum final sell / stop
+            if (isFullMoneyMode(cfg)) {
+                LootScan finalLoot = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
+                if (finalLoot.entityCount() > 0) {
+                    finalAuditRecoveryPasses++;
+                    enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                    return;
+                }
+            }
+        }
+
         // Setelah 100% farmland terverifikasi tertanam ulang (empty == 0), langsung jual sisa hasil panen di tas!
         if (!pendingFinalSellBeforeStop
                 && finalAudit.emptyFarmland() == 0
@@ -3540,6 +3657,9 @@ public class AutoFarmManager {
         StringBuilder note = new StringBuilder();
         if (finalSellSucceeded) {
             note.append(" + sisa panen terjual");
+        }
+        if (finalAudit.matureCrops() > 0 && !"PLANT".equals(cfg.presetAutoFarmCycleMode)) {
+            note.append(" (sisa ").append(finalAudit.matureCrops()).append(" matang)");
         }
         if (finalAudit.emptyFarmland() > 0 && finalAudit.seedsInInventory() <= 0) {
             note.append(" (sisa ").append(finalAudit.emptyFarmland()).append(" kosong: bibit habis)");
@@ -3734,9 +3854,13 @@ public class AutoFarmManager {
         int emptySlots = countEmptySlots(inv);
         boolean fullMoney = isFullMoneyMode(cfg);
         int effSafeSlots = Math.min(cfg.presetAutoFarmSafeEmptySlots, Math.max(2, usableSlots / 3));
+        // CHANGED: Fast-exit before scanning entities/rows when inventory clearly exceeds maximum possible dynamic threshold
+        int maxPossibleSafe = fullMoney ? Math.max(effSafeSlots, Math.max(4, usableSlots / 2)) : effSafeSlots;
+        if (emptySlots > maxPossibleSafe) {
+            return false;
+        }
         LootScan liveFloorLoot = fullMoney ? scanFarmLootItems(mc, true, 0, 0) : null;
         if (fullMoney && liveFloorLoot != null) {
-            // Dynamic Smart Sell: naikkan slot aman otomatis mengikuti jumlah tumpukan loot yang sedang di lantai!
             int dynamicTarget = Math.min(Math.max(4, usableSlots / 2), 4 + Math.min(10, liveFloorLoot.estimatedStacks()));
             effSafeSlots = Math.max(effSafeSlots, dynamicTarget);
         }
@@ -3758,7 +3882,11 @@ public class AutoFarmManager {
             return false;
         }
 
-        // Mode FULL: baca kondisi layer nyata secara live untuk keputusan jual vs Rolling Plant 5x5 yang presisi!
+        // CHANGED: Throttle non-critical full-farm row scans in handleSmartSellCheck to max 2x/sec
+        if (emptySlots > 1 && (now - lastSmartSellRowScanMs) < 500L) {
+            return false;
+        }
+        lastSmartSellRowScanMs = now;
         List<RowProfile> profiles = scanAllRowProfiles(mc);
         boolean preferHighToLow = (this.shiftDirection < 0);
         int remMature = 0;
@@ -4150,13 +4278,31 @@ public class AutoFarmManager {
             mc.options.keyUse.setDown(false);
             BlockPos cropPos = getCrosshairCropPos(mc);
             if (cropPos != null) {
+                boolean newBlock = !cropPos.equals(lastHarvestPulsePos);
+                long elapsed = now - lastHarvestPulseMs;
+                int effHStep = getEffectiveHarvestStep(cfg);
+                long harvestIntervalMs = (effHStep <= 1 && newBlock) ? 0L : getCalibratedClickIntervalMs(mc, cfg, false);
+                long sameBlockRetryMs = (effHStep <= 1) ? 110L : (harvestIntervalMs + 65L);
+                boolean readyToClick = (newBlock && elapsed >= harvestIntervalMs) || elapsed >= sameBlockRetryMs;
+
                 if (mouseGrabbed) {
                     mc.options.keyAttack.setDown(false);
-                    boolean newBlock = !cropPos.equals(lastHarvestPulsePos);
-                    long elapsed = now - lastHarvestPulseMs;
-                    long harvestIntervalMs = getCalibratedClickIntervalMs(mc, cfg, false);
-                    if ((newBlock && elapsed >= harvestIntervalMs) || elapsed >= (harvestIntervalMs + 65L)) {
+                    if (readyToClick) {
                         pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_LEFT, 0);
+                        lastHarvestPulseMs = now;
+                        lastHarvestPulsePos = cropPos;
+                        stripClicksFired++;
+                        return true;
+                    } else {
+                        stripSkipCooldown++;
+                    }
+                } else if (mc.gameMode != null && mc.hitResult instanceof BlockHitResult bhr
+                        && bhr.getType() == HitResult.Type.BLOCK && bhr.getBlockPos().equals(cropPos)) {
+                    // Saat di-minimize / Alt-Tab: pecah langsung tiap blok baru 20 TPS (tembus destroyDelay 5-tick vanilla!)
+                    mc.options.keyAttack.setDown(false);
+                    if (readyToClick) {
+                        mc.gameMode.startDestroyBlock(cropPos, bhr.getDirection());
+                        mc.player.swing(InteractionHand.MAIN_HAND);
                         lastHarvestPulseMs = now;
                         lastHarvestPulsePos = cropPos;
                         stripClicksFired++;
@@ -4453,7 +4599,11 @@ public class AutoFarmManager {
             }
             case WALK_MOVE -> {
                 mc.options.keyUp.setDown(true);
-                mc.options.keySprint.setDown(false);
+                // CHANGED: Clear entity sprint flag alongside keySprint release
+            mc.options.keySprint.setDown(false);
+            if (mc.player != null) {
+                mc.player.setSprinting(false);
+            }
                 keysControlled = true;
                 Vec3 v = mc.player.getDeltaMovement();
                 calibPeakSpeedBps = Math.max(calibPeakSpeedBps, Math.hypot(v.x, v.z) * 20.0);
@@ -5653,8 +5803,9 @@ public class AutoFarmManager {
         int emptySlots = countEmptySlots(inv);
         int clSec = getEffectiveClearLagSec(now);
 
-        // 1. Dynamic Sell di tengah Vacuum bila tas hampir penuh agar tidak ada 1 item pun yang mental di lantai!
-        if (emptySlots <= 2) {
+        // CHANGED: Throttle non-zero-slot vacuum sell row scan to avoid 20x/sec full-farm scans when seed-locked
+        if (emptySlots <= 2 && (emptySlots == 0 || (now - lastVacuumRowScanMs) >= 500L)) {
+            lastVacuumRowScanMs = now;
             List<RowProfile> profiles = scanAllRowProfiles(mc);
             int remMature = 0;
             int curEmpty = 0;
@@ -5682,9 +5833,14 @@ public class AutoFarmManager {
 
         if (scan.drops().isEmpty()) {
             releaseKeys(mc, true, false);
-            if (clearLagPanicMode && clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC) {
+            // CHANGED: Also handle 23..27s pre-ClearLag hold cleanly & throttle full-farm row scan to 500ms while waiting!
+            if (clearLagPanicMode && AutoFarmLogic.shouldHoldNewHarvestBeforeClearLag(clSec, CLEARLAG_EMERGENCY_SEC, 5)) {
                 this.vacuumTargetEntityId = -1;
-                // Produktif saat ClearLag: begitu lantai bersih dari loot, langsung SAMBIL TANAM atau JUAL PROAKTIF!
+                if ((now - lastVacuumRowScanMs) < 500L) {
+                    applyFlyAltitudeControl(mc, cfg, false, now);
+                    return;
+                }
+                lastVacuumRowScanMs = now;
                 int seedsNow = countItemAllSlots(inv, activeCrop.seedItem);
                 List<RowProfile> clProfiles = scanAllRowProfiles(mc);
                 if (seedsNow > 0) {
@@ -5740,7 +5896,8 @@ public class AutoFarmManager {
             return;
         }
 
-        // 3. Pilih tumpukan loot terbaik di seluruh lahan (heading-aware: utamakan lurus dulu, lalu sapu sisi kanan/kiri 4–5 blok!)
+        // 3. Pilih target loot (anti-goyang: abaikan item yg sudah di dalam radius hisap <=1.15 blk saat masih ada item di depan
+        //    agar ping removal 1 tick tidak memicu kamera membanting 180° ke belakang!)
         double px = mc.player.getX();
         double pz = mc.player.getZ();
         Vec3 vel = mc.player.getDeltaMovement();
@@ -5757,19 +5914,24 @@ public class AutoFarmManager {
             headZ = Math.cos(pYawRad);
         }
 
-        LootDrop nearest = scan.drops().get(0);
-        double bestScore = Double.POSITIVE_INFINITY;
+        List<LootDrop> candidates = new ArrayList<>();
         for (LootDrop d : scan.drops()) {
+            if (Math.hypot(d.x() - px, d.z() - pz) > 1.15) {
+                candidates.add(d);
+            }
+        }
+        if (candidates.isEmpty()) {
+            candidates = scan.drops();
+        }
+
+        LootDrop nearest = candidates.get(0);
+        double bestScore = Double.POSITIVE_INFINITY;
+        for (LootDrop d : candidates) {
             double tdx = d.x() - px;
             double tdz = d.z() - pz;
             double dDist = Math.hypot(tdx, tdz);
-            double score;
-            if (dDist < 2.2) {
-                score = dDist;
-            } else {
-                double cosAng = (tdx * headX + tdz * headZ) / Math.max(0.001, dDist);
-                score = dDist * (1.0 + 0.30 * (1.0 - cosAng));
-            }
+            double cosAng = (tdx * headX + tdz * headZ) / Math.max(0.001, dDist);
+            double score = dDist * (1.0 + 0.45 * (1.0 - cosAng));
             if (score < bestScore) {
                 bestScore = score;
                 nearest = d;
@@ -5790,7 +5952,8 @@ public class AutoFarmManager {
                 vacuumBestTargetDist = dist;
                 vacuumLastProgressMs = now;
             } else if ((now - vacuumLastProgressMs) > 2400L) {
-                long banMs = clearLagPanicMode ? 3500L : 12_000L;
+                // CHANGED: Use 10s ban during ClearLag panic to stop wall-bashing loops on unreachable drops
+                long banMs = AutoFarmLogic.computeVacuumBanMs(clearLagPanicMode);
                 vacuumIgnoredEntities.put(nearest.entityId(), now + banMs);
                 vacuumTargetEntityId = -1;
                 vacuumBestTargetDist = Double.POSITIVE_INFINITY;
@@ -5798,55 +5961,141 @@ public class AutoFarmManager {
             }
         }
 
-        // 4. SPRINT-FLY THROUGH + Belokan tajam terkontrol saat memungut item di sisi kanan/kiri
-        float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        applySmoothTrackingCamera(mc, desiredYaw, 50.0F, 0.90F);
+        // 4. CORRIDOR RAIL LOCK: jika ada >= 2 tumpukan loot sejajar di lajur lurus (sumbu sapu ladang),
+        //    KUNCI kamera lurus sejajar lajur (0 goyangan kiri-kanan!) & geser halus pakai A/D hanya jika perlu!
+        double pSweep = sweepAlongX ? px : pz;
+        double pShift = sweepAlongX ? pz : px;
+        double nSweep = sweepAlongX ? nearest.x() : nearest.z();
+        double nShift = sweepAlongX ? nearest.z() : nearest.x();
+        int laneDir = (nSweep >= pSweep) ? 1 : -1;
 
-        double yawRad = Math.toRadians(desiredYaw);
-        double fwdX = -Math.sin(yawRad);
-        double fwdZ = Math.cos(yawRad);
-        double rightX = -Math.cos(yawRad);
-        double rightZ = -Math.sin(yawRad);
-
-        double velFwd = vel.x * fwdX + vel.z * fwdZ;
-        double velLat = vel.x * rightX + vel.z * rightZ;
-        double alignCos = (speedSq > 0.04 && dist > 0.2)
-                ? ((dx * headX + dz * headZ) / Math.max(0.001, dist))
-                : 1.0;
-
-        boolean hasContinuationAhead = false;
-        if (alignCos > 0.65) {
-            for (LootDrop other : scan.drops()) {
-                if (other.entityId() == nearest.entityId()) continue;
-                double odx = other.x() - px;
-                double odz = other.z() - pz;
-                double oFwd = odx * fwdX + odz * fwdZ;
-                double oLat = Math.abs(odx * rightX + odz * rightZ);
-                if (oFwd > (dist - 0.5) && oFwd < (dist + 22.0) && oLat <= 3.5) {
-                    hasContinuationAhead = true;
-                    break;
+        double laneShiftSum = nShift;
+        int laneCount = 1;
+        double laneMaxFwd = Math.max(0.0, (nSweep - pSweep) * laneDir);
+        for (LootDrop o : scan.drops()) {
+            if (o.entityId() == nearest.entityId()) continue;
+            double oSw = sweepAlongX ? o.x() : o.z();
+            double oSh = sweepAlongX ? o.z() : o.x();
+            double oFwd = (oSw - pSweep) * laneDir;
+            double oLat = Math.abs(oSh - nShift);
+            if (oFwd > 0.5 && oFwd <= 28.0 && oLat <= 1.65) {
+                laneCount++;
+                laneShiftSum += oSh;
+                if (oFwd > laneMaxFwd) {
+                    laneMaxFwd = oFwd;
                 }
             }
         }
 
-        boolean sharpTurn = (speedSq > 0.12 && alignCos < 0.55 && dist < 8.0);
-        double brake = (hasContinuationAhead && !sharpTurn) ? 0.0 : (getCalibratedBrakeTicks(mc, cfg) * 0.42);
-        double predFwd = (dx * fwdX + dz * fwdZ) - velFwd * brake;
-        double predRight = (dx * rightX + dz * rightZ) - velLat * Math.max(0.5, brake * 0.70);
+        boolean inStraightLane = (laneCount >= 2)
+                && Math.abs(nShift - pShift) <= 2.4
+                && ((nSweep - pSweep) * laneDir) > 0.3;
 
-        boolean pressUp = (hasContinuationAhead && !sharpTurn) || predFwd > 0.10 || dist > 0.65;
-        boolean allowSprint = pressUp
-                && !sharpTurn
-                && !"WALK".equals(cfg.presetAutoFarmMoveMode)
-                && (hasContinuationAhead || dist > 1.35);
-        mc.options.keyUp.setDown(pressUp);
-        mc.options.keyDown.setDown(!pressUp && predFwd < -0.18);
-        mc.options.keyRight.setDown(predRight > 0.14);
-        mc.options.keyLeft.setDown(predRight < -0.14);
-        mc.options.keySprint.setDown(allowSprint);
-        if (allowSprint) {
-            mc.player.setSprinting(true);
+        boolean pressUp;
+        boolean pressDown;
+        boolean pressRight;
+        boolean pressLeft;
+        boolean allowSprint;
+
+        if (inStraightLane) {
+            float laneYaw = getSweepYaw(laneDir);
+            applySmoothTrackingCamera(mc, laneYaw, 48.0F, 0.45F);
+
+            double yawRad = Math.toRadians(laneYaw);
+            double fwdX = -Math.sin(yawRad);
+            double fwdZ = Math.cos(yawRad);
+            double rightX = -Math.cos(yawRad);
+            double rightZ = -Math.sin(yawRad);
+
+            double avgCorridorShift = laneShiftSum / laneCount;
+            // CHANGED: Tighten lateral clamp (±0.50) via AutoFarmLogic so high-speed Sprint-Fly never grazes outside pickup radius
+            double targetShift = AutoFarmLogic.computeCorridorTargetShift(nShift, avgCorridorShift, 0.50);
+            double latDx = sweepAlongX ? 0.0 : (targetShift - pShift);
+            double latDz = sweepAlongX ? (targetShift - pShift) : 0.0;
+            double latErr = latDx * rightX + latDz * rightZ;
+
+            double velFwd = vel.x * fwdX + vel.z * fwdZ;
+            double velLat = vel.x * rightX + vel.z * rightZ;
+            boolean hasCont = laneMaxFwd > 2.5;
+            double brake = hasCont ? 0.0 : (getCalibratedBrakeTicks(mc, cfg) * 0.45);
+            double predFwd = laneMaxFwd - velFwd * brake;
+            double predRight = latErr - velLat * 1.15;
+
+            pressUp = hasCont || predFwd > 0.15;
+            pressDown = false;
+            // CHANGED: Tighten strafe deadzone to 0.25 blocks (max 0.75 total offset -> guaranteed pickup at 21.6 b/s)
+            pressRight = predRight > 0.25;
+            pressLeft = predRight < -0.25;
+            allowSprint = pressUp && !"WALK".equals(cfg.presetAutoFarmMoveMode) && (hasCont || laneMaxFwd > 1.4);
+        } else {
+            // Mode bebas (item tunggal / pindah ke lajur samping 4–5 blok): gunakan titik look-ahead & bekukan kamera saat <1.8 blk!
+            float rawYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            double rawRad = Math.toRadians(rawYaw);
+            double rfX = -Math.sin(rawRad);
+            double rfZ = Math.cos(rawRad);
+            double rrX = -Math.cos(rawRad);
+            double rrZ = -Math.sin(rawRad);
+
+            double aimX = nearest.x();
+            double aimZ = nearest.z();
+            double bestAhead = dist;
+            boolean hasContinuationAhead = false;
+            for (LootDrop other : scan.drops()) {
+                if (other.entityId() == nearest.entityId()) continue;
+                double odx = other.x() - px;
+                double odz = other.z() - pz;
+                double oFwd = odx * rfX + odz * rfZ;
+                double oLat = Math.abs(odx * rrX + odz * rrZ);
+                if (oFwd > dist + 0.5 && oFwd < dist + 20.0 && oLat <= 1.8) {
+                    hasContinuationAhead = true;
+                    if (oFwd > bestAhead) {
+                        bestAhead = oFwd;
+                        aimX = other.x();
+                        aimZ = other.z();
+                    }
+                }
+            }
+
+            // Saat jarak <1.8 blok ke item terakhir, BEKUKAN yaw kamera agar tidak banting 180° saat melintasinya!
+            float desiredYaw = (dist < 1.8 && !hasContinuationAhead)
+                    ? mc.player.getYRot()
+                    : (float) Math.toDegrees(Math.atan2(-(aimX - px), (aimZ - pz)));
+            applySmoothTrackingCamera(mc, desiredYaw, 50.0F, 0.55F);
+
+            double yawRad = Math.toRadians(mc.player.getYRot());
+            double fwdX = -Math.sin(yawRad);
+            double fwdZ = Math.cos(yawRad);
+            double rightX = -Math.cos(yawRad);
+            double rightZ = -Math.sin(yawRad);
+
+            double velFwd = vel.x * fwdX + vel.z * fwdZ;
+            double velLat = vel.x * rightX + vel.z * rightZ;
+            double alignCos = (speedSq > 0.04 && dist > 0.2)
+                    ? ((dx * headX + dz * headZ) / Math.max(0.001, dist))
+                    : 1.0;
+
+            boolean sharpTurn = (speedSq > 0.12 && alignCos < 0.50 && dist < 6.0);
+            double brake = (hasContinuationAhead && !sharpTurn) ? 0.0 : (getCalibratedBrakeTicks(mc, cfg) * 0.42);
+            double predFwd = (dx * fwdX + dz * fwdZ) - velFwd * brake;
+            double predRight = (dx * rightX + dz * rightZ) - velLat * Math.max(0.5, brake * 0.70);
+
+            pressUp = (hasContinuationAhead && !sharpTurn) || predFwd > 0.10 || dist > 0.65;
+            pressDown = !pressUp && predFwd < -0.18;
+            pressRight = predRight > 0.22;
+            pressLeft = predRight < -0.22;
+            allowSprint = pressUp
+                    && !sharpTurn
+                    && !"WALK".equals(cfg.presetAutoFarmMoveMode)
+                    && (hasContinuationAhead || dist > 1.35);
         }
+
+        mc.options.keyUp.setDown(pressUp);
+        mc.options.keyDown.setDown(pressDown);
+        mc.options.keyRight.setDown(pressRight);
+        mc.options.keyLeft.setDown(pressLeft);
+        // CHANGED: Explicitly setSprinting(false) so releasing keySprint while holding W actually stops Sprint-Fly
+        mc.options.keySprint.setDown(allowSprint);
+        mc.player.setSprinting(allowSprint);
         applyFlyAltitudeControl(mc, cfg, false, now);
         keysControlled = true;
     }
