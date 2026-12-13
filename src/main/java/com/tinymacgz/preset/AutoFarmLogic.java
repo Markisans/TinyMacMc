@@ -127,14 +127,31 @@ public final class AutoFarmLogic {
             int emptySamples,
             boolean hasSeedsInInventory
     ) {
+        return isFloorWorkableForMode(cycleMode, Math.max(1, matureSamples + emptySamples), matureSamples, emptySamples, 1, hasSeedsInInventory);
+    }
+
+    /**
+     * CHANGED: Enforces the UI Matang% threshold (minMaturePct) for multi-floor workability!
+     * A floor is only considered harvest-ready if its sampled maturity >= minMaturePct.
+     */
+    public static boolean isFloorWorkableForMode(
+            String cycleMode,
+            int farmlandSamples,
+            int matureSamples,
+            int emptySamples,
+            int minMaturePct,
+            boolean hasSeedsInInventory
+    ) {
         if ("PLANT".equals(cycleMode)) {
             return emptySamples > 0 && hasSeedsInInventory;
         }
+        int matPct = computeMaturityPercent(matureSamples, farmlandSamples);
+        boolean harvestReady = farmlandSamples > 0 && matureSamples > 0 && matPct >= Math.max(1, minMaturePct);
         if ("HARVEST".equals(cycleMode)) {
-            return matureSamples > 0;
+            return harvestReady;
         }
-        // FULL or FULL_MONEY
-        return matureSamples > 0 || (emptySamples > 0 && hasSeedsInInventory);
+        // FULL or FULL_MONEY: ready if maturity >= Matang% OR unplanted farmland needs planting
+        return harvestReady || (emptySamples > 0 && hasSeedsInInventory);
     }
 
     /**
@@ -615,6 +632,76 @@ public final class AutoFarmLogic {
      */
     public static boolean isHorizontalDoorOrGate(boolean isDoor, boolean isFenceGate, boolean isIronBlock) {
         return (isDoor || isFenceGate) && !isIronBlock;
+    }
+
+
+    // ==================== CHANGED: GLOBAL MATANG% ROW/FLOOR THRESHOLDS & EDGE PLANTING ALIGNMENT ====================
+
+    /**
+     * Scales per-row harvest maturity threshold with the user's UI Matang% setting
+     * (e.g., 98% -> 63.7% per row, 80% -> 52%, 50% -> 35%), eliminating early-regrowth backtracking.
+     */
+    public static double computeRowHarvestMinRatio(int floorMinMaturePct) {
+        int clamped = Math.max(40, Math.min(100, floorMinMaturePct));
+        return Math.max(0.35, Math.min(0.75, (clamped / 100.0) * 0.65));
+    }
+
+    /**
+     * Pure row harvest-readiness rule honoring UI Matang% and preventing 1-2 regrown crops
+     * on partially empty rows from triggering endless backtracking.
+     */
+    public static boolean isRowReadyForHarvest(
+            int farmSpots,
+            int matureCount,
+            int youngCount,
+            int emptyCount,
+            int floorMinMaturePct
+    ) {
+        if (matureCount <= 0 || farmSpots <= 0) {
+            return false;
+        }
+        double matRatio = matureCount / (double) farmSpots;
+        if (matRatio >= computeRowHarvestMinRatio(floorMinMaturePct)) {
+            return true;
+        }
+        if (emptyCount >= 8 && youngCount <= farmSpots * 0.35 && matureCount >= 6) {
+            return true;
+        }
+        int planted = matureCount + youngCount;
+        int minStandalone = Math.max(8, (int) Math.ceil(farmSpots * 0.25));
+        return planted > 0 && (matureCount / (double) planted) >= 0.65 && matureCount >= minStandalone;
+    }
+
+    /**
+     * Decides whether an initial floor start should wait for regrow (honoring UI Matang%)
+     * instead of harvesting scattered early-grown crops. Still allows resuming a half-harvested
+     * floor where untouched rows are >= 70% mature or empty farmland needs planting.
+     */
+    public static boolean shouldWaitRegrowOnFloorStart(
+            String cycleMode,
+            boolean autoLoopEnabled,
+            int totalFarmland,
+            int matureCrops,
+            int emptyFarmland,
+            double maxRowMatureRatio,
+            int floorMinMaturePct
+    ) {
+        if (!autoLoopEnabled || "PLANT".equals(cycleMode) || totalFarmland <= 0 || emptyFarmland > 0) {
+            return false;
+        }
+        int floorPct = computeMaturityPercent(matureCrops, totalFarmland);
+        if (floorPct >= floorMinMaturePct) {
+            return false;
+        }
+        return maxRowMatureRatio < 0.70;
+    }
+
+    /**
+     * Keeps partial/edge planting bands centered strictly inside their actual empty rows [lowIdx..highIdx]
+     * so edge rows (e.g. row 788) are never shifted 2 blocks inward over already-planted crops.
+     */
+    public static int computePartialPlantBandMidIndex(int lowIdx, int highIdx) {
+        return (lowIdx + highIdx) / 2;
     }
 
 }

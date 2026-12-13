@@ -194,31 +194,16 @@ public class AutoFarmManager {
             double minMatureSweep,
             double maxMatureSweep,
             double minEmptySweep,
-            double maxEmptySweep
+            double maxEmptySweep,
+            int floorMinMaturePct
     ) {
         double matureRatio() {
             return (farmSpots <= 0) ? 0.0 : (matureCount / (double) farmSpots);
         }
 
-        /**
-         * Baris dianggap siap panen jika:
-         * - >= 35% matang, ATAU
-         * - sedang dalam proses panen/terpotong manual (empty >= 10, bukan baris muda, & masih ada mature >= 1), ATAU
-         * - mayoritas tanaman yg berdiri matang (>= 50% dari mature+young & mature >= 4).
-         * Baris bibit muda (young dominan, empty < 10, mature < 35%) SELALU false (aman tidak dipanen).
-         */
+        // CHANGED: Delegates to pure AutoFarmLogic honoring UI Matang% threshold (no hardcoded 1-carrot/12-carrot backtracking)
         boolean isHarvestReady() {
-            if (matureCount <= 0 || farmSpots <= 0) {
-                return false;
-            }
-            if (matureRatio() >= 0.30 || matureCount >= 12) {
-                return true;
-            }
-            if (emptyCount >= 8 && youngCount <= farmSpots * 0.35) {
-                return true;
-            }
-            int planted = matureCount + youngCount;
-            return planted > 0 && (matureCount / (double) planted) >= 0.45 && matureCount >= 3;
+            return AutoFarmLogic.isRowReadyForHarvest(farmSpots, matureCount, youngCount, emptyCount, floorMinMaturePct);
         }
 
         boolean isUnknownMaturity() {
@@ -334,6 +319,8 @@ public class AutoFarmManager {
     private double activeStartSweep = Double.NaN;
     private double activeEndSweep = Double.NaN;
     private final Set<Integer> exhaustedHarvestRows = new HashSet<>();
+    // CHANGED: Locks rows already harvested/planted during this floor pass so early regrowth never causes backtracking!
+    private final Set<Integer> completedHarvestRowsThisFloor = new HashSet<>();
     private final Set<Integer> exhaustedPlantRows = new HashSet<>();
     private int completedHarvestTasks = 0;
     private int completedPlantTasks = 0;
@@ -1210,6 +1197,7 @@ public class AutoFarmManager {
         activeStartSweep = Double.NaN;
         activeEndSweep = Double.NaN;
         exhaustedHarvestRows.clear();
+        completedHarvestRowsThisFloor.clear();
         exhaustedPlantRows.clear();
         completedHarvestTasks = 0;
         completedPlantTasks = 0;
@@ -1295,6 +1283,7 @@ public class AutoFarmManager {
         activeStartSweep = Double.NaN;
         activeEndSweep = Double.NaN;
         exhaustedHarvestRows.clear();
+        completedHarvestRowsThisFloor.clear();
         exhaustedPlantRows.clear();
         completedHarvestTasks = 0;
         completedPlantTasks = 0;
@@ -1707,6 +1696,7 @@ public class AutoFarmManager {
         this.activeStartSweep = Double.NaN;
         this.activeEndSweep = Double.NaN;
         this.exhaustedHarvestRows.clear();
+        this.completedHarvestRowsThisFloor.clear();
         this.exhaustedPlantRows.clear();
         this.completedHarvestTasks = 0;
         this.completedPlantTasks = 0;
@@ -1806,6 +1796,8 @@ public class AutoFarmManager {
         int swMaxBlk = (int) Math.ceil(sweepMax) - 1;
         int floorY = this.lockedFloorBlockY;
         int cropY = floorY + 1;
+        // CHANGED: Read UI Matang% once per scan so every RowProfile enforces it consistently
+        int floorMinMaturePct = ModConfig.get().presetAutoFarmLoopMinMaturePct;
 
         // CHANGED: Reuse MutableBlockPos to avoid thousands of BlockPos allocations per full-farm scan
         BlockPos.MutableBlockPos fp = new BlockPos.MutableBlockPos();
@@ -1861,7 +1853,8 @@ public class AutoFarmManager {
                     mature > 0 ? minMat : Double.NaN,
                     mature > 0 ? maxMat : Double.NaN,
                     empty > 0 ? minEmp : Double.NaN,
-                    empty > 0 ? maxEmp : Double.NaN
+                    empty > 0 ? maxEmp : Double.NaN,
+                    floorMinMaturePct
             ));
         }
         return profiles;
@@ -1891,7 +1884,7 @@ public class AutoFarmManager {
             RowProfile p = profiles.get(i);
             eligible[i] = AutoFarmLogic.isRowEligibleForHarvest(
                     p.isHarvestReady(), p.matureCount(), p.matureRatio(), p.isUnknownMaturity(), includePartialMature)
-                    && !exhaustedHarvestRows.contains(p.rowBlk());
+                    && !isRowHarvestLocked(p.rowBlk());
         }
 
         int rad = Math.max(0, stepH / 2);
@@ -2003,7 +1996,7 @@ public class AutoFarmManager {
         boolean[] plantable = new boolean[n];
         for (int i = 0; i < n; i++) {
             RowProfile p = profiles.get(i);
-            harvReady[i] = !plantOnlyMode && p.isHarvestReady() && !exhaustedHarvestRows.contains(p.rowBlk());
+            harvReady[i] = !plantOnlyMode && p.isHarvestReady() && !isRowHarvestLocked(p.rowBlk());
             plantable[i] = p.emptyCount() > 0 && !harvReady[i] && !exhaustedPlantRows.contains(p.rowBlk());
         }
 
@@ -2050,11 +2043,9 @@ public class AutoFarmManager {
                     }
                 }
             } else {
+                // CHANGED: Keep partial/edge planting bands centered inside [a..b] so edge rows (e.g. Z=788) are never shifted over planted rows!
                 if (w <= stepP) {
-                    int mid = (a + b) / 2;
-                    if (n >= stepP) {
-                        mid = Math.max(rad, Math.min(n - 1 - rad, mid));
-                    }
+                    int mid = AutoFarmLogic.computePartialPlantBandMidIndex(a, b);
                     chunks.add(new int[]{a, b, mid});
                 } else if (preferHighToLow) {
                     int hi = b;
@@ -2063,10 +2054,7 @@ public class AutoFarmManager {
                         chunks.add(new int[]{lo, hi, hi - rad});
                         hi = lo - 1;
                     }
-                    int mid = (a + hi) / 2;
-                    if (n >= stepP) {
-                        mid = Math.max(rad, Math.min(n - 1 - rad, mid));
-                    }
+                    int mid = AutoFarmLogic.computePartialPlantBandMidIndex(a, hi);
                     chunks.add(new int[]{a, hi, mid});
                 } else {
                     int lo = a;
@@ -2075,10 +2063,7 @@ public class AutoFarmManager {
                         chunks.add(new int[]{lo, hi, lo + rad});
                         lo = hi + 1;
                     }
-                    int mid = (lo + b) / 2;
-                    if (n >= stepP) {
-                        mid = Math.max(rad, Math.min(n - 1 - rad, mid));
-                    }
+                    int mid = AutoFarmLogic.computePartialPlantBandMidIndex(lo, b);
                     chunks.add(new int[]{lo, b, mid});
                 }
             }
@@ -2206,8 +2191,18 @@ public class AutoFarmManager {
         int totalMatureReady = 0;
         int totalEmpty = 0;
         int youngRows = 0;
+        int totalFarmlandAll = 0;
+        int totalMatureAll = 0;
+        int totalEmptyAll = 0;
+        double maxRowMatRatio = 0.0;
         for (RowProfile rp : profiles) {
-            if (rp.isHarvestReady() && !exhaustedHarvestRows.contains(rp.rowBlk())) {
+            totalFarmlandAll += rp.farmSpots();
+            totalMatureAll += rp.matureCount();
+            totalEmptyAll += rp.emptyCount();
+            if (rp.matureRatio() > maxRowMatRatio) {
+                maxRowMatRatio = rp.matureRatio();
+            }
+            if (rp.isHarvestReady() && !isRowHarvestLocked(rp.rowBlk())) {
                 totalMatureReady += rp.matureCount();
             } else if (rp.youngCount() > 0 && rp.emptyCount() == 0) {
                 youngRows++;
@@ -2215,6 +2210,23 @@ public class AutoFarmManager {
             if (!exhaustedPlantRows.contains(rp.rowBlk())) {
                 totalEmpty += rp.emptyCount();
             }
+        }
+
+        // CHANGED: Honor UI Matang% on initial start — don't harvest immature floor (< Matang%) with no strong mature rows!
+        if (isInitialStart && !plantOnly && forcedNextTask == null
+                && AutoFarmLogic.shouldWaitRegrowOnFloorStart(
+                        cfg.presetAutoFarmCycleMode, cfg.presetAutoFarmAutoLoop,
+                        totalFarmlandAll, totalMatureAll, totalEmptyAll, maxRowMatRatio,
+                        cfg.presetAutoFarmLoopMinMaturePct)) {
+            if (cfg.presetAutoFarmMultiFloor && tryStartMultiFloorTransition(mc, cfg, now, true)) {
+                return;
+            }
+            int curPct = AutoFarmLogic.computeMaturityPercent(totalMatureAll, totalFarmlandAll);
+            appendFarmLog("[FLOOR_MATURITY_WAIT] Lantai Y=" + this.lockedFloorBlockY
+                    + " baru matang " + curPct + "% (< " + cfg.presetAutoFarmLoopMinMaturePct + "%) -> tunggu regrow!", false);
+            enterWaitingRegrowOrStop(mc, cfg, now,
+                    "§e✦ Lantai ini baru matang " + curPct + "% (< " + cfg.presetAutoFarmLoopMinMaturePct + "%)!");
+            return;
         }
 
         Inventory inv = mc.player.getInventory();
@@ -3844,8 +3856,10 @@ public class AutoFarmManager {
                     return;
                 }
 
-                if (verify.matureCount() >= 1 && (currentStripRevisits >= maxRevisits || zeroClickStall)) {
-                    for (int rb = task.rowLowBlk(); rb <= task.rowHighBlk(); rb++) {
+                // CHANGED: Lock completed harvest rows for this floor pass so early regrowth never causes backtracking!
+                for (int rb = task.rowLowBlk(); rb <= task.rowHighBlk(); rb++) {
+                    completedHarvestRowsThisFloor.add(rb);
+                    if (verify.matureCount() >= 1 && (currentStripRevisits >= maxRevisits || zeroClickStall)) {
                         exhaustedHarvestRows.add(rb);
                     }
                 }
@@ -3895,8 +3909,10 @@ public class AutoFarmManager {
                     return;
                 }
 
-                if (empVerify.emptyCount() >= 1 && hasSeeds && (currentStripRevisits >= MAX_STRIP_REVISITS || zeroClickStall)) {
-                    for (int rb = task.rowLowBlk(); rb <= task.rowHighBlk(); rb++) {
+                // CHANGED: Lock newly planted rows from harvest during this floor pass!
+                for (int rb = task.rowLowBlk(); rb <= task.rowHighBlk(); rb++) {
+                    completedHarvestRowsThisFloor.add(rb);
+                    if (empVerify.emptyCount() >= 1 && hasSeeds && (currentStripRevisits >= MAX_STRIP_REVISITS || zeroClickStall)) {
                         exhaustedPlantRows.add(rb);
                     }
                 }
@@ -3968,6 +3984,10 @@ public class AutoFarmManager {
                 int recoverableRows = 0;
                 int recoverableMature = 0;
                 for (RowProfile rp : auditProfiles) {
+                    // CHANGED: Skip rows already harvested & replanted in this floor pass (do not backtrack for 1-2 newly regrown crops!)
+                    if (completedHarvestRowsThisFloor.contains(rp.rowBlk())) {
+                        continue;
+                    }
                     boolean hasMatureRow = AutoFarmLogic.isRowEligibleForHarvest(
                             rp.isHarvestReady(), rp.matureCount(), rp.matureRatio(), rp.isUnknownMaturity(), true)
                             || rp.matureCount() >= 1;
@@ -4364,7 +4384,7 @@ public class AutoFarmManager {
         int remMature = 0;
         int curEmpty = 0;
         for (RowProfile rp : profiles) {
-            if (rp.isHarvestReady() && !exhaustedHarvestRows.contains(rp.rowBlk())) {
+            if (rp.isHarvestReady() && !isRowHarvestLocked(rp.rowBlk())) {
                 remMature += rp.matureCount();
             }
             if (!exhaustedPlantRows.contains(rp.rowBlk())) {
@@ -6478,7 +6498,7 @@ public class AutoFarmManager {
             int remMature = 0;
             int curEmpty = 0;
             for (RowProfile rp : profiles) {
-                if (rp.isHarvestReady() && !exhaustedHarvestRows.contains(rp.rowBlk())) remMature += rp.matureCount();
+                if (rp.isHarvestReady() && !isRowHarvestLocked(rp.rowBlk())) remMature += rp.matureCount();
                 if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmpty += rp.emptyCount();
             }
             String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false);
@@ -6555,7 +6575,7 @@ public class AutoFarmManager {
                     int remMat = 0;
                     int curEmp = 0;
                     for (RowProfile rp : clProfiles) {
-                        if (rp.isHarvestReady() && !exhaustedHarvestRows.contains(rp.rowBlk())) remMat += rp.matureCount();
+                        if (rp.isHarvestReady() && !isRowHarvestLocked(rp.rowBlk())) remMat += rp.matureCount();
                         if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmp += rp.emptyCount();
                     }
                     String proSell = pickSafePreSellCommand(mc, cfg, remMat, curEmp, false);
@@ -6835,7 +6855,7 @@ public class AutoFarmManager {
     private boolean hasAdjacentPendingHarvestRow(Minecraft mc, int rowBlk) {
         int shMinBlk = (int) Math.floor(shiftMin);
         int shMaxBlk = (int) Math.ceil(shiftMax) - 1;
-        if (rowBlk < shMinBlk || rowBlk > shMaxBlk || exhaustedHarvestRows.contains(rowBlk)) {
+        if (rowBlk < shMinBlk || rowBlk > shMaxBlk || isRowHarvestLocked(rowBlk)) {
             return false;
         }
         int swMinBlk = (int) Math.floor(sweepMin);
@@ -7100,9 +7120,12 @@ public class AutoFarmManager {
             if (Math.abs(y - this.lockedFloorBlockY) < 3) {
                 continue;
             }
+            int farmCnt = farmlandCounts.getOrDefault(y, 0);
             int mat = matureCounts.getOrDefault(y, 0);
             int emp = emptyCounts.getOrDefault(y, 0);
-            if (AutoFarmLogic.isFloorWorkableForMode(cfg.presetAutoFarmCycleMode, mat, emp, hasAnySeed)) {
+            // CHANGED: Pass sampled farmland count + UI Matang% so Multi-Floor NEVER jumps to unripe floors!
+            if (AutoFarmLogic.isFloorWorkableForMode(
+                    cfg.presetAutoFarmCycleMode, farmCnt, mat, emp, cfg.presetAutoFarmLoopMinMaturePct, hasAnySeed)) {
                 workable.add(y);
             }
         }
@@ -7712,6 +7735,7 @@ public class AutoFarmManager {
         this.activeStartSweep = Double.NaN;
         this.activeEndSweep = Double.NaN;
         this.exhaustedHarvestRows.clear();
+        this.completedHarvestRowsThisFloor.clear();
         this.exhaustedPlantRows.clear();
         this.completedHarvestTasks = 0;
         this.completedPlantTasks = 0;
@@ -8004,6 +8028,7 @@ public class AutoFarmManager {
 
         this.visitedFloorYs.clear();
         this.exhaustedHarvestRows.clear();
+        this.completedHarvestRowsThisFloor.clear();
         this.exhaustedPlantRows.clear();
         this.finalAuditRecoveryPasses = 0;
         this.finalAuditPlantPasses = 0;
@@ -9054,6 +9079,12 @@ public class AutoFarmManager {
         boolean posZ = isDoorBlockAt(mc, wx, doorY, wz + 1);
         boolean negZ = isDoorBlockAt(mc, wx, doorY, wz - 1);
         return AutoFarmLogic.computeDoorwayPassPoint(wx, wz, posX, negX, posZ, negZ);
+    }
+
+
+    // CHANGED: Unified row harvest-lock check (exhausted OR already completed in this floor pass)
+    private boolean isRowHarvestLocked(int rowBlk) {
+        return exhaustedHarvestRows.contains(rowBlk) || completedHarvestRowsThisFloor.contains(rowBlk);
     }
 
 }
