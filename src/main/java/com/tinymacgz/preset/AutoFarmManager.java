@@ -6815,6 +6815,8 @@ public class AutoFarmManager {
             }
             return true;
         }
+        // CHANGED: Return false when BFS attempt cap (2) is reached without finding a reachable shaft
+        return false;
     }
 
     /**
