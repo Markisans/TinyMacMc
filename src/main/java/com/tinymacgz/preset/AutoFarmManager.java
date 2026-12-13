@@ -399,8 +399,8 @@ public class AutoFarmManager {
 
     // ==================== FULL MONEY: DUAL-TOOL, PICKUP VACUUM & CLEARLAG RADAR ====================
     private static final int FULL_MONEY_MIN_FORTUNE = 7;
-    private static final int CLEARLAG_EMERGENCY_SEC = 18;
-    private static final int CLEARLAG_CAUTION_SEC = 35;
+    private static final int CLEARLAG_EMERGENCY_SEC = 22;
+    private static final int CLEARLAG_CAUTION_SEC = 38;
 
     private static final Pattern STRIP_COLOR_PATTERN = Pattern.compile("§[0-9a-fk-orxA-FK-ORX]");
     private static final Pattern FORTUNE_LORE_PATTERN = Pattern.compile("(?i)fortune\\s+([ivxlcdm]+|\\d+)\\b");
@@ -428,8 +428,10 @@ public class AutoFarmManager {
     private int vacuumRowLowBlk = Integer.MIN_VALUE;
     private int vacuumRowHighBlk = Integer.MAX_VALUE;
     private int vacuumTargetEntityId = -1;
-    private long vacuumTargetStartMs = 0L;
-    private long vacuumStateStartMs = 0L;
+    private double vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+    private long vacuumLastProgressMs = 0L;
+    private long vacuumLastPickupMs = 0L;
+    private int vacuumLastEntityCount = -1;
     private final Map<Integer, Long> vacuumIgnoredEntities = new HashMap<>();
     private int sectorSeedNeeded = 0;
     private int sectorHarvestedStrips = 0;
@@ -1043,6 +1045,10 @@ public class AutoFarmManager {
         clearLagPanicMode = false;
         vacuumFullFarm = false;
         vacuumTargetEntityId = -1;
+        vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+        vacuumLastProgressMs = 0L;
+        vacuumLastPickupMs = 0L;
+        vacuumLastEntityCount = -1;
         vacuumIgnoredEntities.clear();
         bellRingsRemaining = 0;
     }
@@ -1111,6 +1117,10 @@ public class AutoFarmManager {
         clearLagPanicMode = false;
         vacuumFullFarm = false;
         vacuumTargetEntityId = -1;
+        vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+        vacuumLastProgressMs = 0L;
+        vacuumLastPickupMs = 0L;
+        vacuumLastEntityCount = -1;
         vacuumIgnoredEntities.clear();
 
         ModConfig cfg = ModConfig.get();
@@ -1398,6 +1408,10 @@ public class AutoFarmManager {
         this.clearLagPanicMode = false;
         this.vacuumFullFarm = false;
         this.vacuumTargetEntityId = -1;
+        this.vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+        this.vacuumLastProgressMs = 0L;
+        this.vacuumLastPickupMs = 0L;
+        this.vacuumLastEntityCount = -1;
         this.vacuumIgnoredEntities.clear();
         if (fullMoney) {
             pollClearLagScoreboard(mc, now);
@@ -1948,13 +1962,14 @@ public class AutoFarmManager {
                     }
                 }
 
-                // 2. ClearLag Waspada (19..35s): prioritaskan TANAM dulu (sekaligus sedot loot di jalur), lalu bersihkan sisa loot!
+                // 2. ClearLag Waspada (23..38s): sedot SEMUA loot di seluruh lahan dulu (Sprint-Fly cepat), baru sambil TANAM!
                 if (chosen == null && clSec > CLEARLAG_EMERGENCY_SEC && clSec <= CLEARLAG_CAUTION_SEC) {
-                    if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
-                        chosen = pickNearestTask(allPTasks, curSweep, curShift);
-                    } else if (fieldLoot.entityCount() > 0) {
+                    if (fieldLoot.entityCount() > 0) {
                         enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
                         return;
+                    }
+                    if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
+                        chosen = pickNearestTask(allPTasks, curSweep, curShift);
                     }
                 }
 
@@ -1991,16 +2006,9 @@ public class AutoFarmManager {
                         if (!fullPTasks.isEmpty()) {
                             WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
                             int minSeedNeed = Math.min(64, Math.max(16, outerBand.estimatedBlocks() / 3));
-                            if (seedsInAllSlots < minSeedNeed) {
-                                LootScan bandLoot = scanFarmLootItems(mc, false, outerBand.rowLowBlk() - 1, outerBand.rowHighBlk() + 1);
-                                if (bandLoot.seedItems() > 0) {
-                                    enterVacuumLoot(mc, cfg, false, outerBand.rowLowBlk() - 1, outerBand.rowHighBlk() + 1, now, false);
-                                    return;
-                                }
-                                if (fieldLoot.seedItems() > 0) {
-                                    enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
-                                    return;
-                                }
+                            if (seedsInAllSlots < minSeedNeed && fieldLoot.seedItems() > 0) {
+                                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                                return;
                             }
                             if (seedsInAllSlots > 0) {
                                 chosen = outerBand;
@@ -3489,14 +3497,14 @@ public class AutoFarmManager {
         resetStripTelemetry();
 
         if (isFullMoneyMode(cfg) && finishedTask != null && finishedTask.phase() == Phase.PLANT) {
-            int bandLow = finishedTask.rowLowBlk() - 1;
-            int bandHigh = finishedTask.rowHighBlk() + 1;
-            LootScan leftover = scanFarmLootItems(mc, false, bandLow, bandHigh);
-            if (leftover.entityCount() > 0) {
+            // Pindai SELURUH area lahan P1–P2 (ringan <0.05ms) agar item 4–5 blok di kanan/kiri TIDAK pernah terlewat!
+            LootScan fieldLeftover = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
+            if (fieldLeftover.entityCount() > 0) {
                 int clSec = getEffectiveClearLagSec(now);
                 boolean clSoon = (clSec >= 0 && clSec <= CLEARLAG_CAUTION_SEC);
-                if (clSoon || shouldVacuumBandLeftover(mc, finishedTask, leftover)) {
-                    enterVacuumLoot(mc, cfg, false, bandLow, bandHigh, now, clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC);
+                boolean clEmergency = (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC);
+                if (clSoon || shouldVacuumBandLeftover(mc, finishedTask, fieldLeftover)) {
+                    enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, clEmergency);
                     return;
                 }
             }
@@ -5534,18 +5542,16 @@ public class AutoFarmManager {
         if (clSec < 0 || clSec > CLEARLAG_EMERGENCY_SEC) {
             return false;
         }
-        boolean criticalWindow = clSec <= 10;
-        if (phase == Phase.HARVEST || criticalWindow) {
-            LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
-            if (fieldLoot.entityCount() > 0) {
-                releaseKeys(mc, true, false);
-                this.activeTask = null;
-                appendFarmLog("[CLEARLAG_PANIC] Sisa " + clSec + "s! Interupsi panen -> sedot "
-                        + fieldLoot.totalItems() + " item (" + fieldLoot.entityCount() + " entitas)", false);
-                notifyFarm(mc, "§6⚠ ClearLag " + clSec + "s! Sedot " + fieldLoot.totalItems() + " loot di lantai!", 0xFFFF9933, 4200L);
-                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
-                return true;
-            }
+        // Zona darurat ClearLag (<= 22s): interupsi baik PANEN maupun TANAM segera jika masih ada 1 pun loot di seluruh lahan!
+        LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
+        if (fieldLoot.entityCount() > 0) {
+            releaseKeys(mc, true, false);
+            this.activeTask = null;
+            appendFarmLog("[CLEARLAG_PANIC] Sisa " + clSec + "s (phase=" + phase + ") -> sedot seluruh lahan: "
+                    + fieldLoot.totalItems() + " item (" + fieldLoot.entityCount() + " entitas)", false);
+            notifyFarm(mc, "§6⚠ ClearLag " + clSec + "s! Sapu bersih " + fieldLoot.totalItems() + " loot seluruh lahan!", 0xFFFF9933, 4200L);
+            enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
+            return true;
         }
         return false;
     }
@@ -5566,12 +5572,12 @@ public class AutoFarmManager {
         }
         long now = System.currentTimeMillis();
         ModConfig cfg = ModConfig.get();
-        double minX = cfg.getAutoFarmMinX() - 1.5;
-        double maxX = cfg.getAutoFarmMaxX() + 2.5;
-        double minZ = cfg.getAutoFarmMinZ() - 1.5;
-        double maxZ = cfg.getAutoFarmMaxZ() + 2.5;
-        double minY = this.lockedFloorY - 1.5;
-        double maxY = this.lockedFloorY + 3.2;
+        double minX = cfg.getAutoFarmMinX() - 2.0;
+        double maxX = cfg.getAutoFarmMaxX() + 3.0;
+        double minZ = cfg.getAutoFarmMinZ() - 2.0;
+        double maxZ = cfg.getAutoFarmMaxZ() + 3.0;
+        double minY = this.lockedFloorY - 2.0;
+        double maxY = this.lockedFloorY + 4.0;
 
         int totalItems = 0;
         int seedItems = 0;
@@ -5621,13 +5627,18 @@ public class AutoFarmManager {
             boolean panicClearLag
     ) {
         releaseKeys(mc, true, false);
-        this.vacuumFullFarm = fullFarm;
+        this.vacuumFullFarm = true; // Selalu pindai seluruh lahan P1–P2 saat VACUUM_LOOT agar 0 loot samping terlewat!
         this.vacuumRowLowBlk = rowLowBlk;
         this.vacuumRowHighBlk = rowHighBlk;
         this.clearLagPanicMode = panicClearLag;
+        if (panicClearLag) {
+            this.vacuumIgnoredEntities.clear();
+        }
         this.vacuumTargetEntityId = -1;
-        this.vacuumTargetStartMs = now;
-        this.vacuumStateStartMs = now;
+        this.vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+        this.vacuumLastProgressMs = now;
+        this.vacuumLastPickupMs = now;
+        this.vacuumLastEntityCount = -1;
         this.lastMoveCheckX = mc.player.getX();
         this.lastMoveCheckZ = mc.player.getZ();
         this.lastMovedMs = now;
@@ -5662,9 +5673,12 @@ public class AutoFarmManager {
             }
         }
 
-        // 2. Pindai target loot aktif (seluruh ladang saat panic/akhir lantai, atau khusus pita sektor yang baru selesai)
-        boolean scanAll = vacuumFullFarm || (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC);
-        LootScan scan = scanFarmLootItems(mc, scanAll, vacuumRowLowBlk, vacuumRowHighBlk);
+        // 2. Pindai SELURUH lahan P1–P2 setiap tick vacuum (0 penalti performa, semua loot kiri/kanan terdeteksi!)
+        if (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC && !clearLagPanicMode) {
+            this.clearLagPanicMode = true;
+            this.vacuumIgnoredEntities.clear();
+        }
+        LootScan scan = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
 
         if (scan.drops().isEmpty()) {
             releaseKeys(mc, true, false);
@@ -5713,14 +5727,20 @@ public class AutoFarmManager {
             return;
         }
 
-        if (!clearLagPanicMode && (now - vacuumStateStartMs) > 28_000L) {
+        // Reset timer inaktivitas setiap kali ada item yang berhasil tersedot (tidak memotong panen besar di tengah jalan!)
+        if (vacuumLastEntityCount < 0 || scan.entityCount() < vacuumLastEntityCount) {
+            vacuumLastPickupMs = now;
+        }
+        vacuumLastEntityCount = scan.entityCount();
+
+        if (!clearLagPanicMode && (now - vacuumLastPickupMs) > 12_000L) {
             releaseKeys(mc, true, false);
             this.vacuumTargetEntityId = -1;
             dispatchNextWorkTask(mc, cfg, now, false);
             return;
         }
 
-        // 3. Pilih tumpukan loot terbaik (heading-aware: utamakan lurus ke depan agar Sprint-Fly mulus tanpa zig-zag!)
+        // 3. Pilih tumpukan loot terbaik di seluruh lahan (heading-aware: utamakan lurus dulu, lalu sapu sisi kanan/kiri 4–5 blok!)
         double px = mc.player.getX();
         double pz = mc.player.getZ();
         Vec3 vel = mc.player.getDeltaMovement();
@@ -5744,11 +5764,11 @@ public class AutoFarmManager {
             double tdz = d.z() - pz;
             double dDist = Math.hypot(tdx, tdz);
             double score;
-            if (dDist < 1.8) {
+            if (dDist < 2.2) {
                 score = dDist;
             } else {
                 double cosAng = (tdx * headX + tdz * headZ) / Math.max(0.001, dDist);
-                score = dDist * (1.0 + 0.35 * (1.0 - cosAng));
+                score = dDist * (1.0 + 0.30 * (1.0 - cosAng));
             }
             if (score < bestScore) {
                 bestScore = score;
@@ -5756,21 +5776,31 @@ public class AutoFarmManager {
             }
         }
 
-        if (nearest.entityId() != vacuumTargetEntityId) {
-            vacuumTargetEntityId = nearest.entityId();
-            vacuumTargetStartMs = now;
-        } else if ((now - vacuumTargetStartMs) > 2400L) {
-            vacuumIgnoredEntities.put(nearest.entityId(), now + 15_000L);
-            vacuumTargetEntityId = -1;
-            return;
-        }
-
-        // 4. SPRINT-FLY THROUGH: deteksi apakah masih ada deretan loot di depan arah gerak -> bablas Sprint-Fly tanpa ngerem!
         double dx = nearest.x() - px;
         double dz = nearest.z() - pz;
         double dist = Math.hypot(dx, dz);
+
+        // Deteksi stuck berbasis PROGRES JARAK (aman untuk terbang 60–100 blok ke ujung lahan tanpa pernah salah-ban item jauh!)
+        if (nearest.entityId() != vacuumTargetEntityId) {
+            vacuumTargetEntityId = nearest.entityId();
+            vacuumBestTargetDist = dist;
+            vacuumLastProgressMs = now;
+        } else {
+            if (dist < vacuumBestTargetDist - 0.35) {
+                vacuumBestTargetDist = dist;
+                vacuumLastProgressMs = now;
+            } else if ((now - vacuumLastProgressMs) > 2400L) {
+                long banMs = clearLagPanicMode ? 3500L : 12_000L;
+                vacuumIgnoredEntities.put(nearest.entityId(), now + banMs);
+                vacuumTargetEntityId = -1;
+                vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+                return;
+            }
+        }
+
+        // 4. SPRINT-FLY THROUGH + Belokan tajam terkontrol saat memungut item di sisi kanan/kiri
         float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
-        applySmoothTrackingCamera(mc, desiredYaw, 50.0F, 0.85F);
+        applySmoothTrackingCamera(mc, desiredYaw, 50.0F, 0.90F);
 
         double yawRad = Math.toRadians(desiredYaw);
         double fwdX = -Math.sin(yawRad);
@@ -5778,27 +5808,37 @@ public class AutoFarmManager {
         double rightX = -Math.cos(yawRad);
         double rightZ = -Math.sin(yawRad);
 
+        double velFwd = vel.x * fwdX + vel.z * fwdZ;
+        double velLat = vel.x * rightX + vel.z * rightZ;
+        double alignCos = (speedSq > 0.04 && dist > 0.2)
+                ? ((dx * headX + dz * headZ) / Math.max(0.001, dist))
+                : 1.0;
+
         boolean hasContinuationAhead = false;
-        for (LootDrop other : scan.drops()) {
-            if (other.entityId() == nearest.entityId()) continue;
-            double odx = other.x() - px;
-            double odz = other.z() - pz;
-            double oFwd = odx * fwdX + odz * fwdZ;
-            double oLat = Math.abs(odx * rightX + odz * rightZ);
-            if (oFwd > (dist - 0.4) && oFwd < (dist + 18.0) && oLat <= 3.2) {
-                hasContinuationAhead = true;
-                break;
+        if (alignCos > 0.65) {
+            for (LootDrop other : scan.drops()) {
+                if (other.entityId() == nearest.entityId()) continue;
+                double odx = other.x() - px;
+                double odz = other.z() - pz;
+                double oFwd = odx * fwdX + odz * fwdZ;
+                double oLat = Math.abs(odx * rightX + odz * rightZ);
+                if (oFwd > (dist - 0.5) && oFwd < (dist + 22.0) && oLat <= 3.5) {
+                    hasContinuationAhead = true;
+                    break;
+                }
             }
         }
 
-        double brake = hasContinuationAhead ? 0.0 : (getCalibratedBrakeTicks(mc, cfg) * 0.45);
-        double predFwd = (dx * fwdX + dz * fwdZ) - (vel.x * fwdX + vel.z * fwdZ) * brake;
-        double predRight = (dx * rightX + dz * rightZ) - (vel.x * rightX + vel.z * rightZ) * (brake * 0.65);
+        boolean sharpTurn = (speedSq > 0.12 && alignCos < 0.55 && dist < 8.0);
+        double brake = (hasContinuationAhead && !sharpTurn) ? 0.0 : (getCalibratedBrakeTicks(mc, cfg) * 0.42);
+        double predFwd = (dx * fwdX + dz * fwdZ) - velFwd * brake;
+        double predRight = (dx * rightX + dz * rightZ) - velLat * Math.max(0.5, brake * 0.70);
 
-        boolean pressUp = hasContinuationAhead || predFwd > 0.10 || dist > 0.70;
+        boolean pressUp = (hasContinuationAhead && !sharpTurn) || predFwd > 0.10 || dist > 0.65;
         boolean allowSprint = pressUp
+                && !sharpTurn
                 && !"WALK".equals(cfg.presetAutoFarmMoveMode)
-                && (hasContinuationAhead || dist > 1.4);
+                && (hasContinuationAhead || dist > 1.35);
         mc.options.keyUp.setDown(pressUp);
         mc.options.keyDown.setDown(!pressUp && predFwd < -0.18);
         mc.options.keyRight.setDown(predRight > 0.14);
@@ -5819,7 +5859,7 @@ public class AutoFarmManager {
      *   tersedot otomatis GRATIS saat panen baris berikutnya (hemat waktu balik 90 blok!).
      */
     private boolean shouldVacuumBandLeftover(Minecraft mc, WorkTask plantTask, LootScan leftover) {
-        if (leftover.totalItems() >= 32) {
+        if (leftover.totalItems() >= 12) {
             return true;
         }
         int lowAdj = plantTask.rowLowBlk() - 1;
