@@ -183,7 +183,7 @@ public final class BlackjackStrategy {
     }
 
     private static double[] computeInfiniteDealerProbs(int dealerUp, boolean isH17, boolean dealerPeeks) {
-        double[][][] memo = new double[22][2][2];
+        double[][][][] memo = new double[22][2][2][];
         boolean[][][] done = new boolean[22][2][2];
         int initTotal = (dealerUp == 1) ? 11 : dealerUp;
         boolean initSoft = (dealerUp == 1);
@@ -197,7 +197,7 @@ public final class BlackjackStrategy {
             boolean isFirstDraw,
             boolean isH17,
             boolean dealerPeeks,
-            double[][][] memo,
+            double[][][][] memo,
             boolean[][][] done
     ) {
         if (total > 21) {
