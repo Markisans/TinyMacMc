@@ -423,8 +423,10 @@ public final class AutoFarmLogic {
         if (standingMatureCount <= 0 && curEmptyFarmland > 0) {
             return false;
         }
+        // CHANGED: Proportional reserve margin so small remaining rows do not needlessly deadlock selling
         int guaranteedFutureSeeds = (int) Math.floor(standingMatureCount * Math.max(1.25, conservativeYieldPerBlock));
-        int exactNeeded = (int) Math.ceil((curEmptyFarmland + standingMatureCount) * 1.15) + 96;
+        int safetyMargin = Math.min(96, Math.max(16, (curEmptyFarmland + standingMatureCount) / 4));
+        int exactNeeded = (int) Math.ceil((curEmptyFarmland + standingMatureCount) * 1.15) + safetyMargin;
         return (guaranteedFutureSeeds + offhandSeedCount) >= exactNeeded;
     }
 
@@ -472,6 +474,93 @@ public final class AutoFarmLogic {
      */
     public static boolean shouldStopUnreachableEmptyLoop(int currentFloorFarmland, int consecutiveNoShaftFailures) {
         return currentFloorFarmland <= 0 && consecutiveNoShaftFailures >= 2;
+    }
+
+
+    // ==================== CHANGED: NON-FARM STOP GUARD, MOVE-MODE ENFORCEMENT & DOOR AIM OFFSETS ====================
+
+    /**
+     * Strictly allows stopping for "Tas penuh oleh item non-farm!" ONLY when the inventory has
+     * ZERO empty slots AND literally ZERO farm crop/seed items across all 36 slots.
+     */
+    public static boolean shouldStopForNonFarmFull(int emptySlots, int totalFarmItemsInInventory) {
+        return emptySlots == 0 && totalFarmItemsInInventory <= 0;
+    }
+
+    public static boolean isMoveModeFly(String moveMode) {
+        return moveMode == null || "FLY".equals(moveMode);
+    }
+
+    public static boolean isMoveModeGroundOnly(String moveMode) {
+        return "SPRINT".equals(moveMode) || "WALK".equals(moveMode);
+    }
+
+    /**
+     * Candidate aim offsets within a 1x1x1 block to reliably lock crosshair onto thin 3/16 doors,
+     * top/bottom trapdoors, and fence gates regardless of facing orientation.
+     */
+    public static final double[][] DOOR_AIM_OFFSETS = {
+            {0.50, 0.50, 0.50},
+            {0.50, 0.12, 0.50},
+            {0.50, 0.88, 0.50},
+            {0.10, 0.50, 0.50},
+            {0.90, 0.50, 0.50},
+            {0.50, 0.50, 0.10},
+            {0.50, 0.50, 0.90}
+    };
+
+
+    // ==================== CHANGED: v1.13.4 FULL AFK AUDIT PURE HELPERS ====================
+
+    /**
+     * Rapid double-tap Space schedule (8-tick cycle):
+     * Tick 0 = Jump (liftoff), Tick 1 = Release, Tick 2..3 = Second tap while guaranteed airborne even under 2-block ceilings!
+     */
+    public static boolean shouldPressJumpForFlyLiftoff(int liftoffTick) {
+        int phase = Math.floorMod(liftoffTick, 8);
+        return phase == 0 || phase == 2 || phase == 3;
+    }
+
+    /**
+     * Progressive sell retry backoff (ms) across up to 6 attempts so 5-10s server /sellall cooldowns never kill 24/7 AFK.
+     */
+    public static long computeSellRetryBackoffMs(int failedAttempt) {
+        int clamped = Math.max(1, Math.min(6, failedAttempt));
+        return switch (clamped) {
+            case 1 -> 3_000L;
+            case 2 -> 5_000L;
+            case 3 -> 7_000L;
+            case 4 -> 9_000L;
+            default -> 10_000L;
+        };
+    }
+
+    /**
+     * Emergency 0-slot vacuum deadlock breaker:
+     * Allows a single seed-crop sell ONLY when bag is 100% full (0 empty slots), no plantable row exists,
+     * and floor loot + offhand seeds strictly guarantee enough seeds to replant all empty farmland (+16 margin).
+     */
+    public static boolean shouldAllowEmergencyVacuumSell(
+            int emptySlots,
+            int curEmptyFarmland,
+            int floorSeedItems,
+            int offhandSeeds,
+            int invCropCount
+    ) {
+        if (emptySlots > 0 || invCropCount < 64) {
+            return false;
+        }
+        if (curEmptyFarmland <= 0) {
+            return true;
+        }
+        return (floorSeedItems + offhandSeeds) >= (curEmptyFarmland + 16);
+    }
+
+    /**
+     * Pure check for whether a horizontal block is an openable door/gate (EXCLUDES flat TrapDoorBlock covering water!).
+     */
+    public static boolean isHorizontalDoorOrGate(boolean isDoor, boolean isFenceGate, boolean isIronBlock) {
+        return (isDoor || isFenceGate) && !isIronBlock;
     }
 
 }

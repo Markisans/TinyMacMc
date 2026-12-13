@@ -53,7 +53,9 @@ public class AfkGuardManager {
         EVACUATE_HOME_WAIT,
         EVACUATE_MOVE_TO_SPOT,
         EVACUATE_AIM_AND_MACRO,
-        HOLDING_IDLE
+        HOLDING_IDLE,
+        // CHANGED: Explicit /back return state before re-enabling Auto Farm
+        RESUMING_BACK_WAIT
     }
 
     private GuardState state = GuardState.OFF;
@@ -77,10 +79,20 @@ public class AfkGuardManager {
     private double lastTrackZ = Double.NaN;
     private String lastTrackDim = "";
 
-    // Evacuation state fields
+    // Evacuation & /back resume state fields
     private long evacStartMs = 0L;
     private boolean evacHomeSent = false;
     private boolean keysControlled = false;
+    // CHANGED: Origin farm position saved on alert so auto-resume sends /back cleanly
+    private double originFarmX = Double.NaN;
+    private double originFarmY = Double.NaN;
+    private double originFarmZ = Double.NaN;
+    private String originFarmDim = "";
+    private boolean evacuatedViaHome = false;
+    private long resumeBackSentMs = 0L;
+    private int resumeBackAttempts = 0;
+    // CHANGED: Grace window after /back resume so AFK Guard never false-triggers forced-teleport on its own /back!
+    private long resumeGraceUntilMs = 0L;
 
     public static AfkGuardManager getInstance() {
         return INSTANCE;
@@ -99,7 +111,10 @@ public class AfkGuardManager {
             case CLEAN_AND_SECURE -> "⚠ AFK GUARD: Bereskan & Jual (" + shortReason() + ")";
             case EVACUATE_HOME_WAIT, EVACUATE_MOVE_TO_SPOT, EVACUATE_AIM_AND_MACRO ->
                     "⚠ AFK GUARD: Menuju Titik Aman (" + shortReason() + ")";
-            case HOLDING_IDLE -> "⚠ AFK GUARD: Jeda Aman (" + shortReason() + ")";
+            case HOLDING_IDLE -> (lastTriggerWasCritical && cfg.afkGuardAutoResumeSec > 0)
+                    ? "⚠ AFK GUARD: Staff/Admin — Resume Manual (" + shortReason() + ")"
+                    : "⚠ AFK GUARD: Jeda Aman (" + shortReason() + ")";
+            case RESUMING_BACK_WAIT -> "✦ AFK GUARD: Kembali ke Farm (/back)...";
             default -> "";
         };
     }
@@ -114,6 +129,14 @@ public class AfkGuardManager {
         this.lastTriggerWasCritical = false;
         this.areaClearSinceMs = 0L;
         this.autoFarmWasRunningOnTrigger = false;
+        this.evacuatedViaHome = false;
+        this.resumeBackSentMs = 0L;
+        this.resumeBackAttempts = 0;
+        // CHANGED: Reset position baseline so returning from /home via /back NEVER trips forced-teleport check!
+        this.lastTrackX = Double.NaN;
+        this.lastTrackY = Double.NaN;
+        this.lastTrackZ = Double.NaN;
+        this.lastTrackDim = "";
         this.prevSampleFarm = -1;
         this.state = ModConfig.get().afkGuardEnabled ? GuardState.MONITORING : GuardState.OFF;
     }
@@ -190,6 +213,8 @@ public class AfkGuardManager {
             case EVACUATE_MOVE_TO_SPOT -> tickEvacuateMoveToSpot(mc, cfg, now);
             case EVACUATE_AIM_AND_MACRO -> tickEvacuateAimAndMacro(mc, cfg, now);
             case HOLDING_IDLE -> tickHoldingIdle(mc, cfg, now);
+            // CHANGED: Execute /back before resuming Auto Farm (which then enforces FLY/SPRINT/WALK)
+            case RESUMING_BACK_WAIT -> tickResumingBackWait(mc, cfg, now);
             default -> {
             }
         }
@@ -209,8 +234,8 @@ public class AfkGuardManager {
             return;
         }
 
-        // 1. Trigger 3 (Instant): Sudden forced teleport (>10 blocks in 1 tick while in same dimension)
-        if (cfg.afkGuardTriggerAdminAnomaly && !Double.isNaN(lastTrackX) && curDim.equals(lastTrackDim)) {
+        // 1. Trigger 3 (Instant): Sudden forced teleport (>10 blocks in 1 tick while in same dimension, respecting post-/back grace)
+        if (cfg.afkGuardTriggerAdminAnomaly && now >= resumeGraceUntilMs && !Double.isNaN(lastTrackX) && curDim.equals(lastTrackDim)) {
             double jumpSq = Math.pow(mc.player.getX() - lastTrackX, 2)
                     + Math.pow(mc.player.getY() - lastTrackY, 2)
                     + Math.pow(mc.player.getZ() - lastTrackZ, 2);
@@ -243,7 +268,7 @@ public class AfkGuardManager {
 
         // 4. Trigger 3 (Throttled 1000ms): Sudden mass crop wipe or instant mass growth during Auto Farm
         AutoFarmManager farm = AutoFarmManager.getInstance();
-        if (cfg.afkGuardTriggerAdminAnomaly && farm.isRunning() && !farm.isCalibrating()
+        if (cfg.afkGuardTriggerAdminAnomaly && now >= resumeGraceUntilMs && farm.isRunning() && !farm.isCalibrating()
                 && (now - lastCropAnomalyScanMs) >= 1000L) {
             lastCropAnomalyScanMs = now;
             int[] sample = farm.sampleCurrentFloorForGuard(mc);
@@ -306,6 +331,14 @@ public class AfkGuardManager {
         this.triggeredAtMs = now;
         this.areaClearSinceMs = 0L;
         this.autoFarmWasRunningOnTrigger = AutoFarmManager.getInstance().isRunning() || cfg.presetAutoFarmEnabled;
+        // CHANGED: Snapshot player's farm location before evacuating so /back resume can verify arrival
+        if (mc.player != null) {
+            this.originFarmX = mc.player.getX();
+            this.originFarmY = mc.player.getY();
+            this.originFarmZ = mc.player.getZ();
+            this.originFarmDim = getDimKey(mc);
+        }
+        this.evacuatedViaHome = false;
 
         debugLog(cfg, "TRIGGERED [" + reason + "] action=" + cfg.afkGuardAction + " critical=" + critical);
         if (mc.player != null) {
@@ -381,6 +414,7 @@ public class AfkGuardManager {
                 mc.player.connection.sendCommand(raw);
             }
             evacHomeSent = true;
+            evacuatedViaHome = true;
             evacStartMs = now;
             debugLog(cfg, "Sent safe evacuation command: /" + raw);
             return;
@@ -462,6 +496,21 @@ public class AfkGuardManager {
                     if (areaClearSinceMs == 0L) {
                         areaClearSinceMs = now;
                     } else if ((now - areaClearSinceMs) >= cfg.afkGuardAutoResumeSec * 1000L) {
+                        // CHANGED: Stop safe AFK macro and send /back if player evacuated to /home before resuming Auto Farm!
+                        MacroManager.getInstance().emergencyStop(false);
+                        boolean needBack = evacuatedViaHome
+                                || (!Double.isNaN(originFarmX) && (!sameDimOrEmpty(originFarmDim, getDimKey(mc))
+                                || Math.hypot(mc.player.getX() - originFarmX, mc.player.getZ() - originFarmZ) > 12.0));
+                        if (needBack) {
+                            this.resumeBackSentMs = 0L;
+                            this.resumeBackAttempts = 0;
+                            this.state = GuardState.RESUMING_BACK_WAIT;
+                            debugLog(cfg, "Area clear -> sending /back to return to farm before resuming!");
+                            if (mc.player != null) {
+                                mc.player.sendOverlayMessage(Component.literal("§b✦ AFK Guard: Kembali ke ladang via /back..."));
+                            }
+                            return;
+                        }
                         debugLog(cfg, "Area clear for " + cfg.afkGuardAutoResumeSec + "s -> auto-resuming Auto Farm!");
                         clearAlert(mc);
                         cfg.presetAutoFarmEnabled = true;
@@ -472,6 +521,44 @@ public class AfkGuardManager {
                     }
                 }
             }
+        }
+    }
+
+    // CHANGED: Sends /back to return from /home xp_spawner, waits for teleport back to farm, then hands off to Auto Farm (which enforces FLY/SPRINT/WALK!)
+    private void tickResumingBackWait(Minecraft mc, ModConfig cfg, long now) {
+        releaseKeys(mc, false);
+        if (mc.player == null || mc.player.connection == null) {
+            return;
+        }
+        if (resumeBackAttempts == 0) {
+            mc.player.connection.sendCommand("back");
+            resumeBackSentMs = now;
+            resumeBackAttempts = 1;
+            debugLog(cfg, "Sent /back (attempt #1)");
+            return;
+        }
+
+        boolean backNearFarm = !Double.isNaN(originFarmX)
+                && sameDimOrEmpty(originFarmDim, getDimKey(mc))
+                && Math.hypot(mc.player.getX() - originFarmX, mc.player.getZ() - originFarmZ) <= 22.0;
+
+        long elapsed = now - resumeBackSentMs;
+        if ((backNearFarm && elapsed >= 700L) || elapsed >= 3800L) {
+            debugLog(cfg, "Returned via /back (nearFarm=" + backNearFarm + ") -> re-enabling Auto Farm (will auto-engage " + cfg.presetAutoFarmMoveMode + ")!");
+            clearAlert(mc);
+            this.resumeGraceUntilMs = now + 4500L;
+            cfg.presetAutoFarmEnabled = true;
+            ModConfig.save();
+            mc.player.sendOverlayMessage(Component.literal("§a✦ AFK Guard: Kembali via /back — melanjutkan Auto Farm!"));
+            return;
+        }
+
+        // Retry /back once at 1.9s if still far from farm
+        if (!backNearFarm && resumeBackAttempts == 1 && elapsed >= 1900L) {
+            mc.player.connection.sendCommand("back");
+            resumeBackSentMs = now;
+            resumeBackAttempts = 2;
+            debugLog(cfg, "Retrying /back (attempt #2)");
         }
     }
 

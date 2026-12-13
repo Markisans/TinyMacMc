@@ -316,6 +316,10 @@ public class AutoGachaManager {
 
         Item wsItem = VillagerTradeCatalog.getWorkstationItem(cfg.presetAutoGachaProfession);
         int wsSlot = findItemInHotbar(mc.player.getInventory(), wsItem);
+        if (wsSlot < 0 && pullWorkstationFromInventoryToHotbar(mc, wsItem)) {
+            nextActionMs = now + 150L;
+            return;
+        }
         if (wsSlot < 0) {
             // In WITHOUT_TELEPATHY mode, try collecting dropped workstation first before giving up!
             if ("WITHOUT_TELEPATHY".equals(cfg.presetAutoGachaTelepathyMode)
@@ -549,6 +553,9 @@ public class AutoGachaManager {
      */
     private void tickCollectWorkstation(Minecraft mc, ModConfig cfg, long now) {
         Item wsItem = VillagerTradeCatalog.getWorkstationItem(cfg.presetAutoGachaProfession);
+        if (findItemInHotbar(mc.player.getInventory(), wsItem) < 0) {
+            pullWorkstationFromInventoryToHotbar(mc, wsItem);
+        }
         boolean inHotbar = findItemInHotbar(mc.player.getInventory(), wsItem) >= 0;
         ItemEntity drop = findDroppedWorkstation(mc, wsItem);
 
@@ -608,6 +615,9 @@ public class AutoGachaManager {
         }
 
         Item wsItem = VillagerTradeCatalog.getWorkstationItem(cfg.presetAutoGachaProfession);
+        if (findItemInHotbar(mc.player.getInventory(), wsItem) < 0) {
+            pullWorkstationFromInventoryToHotbar(mc, wsItem);
+        }
         boolean hasWsItem = findItemInHotbar(mc.player.getInventory(), wsItem) >= 0;
         String curProf = getVillagerProfession(villager);
 
@@ -928,6 +938,50 @@ public class AutoGachaManager {
         menu.tryMoveItems(offerIndex);
         if (mc.player != null && mc.player.connection != null) {
             mc.player.connection.send(new ServerboundSelectTradePacket(offerIndex));
+        }
+    }
+
+    // CHANGED: If dropped workstation was picked up into upper inventory (slots 9..35), move it to a non-tool hotbar slot automatically!
+    private boolean pullWorkstationFromInventoryToHotbar(Minecraft mc, Item wsItem) {
+        if (mc == null || mc.player == null || mc.gameMode == null || mc.player.inventoryMenu == null) {
+            return false;
+        }
+        Inventory inv = mc.player.getInventory();
+        int srcInvSlot = -1;
+        for (int i = 9; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && st.is(wsItem)) {
+                srcInvSlot = i;
+                break;
+            }
+        }
+        if (srcInvSlot < 0) {
+            return false;
+        }
+        // Choose an empty hotbar slot first, otherwise slot 8 (avoiding axe/pickaxe slots)
+        int targetHotbar = -1;
+        for (int h = 0; h < 9; h++) {
+            if (inv.getItem(h).isEmpty()) {
+                targetHotbar = h;
+                break;
+            }
+        }
+        if (targetHotbar < 0) {
+            int toolSlot = findBestBreakToolSlot(inv, AutoGachaLogic.isWoodWorkstation(ModConfig.get().presetAutoGachaProfession));
+            targetHotbar = (toolSlot == 8) ? 7 : 8;
+        }
+        // In player InventoryMenu: slots 9..35 map directly to 9..35, hotbar 0..8 map to 36..44
+        int containerId = mc.player.inventoryMenu.containerId;
+        int hotbarMenuSlot = 36 + targetHotbar;
+        try {
+            mc.gameMode.handleContainerInput(containerId, srcInvSlot, 0, ContainerInput.PICKUP, mc.player);
+            mc.gameMode.handleContainerInput(containerId, hotbarMenuSlot, 0, ContainerInput.PICKUP, mc.player);
+            if (!mc.player.inventoryMenu.getCarried().isEmpty()) {
+                mc.gameMode.handleContainerInput(containerId, srcInvSlot, 0, ContainerInput.PICKUP, mc.player);
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
         }
     }
 
