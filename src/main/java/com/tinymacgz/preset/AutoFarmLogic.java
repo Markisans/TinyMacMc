@@ -448,4 +448,30 @@ public final class AutoFarmLogic {
         return Integer.MIN_VALUE;
     }
 
+
+    // ==================== CHANGED: ANTI-FREEZE SHAFT BACKOFF & HAND-OPENABLE DOOR LOGIC ====================
+
+    /**
+     * Pure check for whether a door/trapdoor/fence gate can be opened by right-clicking (excludes iron variants).
+     */
+    public static boolean isOpenableByHand(boolean isDoor, boolean isTrapdoor, boolean isFenceGate, boolean isIronBlock) {
+        return (isDoor || isTrapdoor || isFenceGate) && !isIronBlock;
+    }
+
+    /**
+     * Progressive backoff delay (ms) after a multi-floor shaft search fails, preventing render-thread busy loops.
+     */
+    public static long computeNoShaftBackoffMs(int consecutiveFailures) {
+        int clamped = Math.max(1, Math.min(5, consecutiveFailures));
+        return clamped * 5_000L; // 5s, 10s, 15s, 20s, 25s
+    }
+
+    /**
+     * Prevents infinite zero-work Auto-Loop cycling when the player is stranded on a non-farm floor (farmland == 0)
+     * with no reachable passage to any farm floor.
+     */
+    public static boolean shouldStopUnreachableEmptyLoop(int currentFloorFarmland, int consecutiveNoShaftFailures) {
+        return currentFloorFarmland <= 0 && consecutiveNoShaftFailures >= 2;
+    }
+
 }

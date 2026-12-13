@@ -35,6 +35,9 @@ import net.minecraft.world.level.block.NetherWartBlock;
 import net.minecraft.world.level.block.CarpetBlock;
 import net.minecraft.world.level.block.SlabBlock;
 import net.minecraft.world.level.block.StairBlock;
+// CHANGED: Support auto-opening doors, trapdoors, & fence gates during multi-floor transit
+import net.minecraft.world.level.block.DoorBlock;
+import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
@@ -472,7 +475,12 @@ public class AutoFarmManager {
 
     // CHANGED: Dynamic Multi-Floor Auto-Detect & BFS Vertical Navigation state
     private static final int MULTI_FLOOR_SCAN_RANGE_Y = 64;
-    private static final int MULTI_FLOOR_SHAFT_MARGIN = 6;
+    // CHANGED: Wider shaft margin (+-10 blk) + render-thread time budget & door-open cooldown fields
+    private static final int MULTI_FLOOR_SHAFT_MARGIN = 10;
+    private static final long MULTI_FLOOR_BFS_BUDGET_NS = 20_000_000L; // max 20ms per BFS so render thread NEVER freezes
+    private final Map<Integer, Long> unreachableFloorBackoffUntil = new HashMap<>();
+    private int consecutiveNoShaftFailures = 0;
+    private long lastDoorOpenClickMs = 0L;
     private final Set<Integer> visitedFloorYs = new HashSet<>();
     private int completedFloorsCount = 0;
     private int totalMultiFloorHarvestTasks = 0;
@@ -2242,7 +2250,7 @@ public class AutoFarmManager {
                             }
                             if (isInitialStart && cfg.presetAutoFarmAutoLoop) {
                                 this.visitedFloorYs.add(this.lockedFloorBlockY);
-                                this.lastRegrowCheckMs = 0L;
+                                this.lastRegrowCheckMs = now;
                                 this.lastRegrowPct = 0;
                                 this.state = FarmState.WAITING_REGROW;
                                 notifyFarm(mc, "§b✦ Auto-Loop ON: Lahan masih muda — menunggu matang ("
@@ -3970,11 +3978,19 @@ public class AutoFarmManager {
                 finalAudit.totalFarmland(), finalAudit.matureCrops(), finalAudit.youngCrops(),
                 finalAudit.emptyFarmland(), finalAudit.seedsInInventory(), note
         ), false);
-        // CHANGED: 24/7 Smart Auto-Loop — enter WAITING_REGROW instead of stopping!
+        // CHANGED: 24/7 Smart Auto-Loop — guard against stranded 0-farmland floor & NEVER reset lastRegrowCheckMs to 0!
         if (cfg.presetAutoFarmAutoLoop) {
+            if (AutoFarmLogic.shouldStopUnreachableEmptyLoop(finalAudit.totalFarmland(), this.consecutiveNoShaftFailures)) {
+                stop(mc, "§c✦ Auto Farm berhenti: Tidak ada farmland di Y=" + this.lockedFloorBlockY
+                        + " & jalur ke lantai lain terhalang! Masuk ke area ladang dulu.", true);
+                return;
+            }
             this.loopCyclesCompleted++;
             this.visitedFloorYs.add(this.lockedFloorBlockY);
-            this.lastRegrowCheckMs = 0L;
+            long waitBackoff = (this.consecutiveNoShaftFailures > 0)
+                    ? AutoFarmLogic.computeNoShaftBackoffMs(this.consecutiveNoShaftFailures)
+                    : 0L;
+            this.lastRegrowCheckMs = now + waitBackoff;
             this.lastRegrowPct = 0;
             this.lastStatsTickMs = 0L;
             this.activeTask = null;
@@ -6690,6 +6706,9 @@ public class AutoFarmManager {
         this.seedRescueTargetSeeds = 0;
         this.seedRescueHarvestedDonor = false;
         this.afkGuardCleanMode = false;
+        this.unreachableFloorBackoffUntil.clear();
+        this.consecutiveNoShaftFailures = 0;
+        this.lastDoorOpenClickMs = 0L;
     }
 
     /**
@@ -6713,25 +6732,34 @@ public class AutoFarmManager {
             return false;
         }
 
-        // Try each candidate floor in priority order until we find one with a valid reachable vertical passage
+        // CHANGED: Respect unreachable backoff & cap failed BFS attempts to max 2 per tick to guarantee 0 render-thread freeze!
         Set<Integer> attemptVisited = new HashSet<>(this.visitedFloorYs);
-        while (true) {
+        int bfsAttempts = 0;
+        while (bfsAttempts < 2) {
             int nextY = AutoFarmLogic.chooseNextFloorY(
                     workableFloors, attemptVisited, this.lockedFloorBlockY, this.multiFloorVerticalDir);
             if (nextY == Integer.MIN_VALUE) {
                 return false;
             }
             attemptVisited.add(nextY);
+            Long coolUntil = this.unreachableFloorBackoffUntil.get(nextY);
+            if (coolUntil != null && now < coolUntil) {
+                continue;
+            }
+            bfsAttempts++;
 
             FloorTransitionPlan plan = findBestFloorTransitionPath(mc, cfg, this.lockedFloorBlockY, nextY);
             if (plan == null) {
                 this.visitedFloorYs.add(nextY);
+                this.consecutiveNoShaftFailures++;
+                this.unreachableFloorBackoffUntil.put(nextY, now + AutoFarmLogic.computeNoShaftBackoffMs(this.consecutiveNoShaftFailures));
                 appendFarmLog(String.format(
-                        "[MULTI_FLOOR_NO_SHAFT] Lantai Y=%d terdeteksi siap tapi tidak ada jalur vertikal terbuka dari Y=%d (margin +-6 blk)",
-                        nextY, this.lockedFloorBlockY
+                        "[MULTI_FLOOR_NO_SHAFT] Lantai Y=%d siap tapi belum ada jalur terbuka dari Y=%d (margin +-%d blk)",
+                        nextY, this.lockedFloorBlockY, MULTI_FLOOR_SHAFT_MARGIN
                 ), false);
                 continue;
             }
+            this.consecutiveNoShaftFailures = 0;
 
             if (!fromInitialStart) {
                 this.completedFloorsCount++;
@@ -6884,13 +6912,39 @@ public class AutoFarmManager {
         return false;
     }
 
+    // CHANGED: Hand-openable Doors, Trapdoors, & Fence Gates are treated as passable (auto-opened during transit!)
+    private boolean isHandOpenableDoorLike(BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        boolean isDoor = b instanceof DoorBlock;
+        boolean isTrap = b instanceof TrapDoorBlock;
+        boolean isGate = b instanceof FenceGateBlock;
+        boolean isIron = st.is(Blocks.IRON_DOOR) || st.is(Blocks.IRON_TRAPDOOR);
+        return AutoFarmLogic.isOpenableByHand(isDoor, isTrap, isGate, isIron);
+    }
+
+    private boolean isClosedHandOpenable(BlockState st) {
+        if (!isHandOpenableDoorLike(st)) return false;
+        Block b = st.getBlock();
+        if (b instanceof DoorBlock) {
+            return st.hasProperty(DoorBlock.OPEN) && !st.getValue(DoorBlock.OPEN);
+        }
+        if (b instanceof TrapDoorBlock) {
+            return st.hasProperty(TrapDoorBlock.OPEN) && !st.getValue(TrapDoorBlock.OPEN);
+        }
+        if (b instanceof FenceGateBlock) {
+            return st.hasProperty(FenceGateBlock.OPEN) && !st.getValue(FenceGateBlock.OPEN);
+        }
+        return false;
+    }
+
     private boolean isPassableForFloorTransit(Minecraft mc, int x, int y, int z) {
         floorScanMutPos.set(x, y, z);
         if (!mc.level.hasChunkAt(floorScanMutPos)) {
             return false;
         }
         BlockState st = mc.level.getBlockState(floorScanMutPos);
-        return st.isAir() || isCropState(st) || !st.blocksMotion();
+        return st.isAir() || isCropState(st) || !st.blocksMotion() || isHandOpenableDoorLike(st);
     }
 
     private boolean isHorizontallyWalkableOnFloor(Minecraft mc, int x, int z, int floorY) {
@@ -6899,9 +6953,15 @@ public class AutoFarmManager {
     }
 
     private boolean isVerticalShaftClear(Minecraft mc, int x, int z, int curFloorY, int tgtFloorY) {
+        // CHANGED: Fast-reject barrier layer (curFloorY when going down, curFloorY+3 when going up) in 1 lookup!
+        int fastCheckY = (tgtFloorY < curFloorY) ? curFloorY : (curFloorY + 3);
+        if (!isPassableForFloorTransit(mc, x, fastCheckY, z)) {
+            return false;
+        }
         int yLow = Math.min(curFloorY, tgtFloorY) + 1;
         int yHigh = Math.max(curFloorY, tgtFloorY) + 2;
         for (int y = yLow; y <= yHigh; y++) {
+            if (y == fastCheckY) continue;
             if (!isPassableForFloorTransit(mc, x, y, z)) {
                 return false;
             }
@@ -6962,8 +7022,13 @@ public class AutoFarmManager {
         double bestShaftScore = Double.POSITIVE_INFINITY;
         List<AutoFarmLogic.FloorWaypoint> bestEntryPath = null;
         int visitedNodes = 0;
+        // CHANGED: Hard 20ms render-thread wall-clock budget + 12k node cap prevents any client freeze/crash
+        long bfsStartNs = System.nanoTime();
 
-        while (!queue.isEmpty() && visitedNodes < 30_000) {
+        while (!queue.isEmpty() && visitedNodes < 12_000) {
+            if ((visitedNodes & 255) == 0 && (System.nanoTime() - bfsStartNs) > MULTI_FLOOR_BFS_BUDGET_NS) {
+                break;
+            }
             int idx = queue.poll();
             int curDist = dist[idx];
             if (bestShaftIdx >= 0 && curDist > bestShaftScore + 6.0) {
@@ -7177,6 +7242,11 @@ public class AutoFarmManager {
             return;
         }
 
+        // CHANGED: Automatically open any closed door/trapdoor/fence gate directly in our horizontal path!
+        if (tryAutoOpenDoorAlongHorizontal(mc, tx, tz, now)) {
+            return;
+        }
+
         float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
         applySmoothTrackingCamera(mc, desiredYaw, 20.0F, 0.55F);
 
@@ -7277,6 +7347,11 @@ public class AutoFarmManager {
             appendFarmLog("[MULTI_FLOOR_STUCK_VERT] Tertahan di Y=" + String.format("%.2f", curY)
                     + " menuju Y=" + String.format("%.2f", targetY), false);
             stop(mc, "§e✦ Auto Lantai berhenti: Karakter tertahan saat naik/turun lantai!", true);
+            return;
+        }
+
+        // CHANGED: Automatically open any closed trapdoor/door/gate directly above or below us in the shaft!
+        if (tryAutoOpenDoorInVerticalShaft(mc, goingUp, now)) {
             return;
         }
 
@@ -7673,14 +7748,32 @@ public class AutoFarmManager {
 
         if (readyFloorY != this.lockedFloorBlockY && cfg.presetAutoFarmMultiFloor) {
             if (tryStartDirectFloorTransition(mc, cfg, readyFloorY, now, true)) {
+                this.consecutiveNoShaftFailures = 0;
+                this.unreachableFloorBackoffUntil.clear();
                 this.multiFloorVerticalDir = 1;
                 notifyFarm(mc,
                         "§a✦ Auto-Loop #" + (loopCyclesCompleted + 1) + ": Lantai bawah Y=" + readyFloorY + " matang (" + bestPct + "%)!",
                         0xFF44FF66, 4200L);
                 return;
             }
+            // CHANGED: Transition to readyFloorY failed -> apply backoff & stay in WAITING_REGROW (NEVER busy-loop!)
+            this.consecutiveNoShaftFailures++;
+            long backoffMs = AutoFarmLogic.computeNoShaftBackoffMs(this.consecutiveNoShaftFailures);
+            this.unreachableFloorBackoffUntil.put(readyFloorY, now + backoffMs);
+            this.lastRegrowCheckMs = now + backoffMs;
+            int[] curSample = sampleFloorReadiness(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
+            if (AutoFarmLogic.shouldStopUnreachableEmptyLoop(curSample[0], this.consecutiveNoShaftFailures)) {
+                stop(mc, "§c✦ Auto Farm berhenti: Tidak menemukan jalur dari Y=" + this.lockedFloorBlockY
+                        + " ke lantai Y=" + readyFloorY + " (buka akses/masuk ladang dulu)!", true);
+                return;
+            }
+            notifyFarm(mc,
+                    "§e✦ Lantai Y=" + readyFloorY + " matang, jalur belum terbuka — cek ulang " + (backoffMs / 1000L) + "s...",
+                    0xFFFFAA44, 4000L);
+            return;
         }
 
+        this.consecutiveNoShaftFailures = 0;
         notifyFarm(mc,
                 "§a✦ Auto-Loop #" + (loopCyclesCompleted + 1) + ": Lahan matang (" + bestPct + "%) — mulai panen!",
                 0xFF44FF66, 4200L);
@@ -8173,6 +8266,88 @@ public class AutoFarmManager {
 
         this.afkGuardCleanMode = false;
         stop(mc, "§a✔ AFK Guard: Loot tersedot, lahan tertanam & terjual — posisi diam aman!", true);
+    }
+
+
+    // ==================== CHANGED: AUTO-OPEN CLOSED DOORS / TRAPDOORS / FENCE GATES DURING TRANSIT ====================
+
+    private boolean tryAutoOpenDoorAlongHorizontal(Minecraft mc, double destX, double destZ, long now) {
+        if (mc == null || mc.player == null || mc.level == null) return false;
+        double dx = destX - mc.player.getX();
+        double dz = destZ - mc.player.getZ();
+        double len = Math.hypot(dx, dz);
+        if (len < 0.05) return false;
+        double ux = dx / len;
+        double uz = dz / len;
+        int baseY = (int) Math.floor(mc.player.getY());
+
+        for (int step = 0; step <= 2; step++) {
+            int bx = (int) Math.floor(mc.player.getX() + ux * step);
+            int bz = (int) Math.floor(mc.player.getZ() + uz * step);
+            for (int dy = 0; dy <= 1; dy++) {
+                floorScanMutPos.set(bx, baseY + dy, bz);
+                if (!mc.level.hasChunkAt(floorScanMutPos)) continue;
+                BlockState st = mc.level.getBlockState(floorScanMutPos);
+                if (isClosedHandOpenable(st)) {
+                    interactOpenBlockAt(mc, floorScanMutPos.getX(), floorScanMutPos.getY(), floorScanMutPos.getZ(), now);
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private boolean tryAutoOpenDoorInVerticalShaft(Minecraft mc, boolean goingUp, long now) {
+        if (mc == null || mc.player == null || mc.level == null) return false;
+        int baseY = (int) Math.floor(mc.player.getY());
+        int startDy = goingUp ? 1 : 0;
+        int endDy = goingUp ? 3 : -3;
+        int stepDy = goingUp ? 1 : -1;
+
+        for (int dy = startDy; goingUp ? (dy <= endDy) : (dy >= endDy); dy += stepDy) {
+            floorScanMutPos.set(this.floorShaftX, baseY + dy, this.floorShaftZ);
+            if (!mc.level.hasChunkAt(floorScanMutPos)) continue;
+            BlockState st = mc.level.getBlockState(floorScanMutPos);
+            if (isClosedHandOpenable(st)) {
+                interactOpenBlockAt(mc, floorScanMutPos.getX(), floorScanMutPos.getY(), floorScanMutPos.getZ(), now);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void interactOpenBlockAt(Minecraft mc, int bx, int by, int bz, long now) {
+        // Stop movement & ensure Shift is OFF so right-click always opens the door/trapdoor/gate!
+        mc.options.keyUp.setDown(false);
+        mc.options.keyDown.setDown(false);
+        mc.options.keyLeft.setDown(false);
+        mc.options.keyRight.setDown(false);
+        mc.options.keySprint.setDown(false);
+        mc.options.keyShift.setDown(false);
+        mc.options.keyAttack.setDown(false);
+        mc.player.setSprinting(false);
+
+        double dx = (bx + 0.5) - mc.player.getX();
+        double dy = (by + 0.5) - mc.player.getEyeY();
+        double dz = (bz + 0.5) - mc.player.getZ();
+        float yaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        float pitch = (float) Math.max(-88.0, Math.min(88.0, Math.toDegrees(-Math.atan2(dy, Math.max(0.02, Math.hypot(dx, dz))))));
+        mc.player.setYRot(yaw);
+        mc.player.setXRot(pitch);
+
+        if ((now - lastDoorOpenClickMs) >= 380L) {
+            boolean grabbed = (mc.mouseHandler != null && mc.mouseHandler.isMouseGrabbed());
+            if (grabbed) {
+                mc.options.keyUse.setDown(false);
+                pulseRealMouseClick(mc, GLFW.GLFW_MOUSE_BUTTON_RIGHT, 0);
+            } else {
+                mc.options.keyUse.setDown(true);
+            }
+            lastDoorOpenClickMs = now;
+        } else {
+            mc.options.keyUse.setDown(false);
+        }
+        keysControlled = true;
     }
 
 }
