@@ -1,5 +1,6 @@
 package com.tinymacgz.gui;
 
+import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.macro.MacroData;
 import com.tinymacgz.macro.MacroManager;
@@ -29,6 +30,7 @@ public class TinyMacGzScreen extends Screen {
 
     private Button autoLoginButton;
     private Button presetMacroButton;
+    private Button bjModeButton;
     private int checkRowY;
     private int moveBoxX;
     private int keysBoxX;
@@ -65,7 +67,7 @@ public class TinyMacGzScreen extends Screen {
         }
 
         this.panelWidth = Math.min(440, this.width - 20);
-        this.panelHeight = Math.min(268, this.height - 12);
+        this.panelHeight = Math.min(286, this.height - 10);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
@@ -75,7 +77,7 @@ public class TinyMacGzScreen extends Screen {
         int rightColW = (panelWidth / 2) - 16;
 
         // ================= KOLOM KIRI: KONTROL & PENGATURAN =================
-        int y = panelTop + 26;
+        int y = panelTop + 24;
 
         // Tombol Rec, Play, Stop (tanpa label shortcut keybind)
         int btnW3 = (leftColW - 6) / 3;
@@ -86,7 +88,7 @@ public class TinyMacGzScreen extends Screen {
                     this.onClose();
                     mgr.toggleRecording();
                 }
-        ).bounds(leftColX, y, btnW3, 20).build();
+        ).bounds(leftColX, y, btnW3, 19).build();
         recBtn.active = inWorld;
         this.addRenderableWidget(recBtn);
 
@@ -97,7 +99,7 @@ public class TinyMacGzScreen extends Screen {
                     this.onClose();
                     mgr.togglePlayback();
                 }
-        ).bounds(leftColX + btnW3 + 3, y, btnW3, 20).build();
+        ).bounds(leftColX + btnW3 + 3, y, btnW3, 19).build();
         playBtn.active = inWorld;
         this.addRenderableWidget(playBtn);
 
@@ -106,14 +108,15 @@ public class TinyMacGzScreen extends Screen {
                 b -> {
                     applyTextFieldsToConfig();
                     mgr.emergencyStop(true);
+                    BlackjackManager.getInstance().stopSession(this.minecraft, "✦ BJ Mode dihentikan.", 0xFFFFCC44);
                     setFeedback("Dihentikan.", "", 0xFFFFCC44);
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX + (btnW3 + 3) * 2, y, btnW3, 20).build();
+        ).bounds(leftColX + (btnW3 + 3) * 2, y, btnW3, 19).build();
         stopBtn.active = inWorld;
         this.addRenderableWidget(stopBtn);
 
-        y += 26;
+        y += 23;
 
         // Mode Infinity / Custom Count
         this.addRenderableWidget(Button.builder(
@@ -124,18 +127,18 @@ public class TinyMacGzScreen extends Screen {
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX, y, leftColW - 62, 20).build());
+        ).bounds(leftColX, y, leftColW - 62, 19).build());
 
-        this.loopCountBox = new EditBox(this.font, leftColX + leftColW - 58, y + 1, 58, 18, Component.literal("Loops"));
+        this.loopCountBox = new EditBox(this.font, leftColX + leftColW - 58, y + 1, 58, 17, Component.literal("Loops"));
         this.loopCountBox.setValue(String.valueOf(cfg.loopCount));
         this.loopCountBox.setMaxLength(7);
         this.loopCountBox.setEditable(!cfg.infiniteLoop);
         this.addRenderableWidget(this.loopCountBox);
 
-        y += 25;
+        y += 22;
 
         // Loop Delay (ms) & Speed
-        this.loopDelayBox = new EditBox(this.font, leftColX + 36, y + 1, 68, 18, Component.literal("Delay ms"));
+        this.loopDelayBox = new EditBox(this.font, leftColX + 36, y + 1, 68, 17, Component.literal("Delay ms"));
         this.loopDelayBox.setMaxLength(9);
         this.loopDelayBox.setValue(String.valueOf(cfg.loopDelayMs));
         this.addRenderableWidget(this.loopDelayBox);
@@ -151,9 +154,9 @@ public class TinyMacGzScreen extends Screen {
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX + 126, y, leftColW - 126, 20).build());
+        ).bounds(leftColX + 126, y, leftColW - 126, 19).build());
 
-        y += 25;
+        y += 22;
 
         // Natural Timing Toggle
         this.addRenderableWidget(Button.builder(
@@ -164,22 +167,22 @@ public class TinyMacGzScreen extends Screen {
                     ModConfig.save();
                     this.rebuildWidgets();
                 }
-        ).bounds(leftColX, y, leftColW, 20).build());
+        ).bounds(leftColX, y, leftColW, 19).build());
 
-        y += 25;
+        y += 22;
 
         // Timing Jitter (ms) & Pixel Jitter (px)
-        this.jitterMsBox = new EditBox(this.font, leftColX + 58, y + 1, 42, 18, Component.literal("Jitter ms"));
+        this.jitterMsBox = new EditBox(this.font, leftColX + 58, y + 1, 42, 17, Component.literal("Jitter ms"));
         this.jitterMsBox.setValue(String.valueOf(cfg.timingJitterMs));
         this.jitterMsBox.setMaxLength(4);
         this.addRenderableWidget(this.jitterMsBox);
 
-        this.pixelJitterBox = new EditBox(this.font, leftColX + leftColW - 36, y + 1, 36, 18, Component.literal("Px"));
+        this.pixelJitterBox = new EditBox(this.font, leftColX + leftColW - 36, y + 1, 36, 17, Component.literal("Px"));
         this.pixelJitterBox.setValue(String.valueOf(cfg.pixelJitterPx));
         this.pixelJitterBox.setMaxLength(2);
         this.addRenderableWidget(this.pixelJitterBox);
 
-        y += 26;
+        y += 23;
 
         // Baris Kotak Centang Sebaris ala Litematica: Move | Keys | HUD
         this.checkRowY = y;
@@ -218,9 +221,9 @@ public class TinyMacGzScreen extends Screen {
                 }
         ).bounds(this.hudBoxX, y, 16, 16).build());
 
-        y += 22;
+        y += 20;
 
-        // Tombol AutoLogin (tulisan polos "AutoLogin", indikator titik hijau/merah digambar di dalam GUI)
+        // Tombol AutoLogin (indikator titik hijau/merah digambar di dalam GUI)
         this.autoLoginButton = Button.builder(
                 Component.literal("AutoLogin"),
                 b -> {
@@ -229,10 +232,10 @@ public class TinyMacGzScreen extends Screen {
                         this.minecraft.setScreen(new AutoLoginScreen(this));
                     }
                 }
-        ).bounds(leftColX, y, leftColW, 20).build();
+        ).bounds(leftColX, y, leftColW, 19).build();
         this.addRenderableWidget(this.autoLoginButton);
 
-        y += 23;
+        y += 21;
 
         // Tombol Preset Macro di bawah AutoLogin
         this.presetMacroButton = Button.builder(
@@ -243,8 +246,22 @@ public class TinyMacGzScreen extends Screen {
                         this.minecraft.setScreen(new PresetMacroScreen(this));
                     }
                 }
-        ).bounds(leftColX, y, leftColW, 20).build();
+        ).bounds(leftColX, y, leftColW, 19).build();
         this.addRenderableWidget(this.presetMacroButton);
+
+        y += 21;
+
+        // Tombol BJ Mode tepat di bawah Preset Macro
+        this.bjModeButton = Button.builder(
+                Component.literal("BJ Mode"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(new BlackjackConfigScreen(this));
+                    }
+                }
+        ).bounds(leftColX, y, leftColW, 19).build();
+        this.addRenderableWidget(this.bjModeButton);
 
         // ================= KOLOM KANAN: MACRO FILE BROWSER =================
         int ry = panelTop + 26;
@@ -444,11 +461,11 @@ public class TinyMacGzScreen extends Screen {
         int leftColX = panelLeft + 10;
         int leftColW = (panelWidth / 2) - 16;
 
-        // Label teks untuk input angka
-        graphics.text(this.font, Component.literal("Delay:"), leftColX, panelTop + 82, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("ms"), leftColX + 108, panelTop + 82, 0xFFBBBBBB);
-        graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 132, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 132, 0xFFDDDDDD);
+        // Label teks untuk input angka (selaras dengan y=69 dan y=113)
+        graphics.text(this.font, Component.literal("Delay:"), leftColX, panelTop + 74, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("ms"), leftColX + 108, panelTop + 74, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 118, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 118, 0xFFDDDDDD);
 
         // Label di samping kotak centang sebaris (Move | Keys | HUD)
         graphics.text(this.font, Component.literal("Move"), moveBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
@@ -459,7 +476,7 @@ public class TinyMacGzScreen extends Screen {
         if (autoLoginButton != null) {
             int dotColor = ModConfig.get().autoLoginEnabled ? 0xFF44FF66 : 0xFFFF4444;
             int dotX = autoLoginButton.getX() + autoLoginButton.getWidth() - 14;
-            int dotY = autoLoginButton.getY() + 7;
+            int dotY = autoLoginButton.getY() + 6;
             graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
             graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
         }
@@ -468,14 +485,23 @@ public class TinyMacGzScreen extends Screen {
         if (presetMacroButton != null) {
             int dotColor = ModConfig.get().hasAnyPresetEnabled() ? 0xFF44FF66 : 0xFFFF4444;
             int dotX = presetMacroButton.getX() + presetMacroButton.getWidth() - 14;
-            int dotY = presetMacroButton.getY() + 7;
+            int dotY = presetMacroButton.getY() + 6;
             graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
             graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
         }
 
-        // Info makro aktif & notifikasi (folder hanya tampil saat user menyimpan makro baru)
+        // Indikator status kecil (hijau = aktif, merah = idle) di dalam tombol BJ Mode
+        if (bjModeButton != null) {
+            int dotColor = BlackjackManager.getInstance().isSessionActive() ? 0xFF44FF66 : 0xFFFF4444;
+            int dotX = bjModeButton.getX() + bjModeButton.getWidth() - 14;
+            int dotY = bjModeButton.getY() + 6;
+            graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
+            graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
+        }
+
+        // Info makro aktif & notifikasi (selalu aman di bawah tombol BJ Mode)
         MacroData active = MacroManager.getInstance().getCurrentMacro();
-        int infoY = panelTop + panelHeight - 44;
+        int infoY = Math.max(panelTop + 224, panelTop + panelHeight - 44);
         graphics.text(this.font, Component.literal("Active: " + active.name + " (" + active.clickCount + " clicks)"), leftColX, infoY, 0xFF99EEFF);
 
         if (!feedbackText.isEmpty()) {

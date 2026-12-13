@@ -2,6 +2,7 @@ package com.tinymacgz;
 
 import com.mojang.blaze3d.platform.InputConstants;
 import com.tinymacgz.auth.AutoLoginManager;
+import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.StatusHudOverlay;
 import com.tinymacgz.gui.TinyMacGzScreen;
@@ -74,14 +75,16 @@ public class TinyMacGzClient implements ClientModInitializer {
             if (client.player == null || client.level == null) {
                 MacroManager.getInstance().onClientDisconnected();
                 PresetMacroManager.getInstance().onDisconnected(client);
+                BlackjackManager.getInstance().onDisconnected();
                 return;
             }
 
             // Cek apakah ada makro tertunda yang perlu dilanjutkan otomatis setelah masuk world
             MacroManager.getInstance().tickAutoResume(client);
 
-            // Jalankan semua Preset Macro yang aktif secara bersamaan
+            // Jalankan semua Preset Macro & BJ Mode yang aktif
             PresetMacroManager.getInstance().tick(client);
+            BlackjackManager.getInstance().tick(client);
 
             while (OPEN_GUI_KEY.consumeClick()) {
                 if (client.screen == null) {

@@ -1,5 +1,6 @@
 package com.tinymacgz.gui;
 
+import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.macro.MacroData;
 import com.tinymacgz.macro.MacroManager;
@@ -21,16 +22,21 @@ public class StatusHudOverlay {
         MacroManager mgr = MacroManager.getInstance();
         PresetMacroManager presetMgr = PresetMacroManager.getInstance();
         AutoFarmManager farmMgr = AutoFarmManager.getInstance();
+        BlackjackManager bjMgr = BlackjackManager.getInstance();
 
         boolean showMacroBar = cfg.showHud && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume());
         boolean showPresetBar = cfg.presetShowHud && presetMgr.hasActivePresets();
         String setupBanner = farmMgr.getSetupHudBanner();
         String farmToast = farmMgr.getActiveHudToast();
+        String bjBanner = bjMgr.getHudBanner();
+        String bjToast = bjMgr.getActiveHudToast();
 
         boolean showSetupBanner = !setupBanner.isEmpty();
         boolean showFarmToast = !farmToast.isEmpty();
+        boolean showBjBanner = !bjBanner.isEmpty();
+        boolean showBjToast = !bjToast.isEmpty();
 
-        if (!showMacroBar && !showPresetBar && !showSetupBanner && !showFarmToast) {
+        if (!showMacroBar && !showPresetBar && !showSetupBanner && !showFarmToast && !showBjBanner && !showBjToast) {
             return;
         }
 
@@ -81,6 +87,16 @@ public class StatusHudOverlay {
 
         if (showFarmToast) {
             drawHudPill(graphics, mc, x, y, padX, padY, farmToast, farmMgr.getActiveHudToastAccent(), 0xFFFFFFFF);
+            y += 22;
+        }
+
+        if (showBjBanner) {
+            drawHudPill(graphics, mc, x, y, padX, padY, bjBanner, 0xFFFFCC44, 0xFFFFF4CC);
+            y += 22;
+        }
+
+        if (showBjToast) {
+            drawHudPill(graphics, mc, x, y, padX, padY, bjToast, bjMgr.getActiveHudToastAccent(), 0xFFFFFFFF);
         }
     }
 

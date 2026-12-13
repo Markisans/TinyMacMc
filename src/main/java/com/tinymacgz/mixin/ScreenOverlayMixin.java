@@ -1,5 +1,6 @@
 package com.tinymacgz.mixin;
 
+import com.tinymacgz.gui.BlackjackOverlay;
 import com.tinymacgz.gui.StatusHudOverlay;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.AutoTradeManager;
@@ -19,5 +20,6 @@ public class ScreenOverlayMixin {
         MacroManager.getInstance().updatePlayback();
         AutoTradeManager.getInstance().update(Minecraft.getInstance());
         StatusHudOverlay.render(graphics);
+        BlackjackOverlay.render(graphics, mouseX, mouseY);
     }
 }

@@ -1,5 +1,6 @@
 package com.tinymacgz.mixin;
 
+import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.AutoFarmManager;
 import net.minecraft.client.Minecraft;
@@ -16,7 +17,7 @@ public class MinecraftFocusMixin {
         Minecraft mc = (Minecraft) (Object) this;
         // Tahan auto-pause saat jendela tidak aktif/di-minimize ketika Macro Recorder ATAU Auto Farm sedang berjalan
         if (!mc.isWindowActive()
-                && (MacroManager.getInstance().isPlaying() || AutoFarmManager.getInstance().isRunning())) {
+                && (MacroManager.getInstance().isPlaying() || AutoFarmManager.getInstance().isRunning() || BlackjackManager.getInstance().isSessionActive())) {
             ci.cancel();
         }
     }

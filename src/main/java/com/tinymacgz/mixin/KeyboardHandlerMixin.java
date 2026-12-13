@@ -7,7 +7,9 @@ import com.tinymacgz.gui.PresetMacroScreen;
 import com.tinymacgz.gui.AutoTradeConfigScreen;
 import com.tinymacgz.gui.AddTradePickerScreen;
 import com.tinymacgz.gui.AutoFarmConfigScreen;
+import com.tinymacgz.gui.BlackjackConfigScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
+import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.PresetMacroManager;
 import net.minecraft.client.KeyboardHandler;
@@ -42,7 +44,8 @@ public class KeyboardHandlerMixin {
                 || mc.screen instanceof PresetMacroScreen
                 || mc.screen instanceof AutoTradeConfigScreen
                 || mc.screen instanceof AddTradePickerScreen
-                || mc.screen instanceof AutoFarmConfigScreen;
+                || mc.screen instanceof AutoFarmConfigScreen
+                || mc.screen instanceof BlackjackConfigScreen;
 
         if (!mgr.isReplayingInput() && mc.player != null && !inOwnScreen) {
             // Cek keybind kombinasi Preset Macro saat di dalam game (tanpa layar terbuka)
@@ -54,8 +57,16 @@ public class KeyboardHandlerMixin {
             }
 
             if (TinyMacGzClient.STOP_KEY != null && TinyMacGzClient.STOP_KEY.matches(keyEvent)) {
+                boolean stoppedAny = false;
                 if (action == GLFW.GLFW_PRESS && (mgr.isRecording() || mgr.isPlaying() || mgr.hasPendingAutoResume())) {
                     mgr.emergencyStop(true);
+                    stoppedAny = true;
+                }
+                if (action == GLFW.GLFW_PRESS && BlackjackManager.getInstance().isWaitingGuiOpen()) {
+                    BlackjackManager.getInstance().stopSession(mc, "✦ BJ Mode dibatalkan (F8).", 0xFFFFCC44);
+                    stoppedAny = true;
+                }
+                if (stoppedAny) {
                     ci.cancel();
                 }
                 return;

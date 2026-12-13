@@ -1,7 +1,10 @@
 package com.tinymacgz.mixin;
 
+import com.mojang.blaze3d.platform.Window;
+import com.tinymacgz.gui.BlackjackOverlay;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.preset.AutoFarmManager;
+import net.minecraft.client.Minecraft;
 import net.minecraft.client.MouseHandler;
 import net.minecraft.client.input.MouseButtonInfo;
 import org.lwjgl.glfw.GLFW;
@@ -23,10 +26,21 @@ public class MouseHandlerMixin {
         if (AutoFarmManager.getInstance().isInjectingClick()) {
             return;
         }
-        if (action == GLFW.GLFW_PRESS
-                && AutoFarmManager.getInstance().handleGoldIngotSetupClick(window, buttonInfo.button(), buttonInfo.modifiers())) {
-            ci.cancel();
-            return;
+        if (action == GLFW.GLFW_PRESS) {
+            Minecraft mc = Minecraft.getInstance();
+            if (mc != null && mc.screen != null && mc.getWindow() != null) {
+                Window win = mc.getWindow();
+                double guiX = mc.mouseHandler.xpos() * win.getGuiScaledWidth() / Math.max(1.0, win.getScreenWidth());
+                double guiY = mc.mouseHandler.ypos() * win.getGuiScaledHeight() / Math.max(1.0, win.getScreenHeight());
+                if (BlackjackOverlay.handleMouseClick(mc, guiX, guiY, buttonInfo.button())) {
+                    ci.cancel();
+                    return;
+                }
+            }
+            if (AutoFarmManager.getInstance().handleGoldIngotSetupClick(window, buttonInfo.button(), buttonInfo.modifiers())) {
+                ci.cancel();
+                return;
+            }
         }
         MacroManager.getInstance().onRecordMouseButton(buttonInfo.button(), action, buttonInfo.modifiers());
     }

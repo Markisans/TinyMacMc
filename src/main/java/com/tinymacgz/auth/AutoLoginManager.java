@@ -8,6 +8,7 @@ import com.tinymacgz.gui.PresetMacroScreen;
 import com.tinymacgz.gui.AutoTradeConfigScreen;
 import com.tinymacgz.gui.AddTradePickerScreen;
 import com.tinymacgz.gui.AutoFarmConfigScreen;
+import com.tinymacgz.gui.BlackjackConfigScreen;
 import com.tinymacgz.gui.TinyMacGzScreen;
 import com.tinymacgz.mixin.KeyboardHandlerInvoker;
 import com.tinymacgz.mixin.MouseHandlerInvoker;
@@ -82,7 +83,8 @@ public class AutoLoginManager {
                 || screen instanceof PresetMacroScreen
                 || screen instanceof AutoTradeConfigScreen
                 || screen instanceof AddTradePickerScreen
-                || screen instanceof AutoFarmConfigScreen) {
+                || screen instanceof AutoFarmConfigScreen
+                || screen instanceof BlackjackConfigScreen) {
             cleanupActiveInputs(mc);
             reset();
             if (screen == null) {

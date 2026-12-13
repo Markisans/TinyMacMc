@@ -134,6 +134,25 @@ public class ModConfig {
     public int presetAutoFarmKey = -1;
     public int presetAutoFarmMods = 0;
 
+    // ==================== BJ MODE (SINGLE-DECK EV SOLVER & RISK MANAGEMENT) ====================
+    // Mode taruhan: "FLAT", "MARTINGALE", "PAROLI"
+    public String bjBetMode = "FLAT";
+    public long bjBaseBet = 100L;
+    public long bjMaxBet = 10000L;
+    public long bjStopWin = 0L;
+    public long bjStopLoss = 0L;
+    public long bjMinBalance = 0L;
+    public int bjMaxRounds = 0;
+    public int bjClickDelayMinMs = 350;
+    public int bjClickDelayMaxMs = 800;
+    public int bjRoundDelayMinMs = 800;
+    public int bjRoundDelayMaxMs = 1400;
+    // Aturan dealer Soft 17: "AUTO", "S17", "H17"
+    public String bjDealerRule = "AUTO";
+    // Aturan dealer peek Natural BJ: "AUTO", "PEEK", "NO_PEEK"
+    public String bjDealerPeekRule = "AUTO";
+    public boolean bjShowOverlayWhenManual = true;
+
     public static ModConfig get() {
         return INSTANCE;
     }
@@ -293,6 +312,34 @@ public class ModConfig {
         if (presetAutoFarmFlySpeed < 2.0 || presetAutoFarmFlySpeed > 45.0) presetAutoFarmFlySpeed = 21.6;
         if (presetAutoFarmFlyStopMargin < 0.10 || presetAutoFarmFlyStopMargin > 9.0) presetAutoFarmFlyStopMargin = 0.85;
         if (presetAutoFarmKey == 0) presetAutoFarmKey = -1;
+
+        if (!"FLAT".equals(bjBetMode)
+                && !"MARTINGALE".equals(bjBetMode)
+                && !"PAROLI".equals(bjBetMode)) {
+            bjBetMode = "FLAT";
+        }
+        if (bjBaseBet < 100L) bjBaseBet = 100L;
+        if (bjBaseBet > 1_000_000L) bjBaseBet = 1_000_000L;
+        if (bjMaxBet < bjBaseBet) bjMaxBet = bjBaseBet;
+        if (bjMaxBet > 1_000_000L) bjMaxBet = 1_000_000L;
+        if (bjStopWin < 0L) bjStopWin = 0L;
+        if (bjStopLoss < 0L) bjStopLoss = 0L;
+        if (bjMinBalance < 0L) bjMinBalance = 0L;
+        if (bjMaxRounds < 0) bjMaxRounds = 0;
+        if (bjClickDelayMinMs < 150) bjClickDelayMinMs = 150;
+        if (bjClickDelayMinMs > 4000) bjClickDelayMinMs = 4000;
+        if (bjClickDelayMaxMs < bjClickDelayMinMs) bjClickDelayMaxMs = bjClickDelayMinMs;
+        if (bjClickDelayMaxMs > 5000) bjClickDelayMaxMs = 5000;
+        if (bjRoundDelayMinMs < 250) bjRoundDelayMinMs = 250;
+        if (bjRoundDelayMinMs > 6000) bjRoundDelayMinMs = 6000;
+        if (bjRoundDelayMaxMs < bjRoundDelayMinMs) bjRoundDelayMaxMs = bjRoundDelayMinMs;
+        if (bjRoundDelayMaxMs > 8000) bjRoundDelayMaxMs = 8000;
+        if (!"AUTO".equals(bjDealerRule) && !"S17".equals(bjDealerRule) && !"H17".equals(bjDealerRule)) {
+            bjDealerRule = "AUTO";
+        }
+        if (!"AUTO".equals(bjDealerPeekRule) && !"PEEK".equals(bjDealerPeekRule) && !"NO_PEEK".equals(bjDealerPeekRule)) {
+            bjDealerPeekRule = "AUTO";
+        }
     }
 
 
