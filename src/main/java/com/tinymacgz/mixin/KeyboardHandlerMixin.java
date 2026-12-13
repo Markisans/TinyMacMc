@@ -29,10 +29,18 @@ public class KeyboardHandlerMixin {
         MacroManager mgr = MacroManager.getInstance();
         Minecraft mc = Minecraft.getInstance();
 
-        // Tangkap kombinasi tombol saat user sedang mengatur keybind di menu Preset Macro
+        // Tangkap kombinasi tombol saat user sedang mengatur keybind di menu Preset Macro atau Auto Farm
         if (mc.screen instanceof PresetMacroScreen presetScreen && presetScreen.isListeningForKeybind()) {
             if (action == GLFW.GLFW_PRESS) {
                 presetScreen.handleCapturedKey(keyEvent);
+            }
+            ci.cancel();
+            return;
+        }
+        // CHANGED: Support keybind capture directly inside the standalone AutoFarmConfigScreen
+        if (mc.screen instanceof AutoFarmConfigScreen farmScreen && farmScreen.isListeningForKeybind()) {
+            if (action == GLFW.GLFW_PRESS) {
+                farmScreen.handleCapturedKey(keyEvent);
             }
             ci.cancel();
             return;

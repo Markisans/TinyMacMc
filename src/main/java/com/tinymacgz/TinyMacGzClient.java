@@ -71,8 +71,9 @@ public class TinyMacGzClient implements ClientModInitializer {
         );
 
         // Dengarkan pesan chat & actionbar server untuk radar ClearLag otomatis (mode Full Money)
+        // CHANGED: Forward overlay flag so chat shop earnings never double-count with actionbar/title banners
         ClientReceiveMessageEvents.GAME.register((message, overlay) -> {
-            AutoFarmManager.getInstance().onServerGameMessage(message);
+            AutoFarmManager.getInstance().onServerGameMessage(message, overlay);
         });
 
         ClientTickEvents.END_CLIENT_TICK.register(client -> {

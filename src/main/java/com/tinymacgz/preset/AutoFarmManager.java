@@ -46,8 +46,11 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalTime;
 import java.time.format.DateTimeFormatter;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -257,6 +260,10 @@ public class AutoFarmManager {
         MID_STRIP_RECOVER,
         END_EDGE_CLICK,
         VACUUM_LOOT,
+        // CHANGED: Explicit multi-floor transition states (global for all farm cycle modes)
+        FLOOR_TRANSIT_TO_SHAFT,
+        FLOOR_TRANSIT_VERTICAL,
+        FLOOR_TRANSIT_ENTER_FARM,
         WAIT_SELL_SETTLE,
         FINAL_SELL_COMPLETE,
         CALIBRATING_MOTION,
@@ -418,6 +425,22 @@ public class AutoFarmManager {
     private static final Pattern CLEARLAG_CLEARED_PATTERN = Pattern.compile(
             "(?i)(?:clear\\s*lag|clearlag|clag|rlag|ground\\s*items?|entit(?:y|ies)|item\\s*di\\s*lantai).{0,35}?(?:removed\\s+\\d+|cleared\\s+\\d+|berhasil\\s+dihapus|telah\\s+dihapus|dibersihkan)"
     );
+    // CHANGED: Regex patterns for live Auto Farm shop earnings tracking
+    private static final Pattern SHOP_SELL_FULL_PATTERN = Pattern.compile(
+            "(?i)(?:sold|terjual|menjual)\\s+([0-9,]+)\\s+(?:items?|buah|pcs|blok)?\\s*(?:for|seharga|senilai|untuk)?\\s*\\$?\\s*([0-9,]+(?:\\.[0-9]+)?)"
+    );
+    private static final Pattern SHOP_SELL_MONEY_PATTERN = Pattern.compile(
+            "(?i)(?:sold|terjual|menjual).{0,45}?\\$\\s*([0-9,]+(?:\\.[0-9]+)?)"
+    );
+
+    // CHANGED: Persistent + live session Auto Farm statistics tracker
+    private final AutoFarmStats farmStats = AutoFarmStats.load();
+    private long lastStatsTickMs = 0L;
+    private int taskStartMatureCount = 0;
+    private int taskStartEmptyCount = 0;
+    private int vacuumLastTotalItems = -1;
+    private long lastShopChatSaleMs = 0L;
+    private double lastShopChatSaleAmount = -1.0;
 
     private int fullMoneyPickaxeSlot = -1;
     private int fullMoneyHoeSlot = -1;
@@ -440,6 +463,28 @@ public class AutoFarmManager {
     private long lastVacuumRowScanMs = 0L;
     private boolean harvest1x1Sprinting = false;
     private final BlockPos.MutableBlockPos rowAssistMutPos = new BlockPos.MutableBlockPos();
+
+    // CHANGED: Dynamic Multi-Floor Auto-Detect & BFS Vertical Navigation state
+    private static final int MULTI_FLOOR_SCAN_RANGE_Y = 64;
+    private static final int MULTI_FLOOR_SHAFT_MARGIN = 6;
+    private final Set<Integer> visitedFloorYs = new HashSet<>();
+    private int completedFloorsCount = 0;
+    private int totalMultiFloorHarvestTasks = 0;
+    private int totalMultiFloorPlantTasks = 0;
+    private int multiFloorVerticalDir = 1; // +1 = UP first, automatically flips to -1 = DOWN
+    private int targetFloorBlockY = Integer.MIN_VALUE;
+    private double floorTargetFlyY = 0.0;
+    private int floorShaftX = 0;
+    private int floorShaftZ = 0;
+    private final List<AutoFarmLogic.FloorWaypoint> floorWaypoints = new ArrayList<>();
+    private final List<AutoFarmLogic.FloorWaypoint> floorExitWaypoints = new ArrayList<>();
+    private int floorWaypointIdx = 0;
+    private long floorTransitStartMs = 0L;
+    private long floorLastProgressMs = 0L;
+    private double floorBestProgressMetric = Double.POSITIVE_INFINITY;
+    private int floorFlyToggleTick = 0;
+    private final BlockPos.MutableBlockPos floorScanMutPos = new BlockPos.MutableBlockPos();
+    private final BlockPos.MutableBlockPos floorScanMutPos2 = new BlockPos.MutableBlockPos();
     private final Map<Integer, Long> vacuumIgnoredEntities = new HashMap<>();
     private int sectorSeedNeeded = 0;
     private int sectorHarvestedStrips = 0;
@@ -531,6 +576,31 @@ public class AutoFarmManager {
 
     public static AutoFarmManager getInstance() {
         return INSTANCE;
+    }
+
+    // CHANGED: Expose AutoFarmStats & live floor/crop status for the Statistik tab
+    public AutoFarmStats getStats() {
+        return farmStats;
+    }
+
+    public CropKind getActiveCrop() {
+        return activeCrop;
+    }
+
+    public int getLockedFloorBlockY() {
+        return lockedFloorBlockY;
+    }
+
+    public int getCompletedFloorsCount() {
+        return completedFloorsCount;
+    }
+
+    public void resetSessionStats() {
+        farmStats.resetSession();
+    }
+
+    public void resetLifetimeStats() {
+        farmStats.resetLifetime();
     }
 
     public boolean isRunning() {
@@ -675,6 +745,17 @@ public class AutoFarmManager {
             }
             return (clearLagPanicMode ? "Farm:PanicSedot" : "Farm:Sedot") + clTag;
         }
+        // CHANGED: HUD indicators for dynamic multi-floor transitions
+        if (state == FarmState.FLOOR_TRANSIT_TO_SHAFT) {
+            return "Farm:Jalur Y=" + targetFloorBlockY;
+        }
+        if (state == FarmState.FLOOR_TRANSIT_VERTICAL) {
+            String dirLbl = (targetFloorBlockY > lockedFloorBlockY) ? "Naik" : "Turun";
+            return "Farm:" + dirLbl + " Y=" + targetFloorBlockY;
+        }
+        if (state == FarmState.FLOOR_TRANSIT_ENTER_FARM) {
+            return "Farm:Masuk Y=" + targetFloorBlockY;
+        }
         if (state != FarmState.IDLE) {
             String p = (state == FarmState.MID_STRIP_RECOVER)
                     ? "Tambal"
@@ -687,7 +768,9 @@ public class AutoFarmManager {
                 String ax = sweepAlongX ? "Z" : "X";
                 axisInfo = String.format(" %s=%.1f", ax, getActiveStripShift());
             }
-            return "Farm:" + p + " #" + taskNum + axisInfo + clTag;
+            // CHANGED: Display active floor counter badge (L1/L2/...) when Auto Multi-Floor is ON
+            String flTag = cfg.presetAutoFarmMultiFloor ? (" L" + (completedFloorsCount + 1)) : "";
+            return "Farm:" + p + flTag + " #" + taskNum + axisInfo + clTag;
         }
         String mode = switch (cfg.presetAutoFarmCycleMode) {
             case "PLANT" -> "Tanam";
@@ -1061,6 +1144,11 @@ public class AutoFarmManager {
         lastSmartSellRowScanMs = 0L;
         lastVacuumRowScanMs = 0L;
         harvest1x1Sprinting = false;
+        // CHANGED: Flush & save lifetime statistics on disconnect/stop
+        lastStatsTickMs = 0L;
+        vacuumLastTotalItems = -1;
+        farmStats.save();
+        resetMultiFloorSessionState();
         vacuumIgnoredEntities.clear();
         bellRingsRemaining = 0;
     }
@@ -1137,6 +1225,11 @@ public class AutoFarmManager {
         lastSmartSellRowScanMs = 0L;
         lastVacuumRowScanMs = 0L;
         harvest1x1Sprinting = false;
+        // CHANGED: Flush & save lifetime statistics on disconnect/stop
+        lastStatsTickMs = 0L;
+        vacuumLastTotalItems = -1;
+        farmStats.save();
+        resetMultiFloorSessionState();
         vacuumIgnoredEntities.clear();
 
         ModConfig cfg = ModConfig.get();
@@ -1229,12 +1322,16 @@ public class AutoFarmManager {
             if (state != FarmState.IDLE || keysControlled) {
                 releaseKeys(mc, true);
                 state = FarmState.IDLE;
+                lastStatsTickMs = 0L;
+                farmStats.save();
             }
             return;
         }
 
         // D. Jeda aman saat buka GUI atau Auto Eat: simpan titik sweep terakhir agar tidak meluncur melewati tanaman!
         if (mc.screen != null || pausedByEating) {
+            // CHANGED: Pause active stats timer while eating or viewing a GUI screen
+            this.lastStatsTickMs = 0L;
             if (!wasPaused) {
                 wasPaused = true;
                 if (state == FarmState.SWEEP_STRIP
@@ -1288,6 +1385,15 @@ public class AutoFarmManager {
             return;
         }
 
+        // CHANGED: Track live active farming duration (excludes idle, calibration, and eating pauses)
+        if (this.lastStatsTickMs > 0L) {
+            long dtStats = now - this.lastStatsTickMs;
+            if (dtStats > 0L && dtStats <= 2000L) {
+                farmStats.addActiveElapsedMs(dtStats);
+            }
+        }
+        this.lastStatsTickMs = now;
+
         // Poll ClearLag scoreboard tiap 500ms & cek Panic Vacuum saat mode Full Money aktif
         if (isFullMoneyMode(cfg)) {
             pollClearLagScoreboard(mc, now);
@@ -1310,8 +1416,8 @@ public class AutoFarmManager {
             }
         }
 
-        // Failsafe keluar area kalibrasi jauh (misal kena teleport server)
-        double marginOut = 4.5;
+        // CHANGED: Allow extra perimeter margin during multi-floor shaft transit so edge/walkway shafts never false-stop
+        double marginOut = isInFloorTransitionState() ? (MULTI_FLOOR_SHAFT_MARGIN + 4.5) : 4.5;
         if (mc.player.getX() < cfg.getAutoFarmMinX() - marginOut
                 || mc.player.getX() > cfg.getAutoFarmMaxX() + 1.0 + marginOut
                 || mc.player.getZ() < cfg.getAutoFarmMinZ() - marginOut
@@ -1329,6 +1435,10 @@ public class AutoFarmManager {
             case MID_STRIP_RECOVER -> tickMidStripRecover(mc, cfg, now);
             case END_EDGE_CLICK -> tickEdgeClick(mc, cfg, now, false);
             case VACUUM_LOOT -> tickVacuumLoot(mc, cfg, now);
+            // CHANGED: Multi-floor transition states
+            case FLOOR_TRANSIT_TO_SHAFT -> tickFloorTransitHorizontal(mc, cfg, now, false);
+            case FLOOR_TRANSIT_VERTICAL -> tickFloorTransitVertical(mc, cfg, now);
+            case FLOOR_TRANSIT_ENTER_FARM -> tickFloorTransitHorizontal(mc, cfg, now, true);
             case WAIT_SELL_SETTLE -> tickWaitSellSettle(mc, cfg, now);
             case FINAL_SELL_COMPLETE -> finishWithLayerAuditSummary(mc, cfg, now);
             default -> {
@@ -1428,9 +1538,17 @@ public class AutoFarmManager {
         this.vacuumLastProgressMs = 0L;
         this.vacuumLastPickupMs = 0L;
         this.vacuumLastEntityCount = -1;
+        this.vacuumLastTotalItems = -1;
         this.lastSmartSellRowScanMs = 0L;
         this.lastVacuumRowScanMs = 0L;
         this.harvest1x1Sprinting = false;
+        // CHANGED: Initialize fresh multi-floor tracking & session statistics at brand-new session start
+        farmStats.resetSession();
+        this.lastStatsTickMs = now;
+        this.taskStartMatureCount = 0;
+        this.taskStartEmptyCount = 0;
+        this.vacuumLastTotalItems = -1;
+        resetMultiFloorSessionState();
         this.vacuumIgnoredEntities.clear();
         if (fullMoney) {
             pollClearLagScoreboard(mc, now);
@@ -1874,6 +1992,25 @@ public class AutoFarmManager {
         return best;
     }
 
+    // CHANGED: Strict sequential edge-first task selector (Row 1 -> Row 2 -> ...) delegating to pure AutoFarmLogic
+    private WorkTask pickEdgeFirstTask(List<WorkTask> tasks, boolean preferHighToLow, double curSweep, double curShift) {
+        int n = tasks.size();
+        if (n == 1) {
+            return tasks.get(0);
+        }
+        int[] lows = new int[n];
+        int[] highs = new int[n];
+        double[] dists = new double[n];
+        for (int i = 0; i < n; i++) {
+            WorkTask t = tasks.get(i);
+            lows[i] = t.rowLowBlk();
+            highs[i] = t.rowHighBlk();
+            dists[i] = t.nearestEndpointDist(curSweep, curShift);
+        }
+        int idx = AutoFarmLogic.pickEdgeFirstTaskIndex(lows, highs, dists, preferHighToLow);
+        return tasks.get(Math.max(0, idx));
+    }
+
     private WorkTask pickOutermostPlantTask(List<WorkTask> tasks, boolean preferHighToLow) {
         WorkTask best = tasks.get(0);
         for (int i = 1; i < tasks.size(); i++) {
@@ -1946,6 +2083,10 @@ public class AutoFarmManager {
             forcedNextTask = null;
         } else if (plantOnly) {
             if (allPTasks.isEmpty()) {
+                // CHANGED: If Auto Multi-Floor is ON and starting floor is already planted, jump to next workable floor!
+                if (isInitialStart && cfg.presetAutoFarmMultiFloor && tryStartMultiFloorTransition(mc, cfg, now, true)) {
+                    return;
+                }
                 if (isInitialStart) {
                     stop(mc, "§a✔ Seluruh lantai ini sudah tertanam penuh!", true);
                 } else {
@@ -1957,9 +2098,14 @@ public class AutoFarmManager {
                 stop(mc, "§e✦ Auto Farm berhenti: Bibit " + activeCrop.displayName + " habis!", true);
                 return;
             }
-            chosen = pickNearestTask(allPTasks, curSweep, curShift);
+            // CHANGED: Start strictly from Row 1 edge sequentially (skips already-planted rows)
+            chosen = pickEdgeFirstTask(allPTasks, preferHighToLow, curSweep, curShift);
         } else if (harvestOnly) {
             if (hTasks.isEmpty()) {
+                // CHANGED: If Auto Multi-Floor is ON and starting floor has no mature crops, jump to next workable floor!
+                if (isInitialStart && cfg.presetAutoFarmMultiFloor && tryStartMultiFloorTransition(mc, cfg, now, true)) {
+                    return;
+                }
                 if (isInitialStart) {
                     stop(mc, "§e✦ Lantai ini sudah dipanen / masih bibit muda — tidak ada strip siap panen!", true);
                 } else {
@@ -1967,7 +2113,8 @@ public class AutoFarmManager {
                 }
                 return;
             }
-            chosen = pickNearestTask(hTasks, curSweep, curShift);
+            // CHANGED: Start strictly from Row 1 edge sequentially (skips already-harvested/young rows)
+            chosen = pickEdgeFirstTask(hTasks, preferHighToLow, curSweep, curShift);
         } else {
             // Mode FULL_MONEY: Rolling Sector 3 baris (Pickaxe 1x1 -> Hoe 3x3 + Vacuum) + Radar ClearLag Live
             if (fullMoney) {
@@ -2032,6 +2179,10 @@ public class AutoFarmManager {
                                 enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
                                 return;
                             }
+                            // CHANGED: Auto Multi-Floor jump on already-complete starting floor (FULL_MONEY)
+                            if (isInitialStart && cfg.presetAutoFarmMultiFloor && tryStartMultiFloorTransition(mc, cfg, now, true)) {
+                                return;
+                            }
                             if (isInitialStart) {
                                 stop(mc, "§e✦ Lantai ini sudah dipanen & tertanam — tidak ada yang perlu dikerjakan!", true);
                             } else {
@@ -2051,9 +2202,10 @@ public class AutoFarmManager {
                             }
                             return;
                         }
-                        chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                        // CHANGED: Sequential edge-first planting when finishing floor
+                        chosen = pickEdgeFirstTask(allPTasks, preferHighToLow, curSweep, curShift);
                     } else {
-                        // Begitu 1 pita penuh 3 baris selesai dipanen -> langsung balik Tanam 3x3 (Hoe) + Sedot Loot!
+                        // Rolling Plant pita penuh begitu siap, jika belum -> panen urut dari baris paling tepi (Row 1 -> Row 2 -> ...)
                         if (!fullPTasks.isEmpty()) {
                             WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
                             int minSeedNeed = Math.min(64, Math.max(16, outerBand.estimatedBlocks() / 3));
@@ -2066,7 +2218,8 @@ public class AutoFarmManager {
                             }
                         }
                         if (chosen == null) {
-                            chosen = pickNearestTask(hTasks, curSweep, curShift);
+                            // CHANGED: Always pick outermost unharvested row first (Row 1 -> Row 2 -> ...) regardless of player start row
+                            chosen = pickEdgeFirstTask(hTasks, preferHighToLow, curSweep, curShift);
                         }
                     }
                 }
@@ -2074,6 +2227,10 @@ public class AutoFarmManager {
                 // Mode FULL standar: Rolling Planter 5x5 + Nearest Harvest 3x3 (tidak diubah!)
                 if (hTasks.isEmpty()) {
                     if (allPTasks.isEmpty()) {
+                        // CHANGED: Auto Multi-Floor jump on already-complete starting floor (FULL)
+                        if (isInitialStart && cfg.presetAutoFarmMultiFloor && tryStartMultiFloorTransition(mc, cfg, now, true)) {
+                            return;
+                        }
                         if (isInitialStart) {
                             stop(mc, "§e✦ Lantai ini sudah dipanen & tertanam — tidak ada yang perlu dikerjakan!", true);
                         } else {
@@ -2089,7 +2246,8 @@ public class AutoFarmManager {
                         }
                         return;
                     }
-                    chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                    // CHANGED: Sequential edge-first planting when finishing floor
+                    chosen = pickEdgeFirstTask(allPTasks, preferHighToLow, curSweep, curShift);
                 } else {
                     if (!fullPTasks.isEmpty()) {
                         WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
@@ -2099,7 +2257,8 @@ public class AutoFarmManager {
                         }
                     }
                     if (chosen == null) {
-                        chosen = pickNearestTask(hTasks, curSweep, curShift);
+                        // CHANGED: Sequential edge-first harvesting (starts at outermost band, e.g., [0..2] centered on row 2 for 3x3)
+                        chosen = pickEdgeFirstTask(hTasks, preferHighToLow, curSweep, curShift);
                     }
                 }
             }
@@ -2185,6 +2344,11 @@ public class AutoFarmManager {
             return null;
         }
 
+        // CHANGED: In multi-floor towers with mixed crop floors, sell leftover crops from previous floors safely
+        String otherCropCmd = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+        if (otherCropCmd != null) {
+            return otherCropCmd;
+        }
         int cropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
         int usableSlots = Math.max(6, countUsableCropSlots(inv, activeCrop));
         int maxCap = usableSlots * 64;
@@ -2221,9 +2385,15 @@ public class AutoFarmManager {
         double flightShift = task.plannedShift();
         if (task.phase() == Phase.HARVEST) {
             StripMatureScan sc = scanBandMatureExact(mc, task.rowLowBlk(), task.rowHighBlk(), task.plannedShift(), this.lockedFloorBlockY);
+            // CHANGED: Capture exact mature count before harvesting for world-verified block statistics
+            this.taskStartMatureCount = sc.matureCount();
+            this.taskStartEmptyCount = 0;
             flightShift = sc.recommendedFlightShift(task.plannedShift());
         } else {
             StripEmptyScan emp = scanBandEmptyExact(mc, task.rowLowBlk(), task.rowHighBlk(), task.plannedShift(), this.lockedFloorBlockY);
+            // CHANGED: Capture exact empty farmland count before planting for world-verified block statistics
+            this.taskStartEmptyCount = emp.emptyCount();
+            this.taskStartMatureCount = 0;
             flightShift = emp.recommendedFlightShift(task.plannedShift());
         }
         this.activeFlightShift = flightShift;
@@ -3470,6 +3640,12 @@ public class AutoFarmManager {
             if (task.phase() == Phase.HARVEST) {
                 StripMatureScan verify = scanBandMatureExact(
                         mc, task.rowLowBlk(), task.rowHighBlk(), task.plannedShift(), this.lockedFloorBlockY);
+                // CHANGED: Record exact world-verified harvested block delta
+                int harvestedDelta = Math.max(0, this.taskStartMatureCount - verify.matureCount());
+                if (harvestedDelta > 0) {
+                    farmStats.addHarvestedBlocks(harvestedDelta);
+                }
+                this.taskStartMatureCount = verify.matureCount();
                 double revisitShift = verify.recommendedFlightShift(task.plannedShift());
                 int maxRevisits = (getEffectiveHarvestStep(cfg) <= 1) ? 3 : MAX_STRIP_REVISITS;
                 boolean shiftedToNewRow = Math.abs(revisitShift - prevFlightShift) > 0.25;
@@ -3514,6 +3690,12 @@ public class AutoFarmManager {
             } else {
                 StripEmptyScan empVerify = scanBandEmptyExact(
                         mc, task.rowLowBlk(), task.rowHighBlk(), task.plannedShift(), this.lockedFloorBlockY);
+                // CHANGED: Record exact world-verified planted block delta
+                int plantedDelta = Math.max(0, this.taskStartEmptyCount - empVerify.emptyCount());
+                if (plantedDelta > 0) {
+                    farmStats.addPlantedBlocks(plantedDelta);
+                }
+                this.taskStartEmptyCount = empVerify.emptyCount();
                 double revisitShift = empVerify.recommendedFlightShift(task.plannedShift());
                 boolean shiftedToNewRow = Math.abs(revisitShift - prevFlightShift) > 0.25;
                 boolean zeroClickStall = (currentStripRevisits > 0 && stripClicksFired == 0 && !shiftedToNewRow);
@@ -3642,7 +3824,14 @@ public class AutoFarmManager {
             }
         }
 
-        // Setelah 100% farmland terverifikasi tertanam ulang (empty == 0), langsung jual sisa hasil panen di tas!
+        // CHANGED: Global Multi-Floor Auto-Transition — when current floor finishes cleanly, move to next workable floor (UP/DOWN)!
+        if (!pendingFinalSellBeforeStop && cfg.presetAutoFarmMultiFloor) {
+            if (tryStartMultiFloorTransition(mc, cfg, now, false)) {
+                return;
+            }
+        }
+
+        // Setelah 100% farmland (dan semua lantai bila Multi-Floor ON) terverifikasi tertanam ulang, jual sisa hasil panen!
         if (!pendingFinalSellBeforeStop
                 && finalAudit.emptyFarmland() == 0
                 && !"PLANT".equals(cfg.presetAutoFarmCycleMode)) {
@@ -3675,14 +3864,23 @@ public class AutoFarmManager {
         } else if (finalAudit.emptyFarmland() > 0) {
             note.append(" (sisa ").append(finalAudit.emptyFarmland()).append(" kosong)");
         }
+        // CHANGED: Report total floors completed when Multi-Floor processed >1 floor
+        // CHANGED: Count the final completed floor in AutoFarmStats before stopping
+        farmStats.incrementFloorCompleted();
+        farmStats.save();
+        int totalFloorsDone = completedFloorsCount + 1;
+        int totH = totalMultiFloorHarvestTasks + completedHarvestTasks;
+        int totP = totalMultiFloorPlantTasks + completedPlantTasks;
         appendFarmLog(String.format(
-                "=== SESSION COMPLETE | Tasks(H=%d P=%d) | LayerFinal(farmland=%d mature=%d young=%d empty=%d seeds=%d)%s ===",
-                completedHarvestTasks, completedPlantTasks,
+                "=== SESSION COMPLETE | Floors=%d Tasks(H=%d P=%d) | LayerFinal(Y=%d farmland=%d mature=%d young=%d empty=%d seeds=%d)%s ===",
+                totalFloorsDone, totH, totP, this.lockedFloorBlockY,
                 finalAudit.totalFarmland(), finalAudit.matureCrops(), finalAudit.youngCrops(),
                 finalAudit.emptyFarmland(), finalAudit.seedsInInventory(), note
         ), false);
-        stop(mc, "§a✔ Auto Farm selesai 1 lantai terverifikasi (H:" + completedHarvestTasks
-                + " P:" + completedPlantTasks + ")!" + note, true);
+        String floorSummary = (totalFloorsDone > 1)
+                ? ("selesai " + totalFloorsDone + " lantai")
+                : "selesai 1 lantai terverifikasi";
+        stop(mc, "§a✔ Auto Farm " + floorSummary + " (H:" + totH + " P:" + totP + ")!" + note, true);
     }
 
     private void resetStripTelemetry() {
@@ -5663,6 +5861,11 @@ public class AutoFarmManager {
     // ==================== RADAR CLEARLAG LIVE (SCOREBOARD + CHAT/ACTIONBAR) ====================
 
     public void onServerGameMessage(Component message) {
+        onServerGameMessage(message, false);
+    }
+
+    // CHANGED: Parse both ClearLag countdowns (chat + overlay) and Shop sell earnings (chat only, deduplicated)
+    public void onServerGameMessage(Component message, boolean overlay) {
         if (message == null) {
             return;
         }
@@ -5671,6 +5874,38 @@ public class AutoFarmManager {
             return;
         }
         long now = System.currentTimeMillis();
+
+        if (!overlay && (state != FarmState.IDLE || (now - lastSellCommandMs) <= 6000L)) {
+            Matcher fm = SHOP_SELL_FULL_PATTERN.matcher(plain);
+            if (fm.find()) {
+                try {
+                    long soldItems = Long.parseLong(fm.group(1).replace(",", ""));
+                    double earned = Double.parseDouble(fm.group(2).replace(",", ""));
+                    if (earned > 0.0 && !(Math.abs(earned - lastShopChatSaleAmount) < 0.01 && (now - lastShopChatSaleMs) < 1200L)) {
+                        farmStats.addSale(earned, soldItems);
+                        farmStats.save();
+                        lastShopChatSaleMs = now;
+                        lastShopChatSaleAmount = earned;
+                    }
+                } catch (NumberFormatException ignored) {
+                }
+            } else {
+                Matcher mm = SHOP_SELL_MONEY_PATTERN.matcher(plain);
+                if (mm.find()) {
+                    try {
+                        double earned = Double.parseDouble(mm.group(1).replace(",", ""));
+                        if (earned > 0.0 && !(Math.abs(earned - lastShopChatSaleAmount) < 0.01 && (now - lastShopChatSaleMs) < 1200L)) {
+                            farmStats.addSale(earned, 0L);
+                            farmStats.save();
+                            lastShopChatSaleMs = now;
+                            lastShopChatSaleAmount = earned;
+                        }
+                    } catch (NumberFormatException ignored) {
+                    }
+                }
+            }
+        }
+
         if (CLEARLAG_CLEARED_PATTERN.matcher(plain).find()) {
             this.clearLagLastSec = -1;
             this.clearLagUpdatedMs = now;
@@ -5681,6 +5916,29 @@ public class AutoFarmManager {
         if (parsed >= 0) {
             this.clearLagLastSec = parsed;
             this.clearLagUpdatedMs = now;
+        }
+    }
+
+    private void flushActiveTaskStatsBeforeInterrupt(Minecraft mc) {
+        if (activeTask == null || mc == null || mc.level == null) {
+            return;
+        }
+        if (activeTask.phase() == Phase.HARVEST && taskStartMatureCount > 0) {
+            StripMatureScan sc = scanBandMatureExact(
+                    mc, activeTask.rowLowBlk(), activeTask.rowHighBlk(), activeTask.plannedShift(), this.lockedFloorBlockY);
+            int delta = Math.max(0, taskStartMatureCount - sc.matureCount());
+            if (delta > 0) {
+                farmStats.addHarvestedBlocks(delta);
+            }
+            taskStartMatureCount = sc.matureCount();
+        } else if (activeTask.phase() == Phase.PLANT && taskStartEmptyCount > 0) {
+            StripEmptyScan emp = scanBandEmptyExact(
+                    mc, activeTask.rowLowBlk(), activeTask.rowHighBlk(), activeTask.plannedShift(), this.lockedFloorBlockY);
+            int delta = Math.max(0, taskStartEmptyCount - emp.emptyCount());
+            if (delta > 0) {
+                farmStats.addPlantedBlocks(delta);
+            }
+            taskStartEmptyCount = emp.emptyCount();
         }
     }
 
@@ -5775,6 +6033,7 @@ public class AutoFarmManager {
 
     private boolean checkAndTriggerClearLagPanic(Minecraft mc, ModConfig cfg, long now) {
         if (state == FarmState.IDLE || state == FarmState.VACUUM_LOOT
+                || isInFloorTransitionState()
                 || state == FarmState.WAIT_SELL_SETTLE || state == FarmState.FINAL_SELL_COMPLETE
                 || state == FarmState.CALIBRATING_MOTION || state == FarmState.TESTING_RADIUS) {
             return false;
@@ -5786,6 +6045,9 @@ public class AutoFarmManager {
         // Zona darurat ClearLag (<= 22s): interupsi baik PANEN maupun TANAM segera jika masih ada 1 pun loot di seluruh lahan!
         LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
         if (fieldLoot.entityCount() > 0) {
+            // CHANGED: Flush partial harvested/planted block stats before ClearLag panic clears activeTask & record save
+            flushActiveTaskStatsBeforeInterrupt(mc);
+            farmStats.incrementClearLagSave();
             releaseKeys(mc, true, false);
             this.activeTask = null;
             appendFarmLog("[CLEARLAG_PANIC] Sisa " + clSec + "s (phase=" + phase + ") -> sedot seluruh lahan: "
@@ -5978,6 +6240,14 @@ public class AutoFarmManager {
         if (vacuumLastEntityCount < 0 || scan.entityCount() < vacuumLastEntityCount) {
             vacuumLastPickupMs = now;
         }
+        // CHANGED: Track live vacuumed floor crop items cleanly
+        if (vacuumLastTotalItems > 0 && scan.totalItems() < vacuumLastTotalItems) {
+            int picked = vacuumLastTotalItems - scan.totalItems();
+            if (picked > 0 && picked <= 2560) {
+                farmStats.addVacuumedItems(picked);
+            }
+        }
+        vacuumLastTotalItems = scan.totalItems();
         vacuumLastEntityCount = scan.entityCount();
 
         if (!clearLagPanicMode && (now - vacuumLastPickupMs) > 12_000L) {
@@ -6238,6 +6508,765 @@ public class AutoFarmManager {
             }
         }
         return false;
+    }
+
+
+    // ==================== CHANGED: DYNAMIC MULTI-FLOOR DETECTION & BFS VERTICAL TRANSIT ====================
+
+    private record FloorTransitionPlan(
+            int shaftX,
+            int shaftZ,
+            List<AutoFarmLogic.FloorWaypoint> toShaftWaypoints,
+            List<AutoFarmLogic.FloorWaypoint> enterFarmWaypoints
+    ) {
+    }
+
+    private boolean isInFloorTransitionState() {
+        return state == FarmState.FLOOR_TRANSIT_TO_SHAFT
+                || state == FarmState.FLOOR_TRANSIT_VERTICAL
+                || state == FarmState.FLOOR_TRANSIT_ENTER_FARM;
+    }
+
+    private void resetMultiFloorSessionState() {
+        this.visitedFloorYs.clear();
+        this.completedFloorsCount = 0;
+        this.totalMultiFloorHarvestTasks = 0;
+        this.totalMultiFloorPlantTasks = 0;
+        this.multiFloorVerticalDir = 1;
+        this.targetFloorBlockY = Integer.MIN_VALUE;
+        this.floorTargetFlyY = 0.0;
+        this.floorShaftX = 0;
+        this.floorShaftZ = 0;
+        this.floorWaypoints.clear();
+        this.floorExitWaypoints.clear();
+        this.floorWaypointIdx = 0;
+        this.floorTransitStartMs = 0L;
+        this.floorLastProgressMs = 0L;
+        this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
+        this.floorFlyToggleTick = 0;
+    }
+
+    /**
+     * Dynamically scans floors above and below within +-64 Y (zero hardcoded Y spacing),
+     * picks the best unvisited workable floor (UP first, then DOWN), finds the shortest
+     * unobstructed vertical shaft via 2D BFS, and enters the explicit multi-floor state machine.
+     */
+    private boolean tryStartMultiFloorTransition(Minecraft mc, ModConfig cfg, long now, boolean fromInitialStart) {
+        if (mc == null || mc.level == null || mc.player == null || !cfg.presetAutoFarmMultiFloor) {
+            return false;
+        }
+        this.visitedFloorYs.add(this.lockedFloorBlockY);
+
+        int rawMinX = cfg.getAutoFarmMinX();
+        int rawMaxX = cfg.getAutoFarmMaxX();
+        int rawMinZ = cfg.getAutoFarmMinZ();
+        int rawMaxZ = cfg.getAutoFarmMaxZ();
+
+        List<Integer> workableFloors = scanDynamicWorkableFloorYs(mc, cfg, rawMinX, rawMaxX, rawMinZ, rawMaxZ);
+        if (workableFloors.isEmpty()) {
+            return false;
+        }
+
+        // Try each candidate floor in priority order until we find one with a valid reachable vertical passage
+        Set<Integer> attemptVisited = new HashSet<>(this.visitedFloorYs);
+        while (true) {
+            int nextY = AutoFarmLogic.chooseNextFloorY(
+                    workableFloors, attemptVisited, this.lockedFloorBlockY, this.multiFloorVerticalDir);
+            if (nextY == Integer.MIN_VALUE) {
+                return false;
+            }
+            attemptVisited.add(nextY);
+
+            FloorTransitionPlan plan = findBestFloorTransitionPath(mc, cfg, this.lockedFloorBlockY, nextY);
+            if (plan == null) {
+                this.visitedFloorYs.add(nextY);
+                appendFarmLog(String.format(
+                        "[MULTI_FLOOR_NO_SHAFT] Lantai Y=%d terdeteksi siap tapi tidak ada jalur vertikal terbuka dari Y=%d (margin +-6 blk)",
+                        nextY, this.lockedFloorBlockY
+                ), false);
+                continue;
+            }
+
+            if (!fromInitialStart) {
+                this.completedFloorsCount++;
+                this.totalMultiFloorHarvestTasks += this.completedHarvestTasks;
+                this.totalMultiFloorPlantTasks += this.completedPlantTasks;
+                // CHANGED: Record completed floor & persist lifetime stats before transitioning floors
+                farmStats.incrementFloorCompleted();
+                farmStats.save();
+            }
+
+            this.multiFloorVerticalDir = (nextY > this.lockedFloorBlockY) ? 1 : -1;
+            this.targetFloorBlockY = nextY;
+            this.floorShaftX = plan.shaftX();
+            this.floorShaftZ = plan.shaftZ();
+
+            double nextCeilY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, nextY);
+            boolean fullMoney = isFullMoneyMode(cfg);
+            double nextMinSafe = (nextY + 1.0) + (fullMoney ? 0.14 : 0.22);
+            double nextMaxFly = Math.max(nextMinSafe + 0.15, Math.min((nextY + 1.0) + 1.45, nextCeilY - 1.92));
+            double nextOptOffset = fullMoney ? 0.20 : 0.42;
+            this.floorTargetFlyY = Math.max(nextMinSafe, Math.min(nextMaxFly, (nextY + 1.0) + nextOptOffset));
+
+            this.floorWaypoints.clear();
+            this.floorWaypoints.addAll(plan.toShaftWaypoints());
+            this.floorExitWaypoints.clear();
+            this.floorExitWaypoints.addAll(plan.enterFarmWaypoints());
+            this.floorWaypointIdx = 0;
+            this.floorTransitStartMs = now;
+            this.floorLastProgressMs = now;
+            this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
+            this.floorFlyToggleTick = 0;
+            this.activeTask = null;
+            releaseKeys(mc, true, false);
+
+            String dirText = (nextY > this.lockedFloorBlockY) ? "NAIK" : "TURUN";
+            appendFarmLog(String.format(
+                    "[MULTI_FLOOR_TRANSIT] %s Y=%d -> Y=%d (dY=%+d) | shaft=(%d,%d) wpIn=%d wpOut=%d | workable=%s",
+                    dirText, this.lockedFloorBlockY, nextY, (nextY - this.lockedFloorBlockY),
+                    this.floorShaftX, this.floorShaftZ,
+                    this.floorWaypoints.size(), this.floorExitWaypoints.size(), workableFloors
+            ), false);
+            notifyFarm(mc,
+                    String.format("§b✦ Auto Lantai: %s ke Y=%d (jalur %d,%d)!",
+                            dirText, nextY, this.floorShaftX, this.floorShaftZ),
+                    0xFF66EEFF, 4500L);
+
+            double distToShaft = Math.hypot((this.floorShaftX + 0.5) - mc.player.getX(),
+                    (this.floorShaftZ + 0.5) - mc.player.getZ());
+            if (distToShaft <= 0.35 && this.floorWaypoints.size() <= 1) {
+                this.state = FarmState.FLOOR_TRANSIT_VERTICAL;
+            } else {
+                this.state = FarmState.FLOOR_TRANSIT_TO_SHAFT;
+            }
+            return true;
+        }
+    }
+
+    /**
+     * Dynamically scans vertical slice [currentFloorY - 64 .. currentFloorY + 64] on a sampled XZ grid
+     * inside P1..P2 using reused MutableBlockPos (zero per-block allocations, <1.5ms total).
+     */
+    private List<Integer> scanDynamicWorkableFloorYs(
+            Minecraft mc,
+            ModConfig cfg,
+            int minX,
+            int maxX,
+            int minZ,
+            int maxZ
+    ) {
+        int widthX = Math.max(1, maxX - minX + 1);
+        int lengthZ = Math.max(1, maxZ - minZ + 1);
+        int stepX = Math.max(1, widthX / 12);
+        int stepZ = Math.max(1, lengthZ / 12);
+
+        List<int[]> sampleCols = new ArrayList<>();
+        for (int x = minX; x <= maxX; x += stepX) {
+            for (int z = minZ; z <= maxZ; z += stepZ) {
+                floorScanMutPos.set(x, this.lockedFloorBlockY, z);
+                if (mc.level.hasChunkAt(floorScanMutPos)) {
+                    sampleCols.add(new int[]{x, z});
+                }
+            }
+        }
+        if (sampleCols.isEmpty()) {
+            return new ArrayList<>();
+        }
+
+        int scanMinY = Math.max(-64, this.lockedFloorBlockY - MULTI_FLOOR_SCAN_RANGE_Y);
+        int scanMaxY = Math.min(319, this.lockedFloorBlockY + MULTI_FLOOR_SCAN_RANGE_Y);
+
+        Map<Integer, Integer> farmlandCounts = new HashMap<>();
+        Map<Integer, Integer> matureCounts = new HashMap<>();
+        Map<Integer, Integer> emptyCounts = new HashMap<>();
+
+        for (int y = scanMinY; y <= scanMaxY; y++) {
+            int farmCnt = 0;
+            int matCnt = 0;
+            int empCnt = 0;
+            for (int[] col : sampleCols) {
+                int x = col[0];
+                int z = col[1];
+                floorScanMutPos.set(x, y, z);
+                BlockState fst = mc.level.getBlockState(floorScanMutPos);
+                if (!fst.is(Blocks.FARMLAND) && !fst.is(Blocks.SOUL_SAND)) {
+                    continue;
+                }
+                farmCnt++;
+                floorScanMutPos2.set(x, y + 1, z);
+                BlockState cst = mc.level.getBlockState(floorScanMutPos2);
+                if (isCropState(cst)) {
+                    if (isMatureCropState(cst)) {
+                        matCnt++;
+                    }
+                } else if (cst.isAir()) {
+                    empCnt++;
+                }
+            }
+            if (farmCnt > 0) {
+                farmlandCounts.put(y, farmCnt);
+                matureCounts.put(y, matCnt);
+                emptyCounts.put(y, empCnt);
+            }
+        }
+
+        int minSamples = Math.max(3, sampleCols.size() / 8);
+        List<Integer> distinctFloors = AutoFarmLogic.clusterDetectedFloorYs(farmlandCounts, minSamples);
+        Inventory inv = mc.player.getInventory();
+        boolean hasAnySeed = hasAnyFarmSeedInInventory(inv);
+
+        List<Integer> workable = new ArrayList<>();
+        for (int y : distinctFloors) {
+            if (Math.abs(y - this.lockedFloorBlockY) < 3) {
+                continue;
+            }
+            int mat = matureCounts.getOrDefault(y, 0);
+            int emp = emptyCounts.getOrDefault(y, 0);
+            if (AutoFarmLogic.isFloorWorkableForMode(cfg.presetAutoFarmCycleMode, mat, emp, hasAnySeed)) {
+                workable.add(y);
+            }
+        }
+        return workable;
+    }
+
+    private boolean hasAnyFarmSeedInInventory(Inventory inv) {
+        for (CropKind kind : CropKind.values()) {
+            if (countItemAllSlots(inv, kind.seedItem) > 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean isPassableForFloorTransit(Minecraft mc, int x, int y, int z) {
+        floorScanMutPos.set(x, y, z);
+        if (!mc.level.hasChunkAt(floorScanMutPos)) {
+            return false;
+        }
+        BlockState st = mc.level.getBlockState(floorScanMutPos);
+        return st.isAir() || isCropState(st) || !st.blocksMotion();
+    }
+
+    private boolean isHorizontallyWalkableOnFloor(Minecraft mc, int x, int z, int floorY) {
+        return isPassableForFloorTransit(mc, x, floorY + 1, z)
+                && isPassableForFloorTransit(mc, x, floorY + 2, z);
+    }
+
+    private boolean isVerticalShaftClear(Minecraft mc, int x, int z, int curFloorY, int tgtFloorY) {
+        int yLow = Math.min(curFloorY, tgtFloorY) + 1;
+        int yHigh = Math.max(curFloorY, tgtFloorY) + 2;
+        for (int y = yLow; y <= yHigh; y++) {
+            if (!isPassableForFloorTransit(mc, x, y, z)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /**
+     * Finds the shortest unobstructed path on curFloorY to a valid vertical shaft connecting
+     * curFloorY and tgtFloorY, plus an entry path from the shaft back into P1..P2 on tgtFloorY.
+     * Supports internal shafts, perimeter/glass walkways, open edges, water lifts, and ladders.
+     */
+    private FloorTransitionPlan findBestFloorTransitionPath(Minecraft mc, ModConfig cfg, int curFloorY, int tgtFloorY) {
+        int rawMinX = cfg.getAutoFarmMinX();
+        int rawMaxX = cfg.getAutoFarmMaxX();
+        int rawMinZ = cfg.getAutoFarmMinZ();
+        int rawMaxZ = cfg.getAutoFarmMaxZ();
+
+        int margin = MULTI_FLOOR_SHAFT_MARGIN;
+        int gridMinX = rawMinX - margin;
+        int gridMaxX = rawMaxX + margin;
+        int gridMinZ = rawMinZ - margin;
+        int gridMaxZ = rawMaxZ + margin;
+
+        int gridW = gridMaxX - gridMinX + 1;
+        int gridH = gridMaxZ - gridMinZ + 1;
+        if (gridW * gridH > 65_536) {
+            margin = 3;
+            gridMinX = rawMinX - margin;
+            gridMaxX = rawMaxX + margin;
+            gridMinZ = rawMinZ - margin;
+            gridMaxZ = rawMaxZ + margin;
+            gridW = gridMaxX - gridMinX + 1;
+            gridH = gridMaxZ - gridMinZ + 1;
+            if (gridW * gridH > 90_000) {
+                return null;
+            }
+        }
+
+        int totalCells = gridW * gridH;
+        int startX = Math.max(gridMinX, Math.min(gridMaxX, mc.player.getBlockX()));
+        int startZ = Math.max(gridMinZ, Math.min(gridMaxZ, mc.player.getBlockZ()));
+
+        int[] dist = new int[totalCells];
+        int[] parent = new int[totalCells];
+        Arrays.fill(dist, -1);
+        Arrays.fill(parent, -1);
+
+        int startIdx = (startX - gridMinX) + (startZ - gridMinZ) * gridW;
+        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        dist[startIdx] = 0;
+        queue.add(startIdx);
+
+        int[] dx4 = {1, -1, 0, 0};
+        int[] dz4 = {0, 0, 1, -1};
+
+        int bestShaftIdx = -1;
+        double bestShaftScore = Double.POSITIVE_INFINITY;
+        List<AutoFarmLogic.FloorWaypoint> bestEntryPath = null;
+        int visitedNodes = 0;
+
+        while (!queue.isEmpty() && visitedNodes < 30_000) {
+            int idx = queue.poll();
+            int curDist = dist[idx];
+            if (bestShaftIdx >= 0 && curDist > bestShaftScore + 6.0) {
+                break;
+            }
+            visitedNodes++;
+            int cx = gridMinX + (idx % gridW);
+            int cz = gridMinZ + (idx / gridW);
+
+            if (isVerticalShaftClear(mc, cx, cz, curFloorY, tgtFloorY)) {
+                boolean insideFarm = (cx >= rawMinX && cx <= rawMaxX && cz >= rawMinZ && cz <= rawMaxZ);
+                int clearNeighbors = 0;
+                for (int k = 0; k < 4; k++) {
+                    if (isVerticalShaftClear(mc, cx + dx4[k], cz + dz4[k], curFloorY, tgtFloorY)) {
+                        clearNeighbors++;
+                    }
+                }
+                double candScore = AutoFarmLogic.scoreShaftCandidate(curDist, clearNeighbors, insideFarm);
+                if (candScore < bestShaftScore) {
+                    List<AutoFarmLogic.FloorWaypoint> entryPath = insideFarm
+                            ? new ArrayList<>()
+                            : findTargetFloorEntryPath(mc, cx, cz, tgtFloorY, rawMinX, rawMaxX, rawMinZ, rawMaxZ,
+                                    gridMinX, gridMaxX, gridMinZ, gridMaxZ);
+                    if (entryPath != null) {
+                        bestShaftScore = candScore;
+                        bestShaftIdx = idx;
+                        bestEntryPath = entryPath;
+                    }
+                }
+            }
+
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + dx4[k];
+                int nz = cz + dz4[k];
+                if (nx < gridMinX || nx > gridMaxX || nz < gridMinZ || nz > gridMaxZ) {
+                    continue;
+                }
+                int nIdx = (nx - gridMinX) + (nz - gridMinZ) * gridW;
+                if (dist[nIdx] != -1) {
+                    continue;
+                }
+                if (!isHorizontallyWalkableOnFloor(mc, nx, nz, curFloorY)) {
+                    continue;
+                }
+                dist[nIdx] = curDist + 1;
+                parent[nIdx] = idx;
+                queue.add(nIdx);
+            }
+        }
+
+        if (bestShaftIdx < 0 || bestEntryPath == null) {
+            return null;
+        }
+
+        List<AutoFarmLogic.FloorWaypoint> rawToShaft = new ArrayList<>();
+        int trace = bestShaftIdx;
+        while (trace >= 0) {
+            int tx = gridMinX + (trace % gridW);
+            int tz = gridMinZ + (trace / gridW);
+            rawToShaft.add(new AutoFarmLogic.FloorWaypoint(tx, tz));
+            trace = parent[trace];
+        }
+        Collections.reverse(rawToShaft);
+        List<AutoFarmLogic.FloorWaypoint> simplifiedToShaft = AutoFarmLogic.simplifyWaypoints(rawToShaft);
+        if (simplifiedToShaft.size() > 1) {
+            simplifiedToShaft.remove(0);
+        }
+
+        int sx = gridMinX + (bestShaftIdx % gridW);
+        int sz = gridMinZ + (bestShaftIdx / gridW);
+        return new FloorTransitionPlan(sx, sz, simplifiedToShaft, bestEntryPath);
+    }
+
+    /**
+     * Quick bounded BFS on tgtFloorY from shaft (sx, sz) back into the nearest passable cell inside P1..P2.
+     */
+    private List<AutoFarmLogic.FloorWaypoint> findTargetFloorEntryPath(
+            Minecraft mc,
+            int sx,
+            int sz,
+            int tgtFloorY,
+            int rawMinX,
+            int rawMaxX,
+            int rawMinZ,
+            int rawMaxZ,
+            int gridMinX,
+            int gridMaxX,
+            int gridMinZ,
+            int gridMaxZ
+    ) {
+        if (sx >= rawMinX && sx <= rawMaxX && sz >= rawMinZ && sz <= rawMaxZ) {
+            return new ArrayList<>();
+        }
+        int gridW = gridMaxX - gridMinX + 1;
+        int startIdx = (sx - gridMinX) + (sz - gridMinZ) * gridW;
+
+        Map<Integer, Integer> parentMap = new HashMap<>();
+        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        parentMap.put(startIdx, -1);
+        queue.add(startIdx);
+
+        int[] dx4 = {1, -1, 0, 0};
+        int[] dz4 = {0, 0, 1, -1};
+        int goalIdx = -1;
+        int expanded = 0;
+
+        while (!queue.isEmpty() && expanded < 2500) {
+            int idx = queue.poll();
+            expanded++;
+            int cx = gridMinX + (idx % gridW);
+            int cz = gridMinZ + (idx / gridW);
+
+            if (cx >= rawMinX && cx <= rawMaxX && cz >= rawMinZ && cz <= rawMaxZ) {
+                goalIdx = idx;
+                break;
+            }
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + dx4[k];
+                int nz = cz + dz4[k];
+                if (nx < gridMinX || nx > gridMaxX || nz < gridMinZ || nz > gridMaxZ) {
+                    continue;
+                }
+                int nIdx = (nx - gridMinX) + (nz - gridMinZ) * gridW;
+                if (parentMap.containsKey(nIdx)) {
+                    continue;
+                }
+                if (!isHorizontallyWalkableOnFloor(mc, nx, nz, tgtFloorY)) {
+                    continue;
+                }
+                parentMap.put(nIdx, idx);
+                queue.add(nIdx);
+            }
+        }
+
+        if (goalIdx < 0) {
+            return null;
+        }
+        List<AutoFarmLogic.FloorWaypoint> rawPath = new ArrayList<>();
+        int trace = goalIdx;
+        while (trace >= 0) {
+            int tx = gridMinX + (trace % gridW);
+            int tz = gridMinZ + (trace / gridW);
+            rawPath.add(new AutoFarmLogic.FloorWaypoint(tx, tz));
+            trace = parentMap.getOrDefault(trace, -1);
+        }
+        Collections.reverse(rawPath);
+        List<AutoFarmLogic.FloorWaypoint> simp = AutoFarmLogic.simplifyWaypoints(rawPath);
+        if (simp.size() > 1) {
+            simp.remove(0);
+        }
+        return simp;
+    }
+
+    /**
+     * Explicit handler for FLOOR_TRANSIT_TO_SHAFT and FLOOR_TRANSIT_ENTER_FARM.
+     */
+    private void tickFloorTransitHorizontal(Minecraft mc, ModConfig cfg, long now, boolean enteringTargetFarm) {
+        mc.options.keyAttack.setDown(false);
+        mc.options.keyUse.setDown(false);
+
+        List<AutoFarmLogic.FloorWaypoint> list = enteringTargetFarm ? this.floorExitWaypoints : this.floorWaypoints;
+        if (list.isEmpty() || this.floorWaypointIdx >= list.size()) {
+            releaseKeys(mc, true, false);
+            if (enteringTargetFarm) {
+                beginNextFloorSession(mc, cfg, now);
+            } else {
+                this.floorLastProgressMs = now;
+                this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
+                this.floorFlyToggleTick = 0;
+                this.state = FarmState.FLOOR_TRANSIT_VERTICAL;
+            }
+            return;
+        }
+
+        AutoFarmLogic.FloorWaypoint wp = list.get(this.floorWaypointIdx);
+        double tx = wp.x() + 0.5;
+        double tz = wp.z() + 0.5;
+        double dx = tx - mc.player.getX();
+        double dz = tz - mc.player.getZ();
+        double dist = Math.hypot(dx, dz);
+
+        boolean isLast = (this.floorWaypointIdx == list.size() - 1);
+        Vec3 vel = mc.player.getDeltaMovement();
+        double hSpeed = Math.hypot(vel.x, vel.z);
+
+        if (dist < this.floorBestProgressMetric - 0.25) {
+            this.floorBestProgressMetric = dist;
+            this.floorLastProgressMs = now;
+        } else if ((now - this.floorLastProgressMs) > 6000L) {
+            releaseKeys(mc, true, false);
+            appendFarmLog("[MULTI_FLOOR_STUCK_HORIZ] Tertahan menuju waypoint (" + wp.x() + "," + wp.z() + ")!", false);
+            stop(mc, "§e✦ Auto Lantai berhenti: Jalur menuju tangga/lubang lantai terhalang!", true);
+            return;
+        }
+
+        double arriveTol = isLast ? (enteringTargetFarm ? 0.38 : 0.22) : 0.75;
+        boolean speedOk = !isLast || hSpeed <= 0.14 || (now - this.floorTransitStartMs) > 4000L;
+        if (dist <= arriveTol && speedOk) {
+            this.floorWaypointIdx++;
+            this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
+            this.floorLastProgressMs = now;
+            if (this.floorWaypointIdx >= list.size()) {
+                releaseKeys(mc, true, false);
+                if (enteringTargetFarm) {
+                    beginNextFloorSession(mc, cfg, now);
+                } else {
+                    this.floorFlyToggleTick = 0;
+                    this.state = FarmState.FLOOR_TRANSIT_VERTICAL;
+                }
+            }
+            return;
+        }
+
+        float desiredYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+        applySmoothTrackingCamera(mc, desiredYaw, 20.0F, 0.55F);
+
+        double yawRad = Math.toRadians(mc.player.getYRot());
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad);
+        double rightZ = -Math.sin(yawRad);
+
+        double errFwd = dx * fwdX + dz * fwdZ;
+        double errRight = dx * rightX + dz * rightZ;
+        double velFwd = vel.x * fwdX + vel.z * fwdZ;
+        double velRight = vel.x * rightX + vel.z * rightZ;
+        double brake = isLast ? (getCalibratedBrakeTicks(mc, cfg) * 0.85) : (getCalibratedBrakeTicks(mc, cfg) * 0.45);
+        double predFwd = errFwd - velFwd * brake;
+        double predRight = errRight - velRight * brake;
+
+        boolean pressUp = predFwd > 0.10;
+        boolean allowSprint = pressUp
+                && !"WALK".equals(cfg.presetAutoFarmMoveMode)
+                && Math.abs(errRight) < 1.0
+                && (!isLast || dist > getCalibratedSprintLead(mc, cfg));
+
+        mc.options.keyUp.setDown(pressUp);
+        mc.options.keyDown.setDown(predFwd < -0.12);
+        mc.options.keyRight.setDown(predRight > 0.10);
+        mc.options.keyLeft.setDown(predRight < -0.10);
+        mc.options.keySprint.setDown(allowSprint);
+        mc.player.setSprinting(allowSprint);
+        applyFlyAltitudeControl(mc, cfg, false, now);
+        keysControlled = true;
+    }
+
+    /**
+     * Explicit handler for FLOOR_TRANSIT_VERTICAL: centers strictly on the vertical shaft
+     * and smoothly ascends/descends to targetFloorBlockY (supports /fly, water lift, ladder, & gravity drop).
+     */
+    private void tickFloorTransitVertical(Minecraft mc, ModConfig cfg, long now) {
+        mc.options.keyAttack.setDown(false);
+        mc.options.keyUse.setDown(false);
+        mc.options.keySprint.setDown(false);
+        mc.player.setSprinting(false);
+
+        double curX = mc.player.getX();
+        double curY = mc.player.getY();
+        double curZ = mc.player.getZ();
+        double targetY = this.floorTargetFlyY;
+        double errY = targetY - curY;
+        boolean goingUp = errY > 0.0;
+
+        Vec3 vel = mc.player.getDeltaMovement();
+        double velY = vel.y;
+
+        double dx = (this.floorShaftX + 0.5) - curX;
+        double dz = (this.floorShaftZ + 0.5) - curZ;
+        double yawRad = Math.toRadians(mc.player.getYRot());
+        double fwdX = -Math.sin(yawRad);
+        double fwdZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad);
+        double rightZ = -Math.sin(yawRad);
+        double predFwd = (dx * fwdX + dz * fwdZ) - (vel.x * fwdX + vel.z * fwdZ) * 2.0;
+        double predRight = (dx * rightX + dz * rightZ) - (vel.x * rightX + vel.z * rightZ) * 2.0;
+
+        mc.options.keyUp.setDown(predFwd > 0.08);
+        mc.options.keyDown.setDown(predFwd < -0.08);
+        mc.options.keyRight.setDown(predRight > 0.08);
+        mc.options.keyLeft.setDown(predRight < -0.08);
+        keysControlled = true;
+
+        boolean isFlying = mc.player.getAbilities().flying;
+        boolean arrived = Math.abs(errY) <= 0.25 && Math.abs(velY) <= 0.14;
+        if (!isFlying && !goingUp && Math.abs(curY - (this.targetFloorBlockY + 1.0)) <= 0.45 && Math.abs(velY) <= 0.06) {
+            arrived = true;
+        }
+
+        if (arrived) {
+            releaseKeys(mc, true, false);
+            this.lockedFloorBlockY = this.targetFloorBlockY;
+            this.lockedFloorY = this.targetFloorBlockY + 1.0;
+            this.lockedFlyY = this.floorTargetFlyY;
+            this.floorWaypointIdx = 0;
+            this.floorBestProgressMetric = Double.POSITIVE_INFINITY;
+            this.floorLastProgressMs = now;
+            if (!this.floorExitWaypoints.isEmpty()) {
+                this.state = FarmState.FLOOR_TRANSIT_ENTER_FARM;
+            } else {
+                beginNextFloorSession(mc, cfg, now);
+            }
+            return;
+        }
+
+        double absErrY = Math.abs(errY);
+        if (absErrY < this.floorBestProgressMetric - 0.30) {
+            this.floorBestProgressMetric = absErrY;
+            this.floorLastProgressMs = now;
+        } else if ((now - this.floorLastProgressMs) > 6500L) {
+            releaseKeys(mc, true, false);
+            appendFarmLog("[MULTI_FLOOR_STUCK_VERT] Tertahan di Y=" + String.format("%.2f", curY)
+                    + " menuju Y=" + String.format("%.2f", targetY), false);
+            stop(mc, "§e✦ Auto Lantai berhenti: Karakter tertahan saat naik/turun lantai!", true);
+            return;
+        }
+
+        if (isFlying) {
+            double predY = curY + velY * 2.2;
+            if (predY < targetY - 0.12) {
+                mc.options.keyShift.setDown(false);
+                setJumpKeySafe(mc, true, now);
+            } else if (predY > targetY + 0.12) {
+                setJumpKeySafe(mc, false, now);
+                mc.options.keyShift.setDown(true);
+            } else {
+                setJumpKeySafe(mc, false, now);
+                mc.options.keyShift.setDown(false);
+            }
+        } else {
+            floorScanMutPos.set(mc.player.getBlockX(), mc.player.getBlockY(), mc.player.getBlockZ());
+            BlockState atBody = mc.level.getBlockState(floorScanMutPos);
+            boolean inClimbOrWater = atBody.is(Blocks.WATER) || !atBody.getFluidState().isEmpty()
+                    || atBody.is(Blocks.LADDER) || atBody.is(Blocks.VINE);
+            if (goingUp) {
+                if (inClimbOrWater) {
+                    mc.options.keyShift.setDown(false);
+                    mc.options.keyJump.setDown(true);
+                } else if (mc.player.getAbilities().mayfly) {
+                    floorFlyToggleTick++;
+                    mc.options.keyShift.setDown(false);
+                    mc.options.keyJump.setDown((floorFlyToggleTick % 3) != 0);
+                } else {
+                    releaseKeys(mc, true, false);
+                    stop(mc, "§e✦ Auto Lantai berhenti: Aktifkan /fly atau gunakan tangga/lift air untuk naik ke Y="
+                            + this.targetFloorBlockY + "!", true);
+                }
+            } else {
+                mc.options.keyJump.setDown(false);
+                mc.options.keyShift.setDown(false);
+            }
+        }
+    }
+
+    /**
+     * Re-initializes floor-specific geometry, obstacle map, ceiling fly height, crop type,
+     * and Full Money dual-tools on the newly reached floor while preserving multi-floor session progress.
+     */
+    private void beginNextFloorSession(Minecraft mc, ModConfig cfg, long now) {
+        int rawMinX = cfg.getAutoFarmMinX();
+        int rawMaxX = cfg.getAutoFarmMaxX();
+        int rawMinZ = cfg.getAutoFarmMinZ();
+        int rawMaxZ = cfg.getAutoFarmMaxZ();
+
+        double px = mc.player.getX();
+        double pz = mc.player.getZ();
+
+        this.lockedFloorBlockY = (this.targetFloorBlockY != Integer.MIN_VALUE)
+                ? this.targetFloorBlockY
+                : (int) Math.floor(findFloorSurfaceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ) - 0.5);
+        this.lockedFloorY = this.lockedFloorBlockY + 1.0;
+        buildFloorObstacleMap(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
+
+        double ceilingY = findCeilingClearanceY(mc, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
+        boolean fullMoney = isFullMoneyMode(cfg);
+        double minSafeFlyY = this.lockedFloorY + (fullMoney ? 0.14 : 0.22);
+        this.lockedMaxFlyY = Math.max(minSafeFlyY + 0.15, Math.min(this.lockedFloorY + 1.45, ceilingY - 1.92));
+        double optimalOffset = fullMoney ? 0.20 : 0.42;
+        this.lockedFlyY = Math.max(minSafeFlyY, Math.min(this.lockedMaxFlyY, this.lockedFloorY + optimalOffset));
+
+        double pSweep = sweepAlongX ? px : pz;
+        double pShift = sweepAlongX ? pz : px;
+        this.sweepStartDir = (Math.abs(pSweep - sweepMin) <= Math.abs(pSweep - sweepMax)) ? 1 : -1;
+        this.shiftDirection = (Math.abs(pShift - shiftMin) <= Math.abs(pShift - shiftMax)) ? 1 : -1;
+        this.currentSweepDir = this.sweepStartDir;
+
+        this.activeCrop = detectFloorCrop(mc, cfg, rawMinX, rawMaxX, rawMinZ, rawMaxZ, this.lockedFloorBlockY);
+
+        if (fullMoney) {
+            pollClearLagScoreboard(mc, now);
+            if (!resolveAndValidateFullMoneyTools(mc, true)) {
+                return;
+            }
+        }
+
+        // Reset per-floor trackers ONLY (keep visitedFloorYs, completedFloorsCount, cumulative totals!)
+        this.stripCenters.clear();
+        this.currentStripIndex = 0;
+        this.activeTask = null;
+        this.forcedNextTask = null;
+        this.activeStartSweep = Double.NaN;
+        this.activeEndSweep = Double.NaN;
+        this.exhaustedHarvestRows.clear();
+        this.exhaustedPlantRows.clear();
+        this.completedHarvestTasks = 0;
+        this.completedPlantTasks = 0;
+        this.consecutivePlannerDispatches = 0;
+        this.currentStripRevisits = 0;
+        this.revisitSlowMode = false;
+        this.harvest1x1Sprinting = false;
+        this.revisitEndSweep = Double.NaN;
+        this.activeFlightShift = Double.NaN;
+        this.navIsTransitMode = false;
+        this.midRecoverTargetSweep = Double.NaN;
+        this.midRecoverTargetShift = Double.NaN;
+        this.midRecoverResumeShift = Double.NaN;
+        this.midRecoverCountInStrip = 0;
+        this.midRecoverCooldownUntilMs = 0L;
+        this.finalAuditRecoveryPasses = 0;
+        this.pendingFinalSellBeforeStop = false;
+        this.finalSellSucceeded = false;
+        this.clearLagPanicMode = false;
+        this.vacuumTargetEntityId = -1;
+        this.vacuumBestTargetDist = Double.POSITIVE_INFINITY;
+        this.vacuumIgnoredEntities.clear();
+        this.targetFloorBlockY = Integer.MIN_VALUE;
+        this.floorWaypoints.clear();
+        this.floorExitWaypoints.clear();
+        this.floorWaypointIdx = 0;
+        resetStripTelemetry();
+        this.lastObservedCropInvCount = countItemInventoryAndHotbar(mc.player.getInventory(), this.activeCrop.cropItem);
+        this.lastYieldTrackSweep = Double.NaN;
+        this.lastMoveCheckX = px;
+        this.lastMoveCheckZ = pz;
+        this.lastMovedMs = now;
+        this.moveStateStartMs = now;
+
+        LayerAuditResult floorAudit = auditFullLayer(mc);
+        appendFarmLog(String.format(
+                "=== FLOOR #%d START | Y=%d crop=%s flyY=%.2f | Layer(farmland=%d mature=%d young=%d empty=%d seeds=%d) ===",
+                completedFloorsCount + 1, this.lockedFloorBlockY, activeCrop.displayName, this.lockedFlyY,
+                floorAudit.totalFarmland(), floorAudit.matureCrops(), floorAudit.youngCrops(),
+                floorAudit.emptyFarmland(), floorAudit.seedsInInventory()
+        ), false);
+        notifyFarm(mc,
+                String.format("§a✦ Lantai #%d (Y=%d • %s) dimulai!",
+                        completedFloorsCount + 1, this.lockedFloorBlockY, activeCrop.displayName),
+                0xFF44FF66, 4200L);
+
+        dispatchNextWorkTask(mc, cfg, now, false);
     }
 
 }

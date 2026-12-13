@@ -74,8 +74,8 @@ public class BlackjackConfigScreen extends Screen {
                 }
         ).bounds(leftX, ly, leftW, 19).build());
 
-        // Kotak penjelasan risiko digambar pada panelTop + 47 .. 109
-        ly = panelTop + 113;
+        // CHANGED: Compact scaled bet-mode description box sits at panelTop + 47 .. 98
+        ly = panelTop + 102;
 
         this.addRenderableWidget(Button.builder(
                 Component.literal("Dek:" + formatDeckShort(cfg.bjDeckModel)),
@@ -313,21 +313,27 @@ public class BlackjackConfigScreen extends Screen {
 
         graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
 
-        // Kotak Penjelasan Mode Taruhan & Tingkat Risiko
+        // CHANGED: Render bet-mode description with crisp 0.78x scaled text so it stays compact & neat without crowding the GUI
         int boxTop = panelTop + 47;
-        int boxBot = panelTop + 109;
+        int boxBot = panelTop + 98;
         graphics.fill(leftX, boxTop, leftX + leftW, boxBot, 0xCC0E121D);
         graphics.fill(leftX, boxTop, leftX + 3, boxBot, riskAccentColor(cfg.bjBetMode));
 
         String[] desc = getBetModeDescription(cfg.bjBetMode);
-        graphics.text(this.font, Component.literal(desc[0]), leftX + 7, boxTop + 4, riskAccentColor(cfg.bjBetMode));
-        graphics.text(this.font, Component.literal(desc[1]), leftX + 7, boxTop + 16, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal(desc[2]), leftX + 7, boxTop + 27, 0xFFBBBBCC);
-        graphics.text(this.font, Component.literal(desc[3]), leftX + 7, boxTop + 38, 0xFFBBBBCC);
-        graphics.text(this.font, Component.literal(desc[4]), leftX + 7, boxTop + 49, 0xFF88AABB);
+        float descScale = 0.78F;
+        var pose = graphics.pose();
+        pose.pushMatrix();
+        pose.translate(leftX + 7.0F, boxTop + 4.0F);
+        pose.scale(descScale, descScale);
+        graphics.text(this.font, Component.literal(desc[0]), 0, 0, riskAccentColor(cfg.bjBetMode));
+        graphics.text(this.font, Component.literal(desc[1]), 0, 12, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal(desc[2]), 0, 23, 0xFFBBBBCC);
+        graphics.text(this.font, Component.literal(desc[3]), 0, 34, 0xFFBBBBCC);
+        graphics.text(this.font, Component.literal(desc[4]), 0, 45, 0xFF88AABB);
+        pose.popMatrix();
 
         // Kotak Status Profil AI Per-Server & Per-Tier di bawah tombol Mulai
-        int infoTop = panelTop + 200;
+        int infoTop = panelTop + 190;
         int bottomLimit = panelTop + panelHeight - 28;
         if (infoTop + 34 <= bottomLimit) {
             BlackjackProfile prof = mgr.getActiveProfile();

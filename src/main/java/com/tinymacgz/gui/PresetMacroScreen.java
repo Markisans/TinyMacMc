@@ -1,7 +1,6 @@
 package com.tinymacgz.gui;
 
 import com.tinymacgz.config.ModConfig;
-import com.tinymacgz.preset.AutoFarmManager;
 import com.tinymacgz.preset.PresetMacroManager;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
@@ -18,7 +17,6 @@ public class PresetMacroScreen extends Screen {
     private static final int PRESET_HOLD = 3;
     private static final int PRESET_CMD = 4;
     private static final int PRESET_TRADE = 5;
-    private static final int PRESET_FARM = 6;
 
     private static final String[] PRESET_NAMES = {
             "Auto Sell",
@@ -26,15 +24,15 @@ public class PresetMacroScreen extends Screen {
             "Auto Eat",
             "Auto Hold Click",
             "Auto Command",
-            "Auto Trade",
-            "Auto Farm"
+            "Auto Trade"
     };
 
     private final Screen parent;
     private int selectedPreset = PRESET_SELL;
     private boolean listeningForKeybind = false;
 
-    private final Button[] presetButtons = new Button[7];
+    // CHANGED: Auto Farm moved to its own standalone screen
+    private final Button[] presetButtons = new Button[6];
     private final Button[] hungerButtons = new Button[10];
     private int presetHudBoxX;
     private int presetHudBoxY;
@@ -109,9 +107,9 @@ public class PresetMacroScreen extends Screen {
         int rightX = leftX + leftW + 14;
         int rightW = panelLeft + panelWidth - rightX - 10;
 
-        // ================= KOLOM KIRI: DAFTAR 7 PRESET =================
+        // CHANGED: 6 standard Preset Macro modules (Auto Farm is now standalone)
         int ly = panelTop + 26;
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 6; i++) {
             final int idx = i;
             String label = (selectedPreset == idx ? "» " : "  ") + PRESET_NAMES[idx];
             this.presetButtons[i] = Button.builder(
@@ -149,7 +147,7 @@ public class PresetMacroScreen extends Screen {
                 b -> {
                     saveCurrentFields();
                     listeningForKeybind = false;
-                    PresetMacroManager.getInstance().disableAll(this.minecraft);
+                    PresetMacroManager.getInstance().disableStandardPresetsOnly(this.minecraft);
                     feedbackText = "Semua preset dimatikan.";
                     this.rebuildWidgets();
                 }
@@ -397,96 +395,6 @@ public class PresetMacroScreen extends Screen {
                         }
                 ).bounds(rightX, ry, rightW, 20).build());
             }
-            case PRESET_FARM -> {
-                int halfR = (rightW - 4) / 2;
-
-                // Baris 1: Siklus (Penuh / Panen / Tanam / Full Money) & Gerak (Fly / Lari / Jalan)
-                String cycleLabel = switch (cfg.presetAutoFarmCycleMode) {
-                    case "HARVEST" -> "Siklus: Panen";
-                    case "PLANT" -> "Siklus: Tanam";
-                    case "FULL_MONEY" -> "Siklus: Full Money";
-                    default -> "Siklus: Penuh";
-                };
-                this.addRenderableWidget(Button.builder(
-                        Component.literal(cycleLabel),
-                        b -> {
-                            saveCurrentFields();
-                            listeningForKeybind = false;
-                            cfg.presetAutoFarmCycleMode = switch (cfg.presetAutoFarmCycleMode) {
-                                case "FULL" -> "HARVEST";
-                                case "HARVEST" -> "PLANT";
-                                case "PLANT" -> "FULL_MONEY";
-                                default -> "FULL";
-                            };
-                            ModConfig.save();
-                            this.rebuildWidgets();
-                        }
-                ).bounds(rightX, ry, halfR, 20).build());
-
-                String moveLabel = switch (cfg.presetAutoFarmMoveMode) {
-                    case "WALK" -> "Gerak: Jalan";
-                    case "SPRINT" -> "Gerak: Lari";
-                    default -> "Gerak: Fly";
-                };
-                this.addRenderableWidget(Button.builder(
-                        Component.literal(moveLabel),
-                        b -> {
-                            saveCurrentFields();
-                            listeningForKeybind = false;
-                            cfg.presetAutoFarmMoveMode = switch (cfg.presetAutoFarmMoveMode) {
-                                case "FLY" -> "SPRINT";
-                                case "SPRINT" -> "WALK";
-                                default -> "FLY";
-                            };
-                            ModConfig.save();
-                            this.rebuildWidgets();
-                        }
-                ).bounds(rightX + halfR + 4, ry, halfR, 20).build());
-
-                ry += 24;
-
-                // Baris 2: Tipe Klik (Hold / Tap) & Setup Gold Ingot (ON/OFF)
-                boolean isTap = "TAP".equals(cfg.presetAutoFarmClickType);
-                this.addRenderableWidget(Button.builder(
-                        Component.literal("Klik: " + (isTap ? "Tap" : "Hold")),
-                        b -> {
-                            saveCurrentFields();
-                            listeningForKeybind = false;
-                            cfg.presetAutoFarmClickType = isTap ? "HOLD" : "TAP";
-                            ModConfig.save();
-                            this.rebuildWidgets();
-                        }
-                ).bounds(rightX, ry, halfR, 20).build());
-
-                this.addRenderableWidget(Button.builder(
-                        Component.literal("Setup Gold: " + (cfg.presetAutoFarmSetupIngot ? "ON" : "OFF")),
-                        b -> {
-                            saveCurrentFields();
-                            listeningForKeybind = false;
-                            cfg.presetAutoFarmSetupIngot = !cfg.presetAutoFarmSetupIngot;
-                            ModConfig.save();
-                            AutoFarmManager.getInstance().onSetupIngotToggled(cfg.presetAutoFarmSetupIngot);
-                            feedbackText = cfg.presetAutoFarmSetupIngot
-                                    ? "Gold Ingot/Nugget: Shift+Kiri=P1, Kanan=P2"
-                                    : "Mode Setup Gold OFF.";
-                            this.rebuildWidgets();
-                        }
-                ).bounds(rightX + halfR + 4, ry, halfR, 20).build());
-
-                ry += 24;
-
-                // Baris 3: Buka Sub-Screen Setup & Kalibrasi
-                this.addRenderableWidget(Button.builder(
-                        Component.literal("Atur & Kalibrasi Area/Gerak ›"),
-                        b -> {
-                            saveCurrentFields();
-                            listeningForKeybind = false;
-                            if (this.minecraft != null) {
-                                this.minecraft.setScreen(new AutoFarmConfigScreen(this));
-                            }
-                        }
-                ).bounds(rightX, ry, rightW, 20).build());
-            }
         }
 
         // Tombol Save di kanan bawah
@@ -588,7 +496,6 @@ public class PresetMacroScreen extends Screen {
             case PRESET_HOLD -> cfg.presetAutoHoldEnabled;
             case PRESET_CMD -> cfg.presetAutoCmdEnabled;
             case PRESET_TRADE -> cfg.presetAutoTradeEnabled;
-            case PRESET_FARM -> cfg.presetAutoFarmEnabled;
             default -> false;
         };
     }
@@ -605,7 +512,6 @@ public class PresetMacroScreen extends Screen {
             case PRESET_HOLD -> cfg.presetAutoHoldEnabled = val;
             case PRESET_CMD -> cfg.presetAutoCmdEnabled = val;
             case PRESET_TRADE -> cfg.presetAutoTradeEnabled = val;
-            case PRESET_FARM -> cfg.presetAutoFarmEnabled = val;
         }
     }
 
@@ -617,7 +523,6 @@ public class PresetMacroScreen extends Screen {
             case PRESET_HOLD -> cfg.presetAutoHoldKey;
             case PRESET_CMD -> cfg.presetAutoCmdKey;
             case PRESET_TRADE -> cfg.presetAutoTradeKey;
-            case PRESET_FARM -> cfg.presetAutoFarmKey;
             default -> -1;
         };
     }
@@ -630,7 +535,6 @@ public class PresetMacroScreen extends Screen {
             case PRESET_HOLD -> cfg.presetAutoHoldMods;
             case PRESET_CMD -> cfg.presetAutoCmdMods;
             case PRESET_TRADE -> cfg.presetAutoTradeMods;
-            case PRESET_FARM -> cfg.presetAutoFarmMods;
             default -> 0;
         };
     }
@@ -662,10 +566,6 @@ public class PresetMacroScreen extends Screen {
                 cfg.presetAutoTradeKey = key;
                 cfg.presetAutoTradeMods = mods;
             }
-            case PRESET_FARM -> {
-                cfg.presetAutoFarmKey = key;
-                cfg.presetAutoFarmMods = mods;
-            }
         }
     }
 
@@ -688,7 +588,7 @@ public class PresetMacroScreen extends Screen {
         graphics.centeredText(this.font, this.title, this.width / 2, panelTop + 6, 0xFF66EEFF);
 
         // Titik indikator hijau (ON) / merah (OFF) di setiap tombol preset di kolom kiri
-        for (int i = 0; i < 7; i++) {
+        for (int i = 0; i < 6; i++) {
             Button btn = presetButtons[i];
             if (btn != null) {
                 int dotColor = isPresetEnabled(cfg, i) ? 0xFF44FF66 : 0xFFFF4444;
@@ -766,33 +666,6 @@ public class PresetMacroScreen extends Screen {
                 graphics.text(this.font, Component.literal("ms"), rightX + 91, delayY, 0xFFBBBBBB);
                 graphics.text(this.font, Component.literal("Jitter:"), rightX + rightW - 96, delayY, 0xFFDDDDDD);
                 graphics.text(this.font, Component.literal("ms"), rightX + rightW - 13, delayY, 0xFFBBBBBB);
-            }
-            case PRESET_FARM -> {
-                String areaLine;
-                int areaColor;
-                if (cfg.hasAutoFarmArea()) {
-                    int wX = cfg.getAutoFarmWidthX();
-                    int lZ = cfg.getAutoFarmLengthZ();
-                    int sec = AutoFarmManager.estimateSectorCount(cfg, AutoFarmManager.countCurrentUsableSlots(this.minecraft));
-                    String stepTag = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
-                            ? (cfg.presetAutoFarmFullMoneyHarvestStep + "/" + cfg.presetAutoFarmPlantStep + " ($)")
-                            : (cfg.presetAutoFarmHarvestStep + "/" + cfg.presetAutoFarmPlantStep);
-                    areaLine = "Area: " + wX + "×" + lZ + " (~" + sec + " sek) | Step " + stepTag;
-                    areaColor = 0xFF55FF77;
-                } else {
-                    areaLine = "Area: Belum diset (Setup Gold ON -> Shift+Klik)";
-                    areaColor = 0xFFFFAA55;
-                }
-                String calLine = cfg.presetAutoFarmMotionCalibrated
-                        ? "Kalibrasi Gerak: OK (Start bebas 4 sudut)"
-                        : "Kalibrasi Gerak: Belum (buka Atur & Kalibrasi)";
-                graphics.text(this.font, Component.literal(areaLine), rightX, cfgY + 76, areaColor);
-                graphics.text(this.font, Component.literal(calLine), rightX, cfgY + 90, 0xFF99AABB);
-                String farmFooter = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
-                        ? "Full Money: Auto Pick Fort VII + Hoe Planter + ClearLag AI."
-                        : "All Crops + Smart Sell + Bel 1s saat selesai.";
-                graphics.text(this.font, Component.literal(farmFooter), rightX, cfgY + 104,
-                        "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? 0xFFFFDD66 : 0xFF8899AA);
             }
         }
 

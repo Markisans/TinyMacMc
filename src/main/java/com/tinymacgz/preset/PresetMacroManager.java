@@ -289,7 +289,8 @@ public class PresetMacroManager {
         lastAutoCmdMs = 0L;
     }
 
-    public void disableAll(Minecraft mc) {
+    // CHANGED: Disable only the 6 standard Preset Macro modules (keeps Auto Farm independent)
+    public void disableStandardPresetsOnly(Minecraft mc) {
         ModConfig cfg = ModConfig.get();
         cfg.presetAutoSellEnabled = false;
         cfg.presetAutoRepairEnabled = false;
@@ -297,13 +298,19 @@ public class PresetMacroManager {
         cfg.presetAutoHoldEnabled = false;
         cfg.presetAutoCmdEnabled = false;
         cfg.presetAutoTradeEnabled = false;
-        cfg.presetAutoFarmEnabled = false;
         ModConfig.save();
         if (eatingFood) {
             stopEatingFood(mc);
         }
         releaseHoldButtons(mc);
         AutoTradeManager.getInstance().onDisconnected();
+    }
+
+    public void disableAll(Minecraft mc) {
+        disableStandardPresetsOnly(mc);
+        ModConfig cfg = ModConfig.get();
+        cfg.presetAutoFarmEnabled = false;
+        ModConfig.save();
         AutoFarmManager.getInstance().onDisconnected(mc);
     }
 

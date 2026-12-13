@@ -5,6 +5,7 @@ import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.macro.MacroData;
 import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.macro.MacroStorage;
+import com.tinymacgz.preset.AutoFarmManager;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
 import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.components.EditBox;
@@ -30,6 +31,8 @@ public class TinyMacGzScreen extends Screen {
 
     private Button autoLoginButton;
     private Button presetMacroButton;
+    // CHANGED: Dedicated Auto Farm main menu button placed below Preset Macro and above BJ Mode
+    private Button autoFarmButton;
     private Button bjModeButton;
     private int checkRowY;
     private int moveBoxX;
@@ -67,7 +70,8 @@ public class TinyMacGzScreen extends Screen {
         }
 
         this.panelWidth = Math.min(440, this.width - 20);
-        this.panelHeight = Math.min(286, this.height - 10);
+        // CHANGED: +10px height so AutoLogin, Preset Macro, Auto Farm, & BJ Mode fit comfortably
+        this.panelHeight = Math.min(296, this.height - 8);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
@@ -108,6 +112,7 @@ public class TinyMacGzScreen extends Screen {
                 b -> {
                     applyTextFieldsToConfig();
                     mgr.emergencyStop(true);
+                    AutoFarmManager.getInstance().stop(this.minecraft, "✦ Auto Farm dihentikan.", false);
                     BlackjackManager.getInstance().stopSession(this.minecraft, "✦ BJ Mode dihentikan.", 0xFFFFCC44);
                     setFeedback("Dihentikan.", "", 0xFFFFCC44);
                     this.rebuildWidgets();
@@ -116,7 +121,7 @@ public class TinyMacGzScreen extends Screen {
         stopBtn.active = inWorld;
         this.addRenderableWidget(stopBtn);
 
-        y += 23;
+        y += 21;
 
         // Mode Infinity / Custom Count
         this.addRenderableWidget(Button.builder(
@@ -135,7 +140,7 @@ public class TinyMacGzScreen extends Screen {
         this.loopCountBox.setEditable(!cfg.infiniteLoop);
         this.addRenderableWidget(this.loopCountBox);
 
-        y += 22;
+        y += 21;
 
         // Loop Delay (ms) & Speed
         this.loopDelayBox = new EditBox(this.font, leftColX + 36, y + 1, 68, 17, Component.literal("Delay ms"));
@@ -156,7 +161,7 @@ public class TinyMacGzScreen extends Screen {
                 }
         ).bounds(leftColX + 126, y, leftColW - 126, 19).build());
 
-        y += 22;
+        y += 21;
 
         // Natural Timing Toggle
         this.addRenderableWidget(Button.builder(
@@ -169,7 +174,7 @@ public class TinyMacGzScreen extends Screen {
                 }
         ).bounds(leftColX, y, leftColW, 19).build());
 
-        y += 22;
+        y += 21;
 
         // Timing Jitter (ms) & Pixel Jitter (px)
         this.jitterMsBox = new EditBox(this.font, leftColX + 58, y + 1, 42, 17, Component.literal("Jitter ms"));
@@ -182,7 +187,7 @@ public class TinyMacGzScreen extends Screen {
         this.pixelJitterBox.setMaxLength(2);
         this.addRenderableWidget(this.pixelJitterBox);
 
-        y += 23;
+        y += 21;
 
         // Baris Kotak Centang Sebaris ala Litematica: Move | Keys | HUD
         this.checkRowY = y;
@@ -221,9 +226,9 @@ public class TinyMacGzScreen extends Screen {
                 }
         ).bounds(this.hudBoxX, y, 16, 16).build());
 
-        y += 20;
+        y += 19;
 
-        // Tombol AutoLogin (indikator titik hijau/merah digambar di dalam GUI)
+        // CHANGED: Compact spacing for 4 main modules: AutoLogin -> Preset Macro -> Auto Farm -> BJ Mode
         this.autoLoginButton = Button.builder(
                 Component.literal("AutoLogin"),
                 b -> {
@@ -232,12 +237,11 @@ public class TinyMacGzScreen extends Screen {
                         this.minecraft.setScreen(new AutoLoginScreen(this));
                     }
                 }
-        ).bounds(leftColX, y, leftColW, 19).build();
+        ).bounds(leftColX, y, leftColW, 18).build();
         this.addRenderableWidget(this.autoLoginButton);
 
-        y += 21;
+        y += 20;
 
-        // Tombol Preset Macro di bawah AutoLogin
         this.presetMacroButton = Button.builder(
                 Component.literal("Preset Macro"),
                 b -> {
@@ -246,12 +250,25 @@ public class TinyMacGzScreen extends Screen {
                         this.minecraft.setScreen(new PresetMacroScreen(this));
                     }
                 }
-        ).bounds(leftColX, y, leftColW, 19).build();
+        ).bounds(leftColX, y, leftColW, 18).build();
         this.addRenderableWidget(this.presetMacroButton);
 
-        y += 21;
+        y += 20;
 
-        // Tombol BJ Mode tepat di bawah Preset Macro
+        // CHANGED: Standalone Auto Farm button below Preset Macro and above BJ Mode
+        this.autoFarmButton = Button.builder(
+                Component.literal("Auto Farm"),
+                b -> {
+                    applyTextFieldsToConfig();
+                    if (this.minecraft != null) {
+                        this.minecraft.setScreen(new AutoFarmConfigScreen(this));
+                    }
+                }
+        ).bounds(leftColX, y, leftColW, 18).build();
+        this.addRenderableWidget(this.autoFarmButton);
+
+        y += 20;
+
         this.bjModeButton = Button.builder(
                 Component.literal("BJ Mode"),
                 b -> {
@@ -260,7 +277,7 @@ public class TinyMacGzScreen extends Screen {
                         this.minecraft.setScreen(new BlackjackConfigScreen(this));
                     }
                 }
-        ).bounds(leftColX, y, leftColW, 19).build();
+        ).bounds(leftColX, y, leftColW, 18).build();
         this.addRenderableWidget(this.bjModeButton);
 
         // ================= KOLOM KANAN: MACRO FILE BROWSER =================
@@ -461,11 +478,11 @@ public class TinyMacGzScreen extends Screen {
         int leftColX = panelLeft + 10;
         int leftColW = (panelWidth / 2) - 16;
 
-        // Label teks untuk input angka (selaras dengan y=69 dan y=113)
-        graphics.text(this.font, Component.literal("Delay:"), leftColX, panelTop + 74, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("ms"), leftColX + 108, panelTop + 74, 0xFFBBBBBB);
-        graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 118, 0xFFDDDDDD);
-        graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 118, 0xFFDDDDDD);
+        // CHANGED: Sync label Y coordinates with compact left-column spacing (y=66 & y=108 -> label y=71 & y=113)
+        graphics.text(this.font, Component.literal("Delay:"), leftColX, panelTop + 71, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("ms"), leftColX + 108, panelTop + 71, 0xFFBBBBBB);
+        graphics.text(this.font, Component.literal("Jitter ms:"), leftColX, panelTop + 113, 0xFFDDDDDD);
+        graphics.text(this.font, Component.literal("Px:"), leftColX + leftColW - 54, panelTop + 113, 0xFFDDDDDD);
 
         // Label di samping kotak centang sebaris (Move | Keys | HUD)
         graphics.text(this.font, Component.literal("Move"), moveBoxX + 20, checkRowY + 4, 0xFFDDDDDD);
@@ -481,11 +498,23 @@ public class TinyMacGzScreen extends Screen {
             graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
         }
 
-        // Indikator status kecil (hijau = ada preset ON, merah = semua OFF) di dalam tombol Preset Macro
+        // CHANGED: Preset Macro status dot checks only standard presets (excluding standalone Auto Farm)
         if (presetMacroButton != null) {
-            int dotColor = ModConfig.get().hasAnyPresetEnabled() ? 0xFF44FF66 : 0xFFFF4444;
+            int dotColor = ModConfig.get().hasAnyStandardPresetEnabled() ? 0xFF44FF66 : 0xFFFF4444;
             int dotX = presetMacroButton.getX() + presetMacroButton.getWidth() - 14;
             int dotY = presetMacroButton.getY() + 6;
+            graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
+            graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
+        }
+
+        // CHANGED: Live status dot for standalone Auto Farm button
+        if (autoFarmButton != null) {
+            boolean farmOn = ModConfig.get().presetAutoFarmEnabled
+                    || AutoFarmManager.getInstance().isRunning()
+                    || AutoFarmManager.getInstance().isCalibrating();
+            int dotColor = farmOn ? 0xFF44FF66 : 0xFFFF4444;
+            int dotX = autoFarmButton.getX() + autoFarmButton.getWidth() - 14;
+            int dotY = autoFarmButton.getY() + 6;
             graphics.fill(dotX - 1, dotY - 1, dotX + 7, dotY + 7, 0xCC0D1018);
             graphics.fill(dotX, dotY, dotX + 6, dotY + 6, dotColor);
         }
@@ -501,7 +530,7 @@ public class TinyMacGzScreen extends Screen {
 
         // Info makro aktif & notifikasi (selalu aman di bawah tombol BJ Mode)
         MacroData active = MacroManager.getInstance().getCurrentMacro();
-        int infoY = Math.max(panelTop + 224, panelTop + panelHeight - 44);
+        int infoY = Math.max(panelTop + 232, panelTop + panelHeight - 44);
         graphics.text(this.font, Component.literal("Active: " + active.name + " (" + active.clickCount + " clicks)"), leftColX, infoY, 0xFF99EEFF);
 
         if (!feedbackText.isEmpty()) {

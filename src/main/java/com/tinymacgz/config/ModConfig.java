@@ -128,6 +128,8 @@ public class ModConfig {
     public String presetAutoFarmCropOverride = "AUTO";
     // Ketinggian terbang optimal otomatis (+0.42 blok di atas farmland, aman di dalam reach 4.5 blok & bawah plafon)
     public boolean presetAutoFarmOptimalFlyHeight = true;
+    // CHANGED: Global ON/OFF toggle for dynamic Auto Multi-Floor detection & transition across all farm cycle modes
+    public boolean presetAutoFarmMultiFloor = false;
     public int presetAutoFarmPitch = 74;
     public int presetAutoFarmSafeEmptySlots = 5;
     public int presetAutoFarmTurnDelayMs = 135;
@@ -404,13 +406,17 @@ public class ModConfig {
         return hasAutoFarmArea() ? (getAutoFarmMaxZ() - getAutoFarmMinZ() + 1) : 0;
     }
 
-    public boolean hasAnyPresetEnabled() {
+    // CHANGED: Separate standard Preset Macro check from Auto Farm so Main GUI shows independent status dots
+    public boolean hasAnyStandardPresetEnabled() {
         return presetAutoSellEnabled
                 || presetAutoRepairEnabled
                 || presetAutoEatEnabled
                 || presetAutoHoldEnabled
                 || presetAutoCmdEnabled
-                || presetAutoTradeEnabled
-                || presetAutoFarmEnabled;
+                || presetAutoTradeEnabled;
+    }
+
+    public boolean hasAnyPresetEnabled() {
+        return hasAnyStandardPresetEnabled() || presetAutoFarmEnabled;
     }
 }
