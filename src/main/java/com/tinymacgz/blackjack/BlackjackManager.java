@@ -156,6 +156,9 @@ public class BlackjackManager {
     private long nextPlannedBet = 100L;
     private int paroliStreak = 0;
 
+    // CHANGED: Persistent lifetime + per-tier + live session Blackjack statistics
+    private final BlackjackStats bjStats = BlackjackStats.load();
+
     // Statistik sesi (otomatis reset ke 0 setiap sesi Blackjack baru dibuka!)
     private int roundsPlayed = 0;
     private int wins = 0;
@@ -226,6 +229,32 @@ public class BlackjackManager {
 
     public BlackjackProfile getActiveProfile() {
         return activeProfile;
+    }
+
+    // CHANGED: Cached per-tier profile lookup for Statistik tab (called only in init(), never in render loop)
+    public BlackjackProfile getTierProfileCached(Minecraft mc, String rawTier) {
+        String key = resolveCurrentServerKey(mc);
+        String tier = BlackjackProfile.normalizeBetTier(rawTier);
+        String cacheKey = key + "__" + tier;
+        BlackjackProfile prof = profileCache.get(cacheKey);
+        if (prof == null) {
+            prof = BlackjackProfile.loadOrCreate(key, tier);
+            profileCache.put(cacheKey, prof);
+        }
+        return prof;
+    }
+
+    // CHANGED: Expose persistent + live session BJ statistics for BlackjackConfigScreen Statistik tab
+    public BlackjackStats getStats() {
+        return bjStats;
+    }
+
+    public void resetSessionStatsFromGui() {
+        resetSessionStatistics(ModConfig.get().bjBaseBet);
+    }
+
+    public void resetLifetimeStatsFromGui() {
+        bjStats.resetLifetime();
     }
 
     public int reimportLogIntoActiveProfile(Minecraft mc) {
@@ -1021,6 +1050,21 @@ public class BlackjackManager {
             targetProf.save();
         }
 
+        // CHANGED: Record round outcome into persistent lifetime + per-tier + session BlackjackStats
+        String roundTier = BlackjackProfile.resolveBetTier(baseBet);
+        bjStats.recordRound(
+                roundTier,
+                outcome == RoundOutcome.WIN || outcome == RoundOutcome.BLACKJACK,
+                outcome == RoundOutcome.LOSS,
+                outcome == RoundOutcome.PUSH,
+                outcome == RoundOutcome.BLACKJACK,
+                outcome == RoundOutcome.SURRENDER,
+                doubledThisRound,
+                effectiveBet,
+                deltaProfit
+        );
+        bjStats.save();
+
         this.nextPlannedBet = computeNextBet(cfg, baseBet, outcome);
 
         appendLog(String.format(
@@ -1340,6 +1384,8 @@ public class BlackjackManager {
     }
 
     private void resetSessionStatistics(long baseBet) {
+        // CHANGED: Reset transient session bucket in BlackjackStats alongside session counters
+        this.bjStats.resetSession();
         this.roundsPlayed = 0;
         this.wins = 0;
         this.losses = 0;
