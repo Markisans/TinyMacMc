@@ -847,4 +847,44 @@ public final class AutoFarmLogic {
         return safeToSellSeeds || (floorSeedItems + offhandSeeds) >= (curEmptyFarmland + 16);
     }
 
+
+    // ==================== CHANGED: HARD ZERO-SLOT VACUUM INVARIANT (NEVER CHASE LOOT WITH FULL BAG!) ====================
+
+    public enum ZeroSlotVacuumAction {
+        SELL,
+        PLANT,
+        STOP_NON_FARM,
+        EXIT_TO_PLANNER
+    }
+
+    /**
+     * Hard invariant for VACUUM_LOOT when emptySlots == 0 (physically impossible to pick up full stacks):
+     * Always resolves to SELL, PLANT, STOP_NON_FARM, or EXIT_TO_PLANNER — NEVER allows circling over loot with 0 empty slots!
+     */
+    public static ZeroSlotVacuumAction decideZeroSlotVacuumFallback(
+            boolean restockingSeedsForPlant,
+            boolean harvestOnlyMode,
+            boolean separateSeed,
+            boolean safeToSellSeeds,
+            int curEmptyFarmland,
+            int seedsInInventory,
+            int totalFarmItemsInInventory,
+            int floorSeedItems,
+            int offhandSeeds
+    ) {
+        if (totalFarmItemsInInventory <= 0) {
+            return ZeroSlotVacuumAction.STOP_NON_FARM;
+        }
+        if (!restockingSeedsForPlant && (curEmptyFarmland <= 0 || safeToSellSeeds || separateSeed)) {
+            return ZeroSlotVacuumAction.SELL;
+        }
+        if (!harvestOnlyMode && curEmptyFarmland > 0 && seedsInInventory > 0) {
+            return ZeroSlotVacuumAction.PLANT;
+        }
+        if (!restockingSeedsForPlant && (floorSeedItems + offhandSeeds) >= (curEmptyFarmland + 16)) {
+            return ZeroSlotVacuumAction.SELL;
+        }
+        return ZeroSlotVacuumAction.EXIT_TO_PLANNER;
+    }
+
 }

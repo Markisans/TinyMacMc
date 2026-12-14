@@ -2529,10 +2529,10 @@ public class AutoFarmManager {
         int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
         boolean safeSeedBudget = AutoFarmLogic.isSafeToSellActiveSeed(
                 totalMatureReady, totalEmpty, offhandBackup, getConservativeYieldPerBlock(mc));
-        // CHANGED: Pass safeSeedBudget so HARVEST sells excess carrots freely while PLANT/restock/seed-lock stays protected!
+        // CHANGED: Use explicit isPlantTarget ONLY (never stale this.phase from a finished PLANT strip during VACUUM_LOOT/PRE_SELL!)
         boolean forbidActiveSeed = AutoFarmLogic.shouldForbidActiveSeedSell(
                 this.restockingSeedsForPlant,
-                isPlantTarget || this.phase == Phase.PLANT,
+                isPlantTarget,
                 activeCrop.separateSeed,
                 totalEmpty,
                 hasPlantableRows,
@@ -6643,10 +6643,10 @@ public class AutoFarmManager {
                 }
             }
 
-            // C) Standard Vacuum Sell (only when allowed by plant-before-sell rules, e.g. curEmpty == 0 or separateSeed)
+            // C) Standard Vacuum Sell (with stale Phase.PLANT fixed; at 0 empty slots also allows selling whenever safeSell==true!)
             String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false, false, !vacPlantTasks.isEmpty());
             if (sellCmd == null && emptySlots == 0) {
-                sellCmd = pickBestSellCommandForInventory(mc, cfg, curEmpty == 0 && !this.restockingSeedsForPlant);
+                sellCmd = pickBestSellCommandForInventory(mc, cfg, !this.restockingSeedsForPlant && (curEmpty == 0 || safeSell));
             }
             if (sellCmd != null) {
                 appendFarmLog("[VACUUM_SELL] Tas penuh (" + emptySlots + " slot) saat sedot -> /" + sellCmd, false);
@@ -6654,17 +6654,54 @@ public class AutoFarmManager {
                 return;
             }
 
-            // D) True 0-slot deadlock fallback ONLY if NOT restocking & no plantable row exists & floor loot + offhand strictly covers curEmpty
-            if (emptySlots == 0 && !this.restockingSeedsForPlant && curEmpty > 0 && seedsNow > 0) {
+            // D) CHANGED: Hard 0-slot invariant — NEVER fall through to chase floating loot with a 100% full inventory!
+            if (emptySlots == 0) {
                 LootScan curLootCheck = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
-                int invCropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
-                if (AutoFarmLogic.shouldAllowEmergencyVacuumSell(emptySlots, curEmpty, curLootCheck.seedItems(), offhandSeeds, invCropCount)) {
-                    String emCmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
-                    appendFarmLog("[VACUUM_DEADLOCK_SELL] Tas 0 slot & floorSeeds=" + curLootCheck.seedItems()
-                            + " >= curEmpty=" + curEmpty + " -> /" + emCmd, false);
-                    queueSmartSell(mc, emCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                int totalFarmInv = countAllFarmItemsInventory(inv);
+                AutoFarmLogic.ZeroSlotVacuumAction action = AutoFarmLogic.decideZeroSlotVacuumFallback(
+                        this.restockingSeedsForPlant,
+                        "HARVEST".equals(cfg.presetAutoFarmCycleMode),
+                        activeCrop.separateSeed,
+                        safeSell,
+                        curEmpty,
+                        seedsNow,
+                        totalFarmInv,
+                        curLootCheck.seedItems(),
+                        offhandSeeds
+                );
+                if (action == AutoFarmLogic.ZeroSlotVacuumAction.STOP_NON_FARM) {
+                    stop(mc, "§e✦ Auto Farm berhenti: Tas penuh oleh item non-farm!", true);
                     return;
                 }
+                if (action == AutoFarmLogic.ZeroSlotVacuumAction.SELL) {
+                    String emCmd = pickBestSellCommandForInventory(mc, cfg, true);
+                    if (emCmd != null) {
+                        appendFarmLog("[VACUUM_0SLOT_SELL] Tas 0 slot -> jual paksa aman: /" + emCmd, false);
+                        queueSmartSell(mc, emCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                        return;
+                    }
+                }
+                if (action == AutoFarmLogic.ZeroSlotVacuumAction.PLANT) {
+                    for (RowProfile rp : profiles) {
+                        if (rp.emptyCount() > 0) {
+                            exhaustedPlantRows.remove(rp.rowBlk());
+                        }
+                    }
+                    if (tryInterruptForRollingPlant(mc, cfg, profiles, this.shiftDirection < 0, now, false)) {
+                        this.clearLagPanicMode = false;
+                        this.clearLagPlantOverrideUntilMs = now + 5000L;
+                        appendFarmLog("[VACUUM_0SLOT_PLANT] Tas 0 slot & kunci bibit -> tanam dulu (override 5s)!", false);
+                        return;
+                    }
+                }
+                // Guaranteed exit: never circle over drops with 0 empty slots!
+                releaseKeys(mc, true, false);
+                this.restockingSeedsForPlant = false;
+                this.clearLagPanicMode = false;
+                this.vacuumTargetEntityId = -1;
+                appendFarmLog("[VACUUM_0SLOT_EXIT] Tas 0 slot tak bisa sedot -> keluar ke planner!", false);
+                dispatchNextWorkTask(mc, cfg, now, false);
+                return;
             }
         }
 
