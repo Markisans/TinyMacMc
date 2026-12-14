@@ -530,16 +530,15 @@ public class BlackjackConfigScreen extends Screen {
         graphics.text(this.font, Component.literal("Delay Ronde Min:"), rightX, ry, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Max (ms):"), col2X, ry, 0xFFDDDDDD);
 
+        // CHANGED: Restore feedbackY guard so Auto-Loop labels & status tips never overlap Save/feedback text
+        int feedbackY = panelTop + panelHeight - 40;
         graphics.text(this.font, Component.literal("Auto-Loop Sesi:"), rightX, panelTop + 214, 0xFF66EEFF);
         graphics.text(this.font, Component.literal("Jeda Loop (dtk):"), col2X, panelTop + 214, 0xFFDDDDDD);
-        if (panelTop + 236 <= feedbackY - 2) {
-            graphics.text(this.font, Component.literal("Lock: keluar jika turun dari puncak profit."), rightX, panelTop + 228, 0xFF77AACC);
-        }
-        if (panelTop + 247 <= feedbackY - 2) {
+        if (panelTop + 250 <= feedbackY - 2) {
             boolean isChip = BlackjackManager.isGuiChipPreset(cfg.bjBaseBet);
             graphics.text(this.font, Component.literal(isChip
                     ? "Chip GUI cocok -> reset bet instan!"
-                    : "Tip: Chip $100/500/1k/5k/25k/100k."), rightX, panelTop + 239, isChip ? 0xFF55FF88 : 0xFFFFCC66);
+                    : "Tip: Chip $100/500/1k/5k/25k/100k."), rightX, panelTop + 242, isChip ? 0xFF55FF88 : 0xFFFFCC66);
         }
     }
 

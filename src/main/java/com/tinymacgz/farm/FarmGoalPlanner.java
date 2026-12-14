@@ -662,9 +662,10 @@ public final class FarmGoalPlanner {
                 return AgentPlan.sell(62.0, "Jual seluruh sisa panen sebelum pindah lantai",
                         formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
             }
+            // CHANGED: Use WorldSnapshot.seedSellToken() record accessor
             if (harvestModeExit && s.separateSeed() && s.activeSeedCount() > 0) {
                 return AgentPlan.sell(61.0, "Jual sisa bibit mode Panen sebelum pindah lantai",
-                        formatSellCommand(s.baseSellCommand(), s.seedSellName()), false);
+                        formatSellCommand(s.baseSellCommand(), s.seedSellToken()), false);
             }
         }
         boolean hasAnySeed = s.activeSeedCount() > 0 || s.offhandSeedCount() > 0;
