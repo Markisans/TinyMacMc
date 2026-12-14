@@ -22,12 +22,14 @@ import net.minecraft.world.inventory.ContainerInput;
 import net.minecraft.world.inventory.MerchantMenu;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Items;
 import net.minecraft.world.item.enchantment.Enchantment;
 import net.minecraft.world.item.enchantment.ItemEnchantments;
 import net.minecraft.world.item.trading.MerchantOffer;
 import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
@@ -68,6 +70,9 @@ public class AutoTradeManager {
         MOVE_TO_CONTAINER,
         OPEN_CONTAINER,
         LOOT_CONTAINER,
+        MOVE_TO_EMERALD_SHULKER,
+        OPEN_EMERALD_SHULKER,
+        DEPOSIT_EMERALD_SHULKER,
         MOVE_TO_VILLAGER,
         OPEN_VILLAGER,
         TRADE_IN_MERCHANT,
@@ -109,6 +114,9 @@ public class AutoTradeManager {
 
     private final Set<Long> exhaustedContainers = new HashSet<>();
     private final Set<Long> inaccessibleContainers = new HashSet<>();
+    // CHANGED (v2.3.3): Tracks Lime Shulker Boxes that are already full of Emeralds
+    private final Set<Long> fullEmeraldShulkers = new HashSet<>();
+    private int depositNoChangeTicks = 0;
     private final Set<Integer> restockLockedVillagers = new HashSet<>();
     private final Map<Integer, Long> skippedLootUntil = new HashMap<>();
     // CHANGED (v2.3.1): Prevents infinite open-close loop when bag only holds a partial stack (e.g. 10 sticks < 32 needed)
@@ -128,7 +136,10 @@ public class AutoTradeManager {
     }
 
     public boolean isExpectingContainerScreen() {
-        return isAutonomousActive() && (autoState == AutoState.OPEN_CONTAINER || autoState == AutoState.LOOT_CONTAINER);
+        return isAutonomousActive() && (autoState == AutoState.OPEN_CONTAINER
+                || autoState == AutoState.LOOT_CONTAINER
+                || autoState == AutoState.OPEN_EMERALD_SHULKER
+                || autoState == AutoState.DEPOSIT_EMERALD_SHULKER);
     }
 
     public String getHudLabel() {
@@ -139,6 +150,7 @@ public class AutoTradeManager {
         return switch (autoState) {
             case VACUUM_LOOT -> "Trade:Sedot";
             case MOVE_TO_CONTAINER, OPEN_CONTAINER, LOOT_CONTAINER -> "Trade:Peti";
+            case MOVE_TO_EMERALD_SHULKER, OPEN_EMERALD_SHULKER, DEPOSIT_EMERALD_SHULKER -> "Trade:SimpanEm";
             case MOVE_TO_VILLAGER, OPEN_VILLAGER, TRADE_IN_MERCHANT -> "Trade:Auto(" + sessionTotalTrades + ")";
             case TRANSIT_VERTICAL -> "Trade:Lantai";
             default -> "Trade:Auto";
@@ -373,7 +385,7 @@ public class AutoTradeManager {
 
         if (mc.screen != null
                 && !(mc.screen instanceof MerchantScreen)
-                && !(mc.screen instanceof AbstractContainerScreen<?> && (autoState == AutoState.OPEN_CONTAINER || autoState == AutoState.LOOT_CONTAINER))) {
+                && !(mc.screen instanceof AbstractContainerScreen<?> && isExpectingContainerScreen())) {
             releaseKeys(mc, false);
             return;
         }
@@ -381,9 +393,12 @@ public class AutoTradeManager {
         switch (autoState) {
             case DECIDE -> tickAutoDecide(mc, cfg, allRules, now);
             case VACUUM_LOOT -> tickAutoVacuumLoot(mc, cfg, allRules, now);
-            case MOVE_TO_CONTAINER -> tickAutoMoveToContainer(mc, cfg, now);
-            case OPEN_CONTAINER -> tickAutoOpenContainer(mc, cfg, now);
+            case MOVE_TO_CONTAINER -> tickAutoMoveToContainer(mc, cfg, now, AutoState.OPEN_CONTAINER);
+            case OPEN_CONTAINER -> tickAutoOpenContainer(mc, cfg, now, AutoState.LOOT_CONTAINER);
             case LOOT_CONTAINER -> tickAutoLootContainer(mc, cfg, allRules, now);
+            case MOVE_TO_EMERALD_SHULKER -> tickAutoMoveToContainer(mc, cfg, now, AutoState.OPEN_EMERALD_SHULKER);
+            case OPEN_EMERALD_SHULKER -> tickAutoOpenContainer(mc, cfg, now, AutoState.DEPOSIT_EMERALD_SHULKER);
+            case DEPOSIT_EMERALD_SHULKER -> tickAutoDepositEmeraldShulker(mc, cfg, now);
             case MOVE_TO_VILLAGER -> tickAutoMoveToVillager(mc, cfg, now);
             case OPEN_VILLAGER -> tickAutoOpenVillager(mc, cfg, now);
             case TRADE_IN_MERCHANT -> tickAutoTradeInMerchant(mc, now);
@@ -419,18 +434,37 @@ public class AutoTradeManager {
         }
         AutoTradeLogic.TradingHallZone zone = AutoTradeLogic.computeTradingHallZone(vPoints);
 
-        int curTargetTotal = countTotalTargetItems(mc.player.getInventory(), targetInputItems);
+        Inventory inv = mc.player.getInventory();
+        int curTargetTotal = countTotalTargetItems(inv, targetInputItems);
         if (needRestockBecauseInsufficient && curTargetTotal > inventoryTargetCountBeforeRestock) {
             needRestockBecauseInsufficient = false;
         }
 
+        boolean stickRuleActive = targetInputItems.contains(Items.STICK);
+        int stickCount = stickRuleActive ? countSpecificItem(inv, Items.STICK) : 0;
+        int otherInputCount = curTargetTotal - stickCount;
+        boolean hasTradableItems = AutoTradeLogic.hasEnoughInputItemsToTrade(
+                stickRuleActive, stickCount, otherInputCount, needRestockBecauseInsufficient);
+
         ItemEntity bestLoot = findNearestHallFloatingLoot(mc, zone, targetInputItems, now);
-        boolean canAcceptItem = canAcceptAnyTargetItem(mc.player.getInventory(), targetInputItems);
-        boolean hasTradableItems = curTargetTotal > 0 && !needRestockBecauseInsufficient;
+        boolean canAcceptItem = canAcceptAnyTargetItem(inv, targetInputItems);
+
+        // CHANGED (v2.3.3): Deposit Emeralds into dynamically-detected Lime Shulker Box when sticks <= 30 (before restocking!)
+        // Only deposit Emeralds if Emeralds are NOT an input item of any active trade rule!
+        boolean hasEmeraldsToDeposit = !targetInputItems.contains(Items.EMERALD) && countSpecificItem(inv, Items.EMERALD) > 0;
+        BlockPos bestLimeShulker = null;
+        BlockPos bestLimeStand = null;
+        if (hasEmeraldsToDeposit && (!hasTradableItems || !canAcceptItem || readyVillagers.isEmpty())) {
+            BlockPos[] shulkerPair = findBestAccessibleLimeShulker(mc, zone);
+            if (shulkerPair != null) {
+                bestLimeShulker = shulkerPair[0];
+                bestLimeStand = shulkerPair[1];
+            }
+        }
 
         BlockPos bestContainer = null;
         BlockPos bestContainerStand = null;
-        if (!hasTradableItems && !(bestLoot != null && canAcceptItem) && !readyVillagers.isEmpty()) {
+        if (!hasTradableItems && bestLimeShulker == null && !(bestLoot != null && canAcceptItem) && !readyVillagers.isEmpty()) {
             BlockPos[] cPair = findBestAccessibleHallContainer(mc, zone);
             if (cPair != null) {
                 bestContainer = cPair[0];
@@ -443,7 +477,9 @@ public class AutoTradeManager {
                 bestLoot != null,
                 canAcceptItem,
                 hasTradableItems,
-                bestContainer != null
+                bestContainer != null,
+                hasEmeraldsToDeposit,
+                bestLimeShulker != null
         );
 
         switch (task) {
@@ -453,6 +489,18 @@ public class AutoTradeManager {
                     "§a✔ Auto Trade selesai (" + sessionTotalTrades + "x trade): Item target di hall & peti sudah habis!", true);
             case DONE_BAG_FULL -> stopAutonomous(mc,
                     "§a✔ Auto Trade selesai (" + sessionTotalTrades + "x trade): Inventory penuh (kosongkan Emerald dulu)!", true);
+            case DEPOSIT_EMERALD -> {
+                targetContainerPos = bestLimeShulker;
+                targetStandPos = bestLimeStand;
+                depositNoChangeTicks = 0;
+                resetProgress(now);
+                if (needsVerticalTransit(mc, bestLimeStand.getY())) {
+                    startVerticalTransit(mc, bestLimeStand.getX() + 0.5, bestLimeStand.getY(), bestLimeStand.getZ() + 0.5,
+                            AutoState.MOVE_TO_EMERALD_SHULKER, now);
+                } else {
+                    transitionAuto(AutoState.MOVE_TO_EMERALD_SHULKER, now);
+                }
+            }
             case VACUUM_LOOT -> {
                 targetLootEntityId = bestLoot.getId();
                 resetProgress(now);
@@ -517,7 +565,7 @@ public class AutoTradeManager {
         driveFastToward(mc, ie.getX(), ie.getY(), ie.getZ(), true);
     }
 
-    private void tickAutoMoveToContainer(Minecraft mc, ModConfig cfg, long now) {
+    private void tickAutoMoveToContainer(Minecraft mc, ModConfig cfg, long now, AutoState nextOpenState) {
         if (targetContainerPos == null || targetStandPos == null) {
             transitionAuto(AutoState.DECIDE, now);
             return;
@@ -529,7 +577,7 @@ public class AutoTradeManager {
 
         if (cDistSq <= 3.6 * 3.6 && Math.abs(mc.player.getY() - ty) <= 1.8 && hasClearLineOfSightToBlock(mc, targetContainerPos)) {
             releaseKeys(mc, false);
-            transitionAuto(AutoState.OPEN_CONTAINER, now);
+            transitionAuto(nextOpenState, now);
             return;
         }
 
@@ -547,11 +595,11 @@ public class AutoTradeManager {
         driveFastToward(mc, tx, ty, tz, dist > 2.4);
     }
 
-    private void tickAutoOpenContainer(Minecraft mc, ModConfig cfg, long now) {
+    private void tickAutoOpenContainer(Minecraft mc, ModConfig cfg, long now, AutoState nextMenuState) {
         releaseKeys(mc, false);
         if (mc.screen instanceof AbstractContainerScreen<?> && !(mc.screen instanceof MerchantScreen)) {
-            transitionAuto(AutoState.LOOT_CONTAINER, now);
-            autoActionCooldownMs = now + 100L;
+            transitionAuto(nextMenuState, now);
+            autoActionCooldownMs = now + 120L;
             return;
         }
         if (targetContainerPos == null || !hasClearLineOfSightToBlock(mc, targetContainerPos)) {
@@ -564,10 +612,14 @@ public class AutoTradeManager {
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
-        aimAtPoint(mc, targetContainerPos.getX() + 0.5, targetContainerPos.getY() + 0.5, targetContainerPos.getZ() + 0.5);
+        double aimYOff = AutoTradeLogic.preferredContainerAimYOffset(targetContainerPos.getY(), mc.player.getBlockY());
+        double aimY = targetContainerPos.getY() + aimYOff;
+        aimAtPoint(mc, targetContainerPos.getX() + 0.5, aimY, targetContainerPos.getZ() + 0.5);
         if (now >= autoActionCooldownMs) {
-            Vec3 hitVec = new Vec3(targetContainerPos.getX() + 0.5, targetContainerPos.getY() + 0.5, targetContainerPos.getZ() + 0.5);
-            Direction face = pickFacingTowardPlayer(mc, targetContainerPos);
+            Vec3 hitVec = new Vec3(targetContainerPos.getX() + 0.5, aimY, targetContainerPos.getZ() + 0.5);
+            Direction face = (targetContainerPos.getY() < mc.player.getBlockY())
+                    ? Direction.UP
+                    : pickFacingTowardPlayer(mc, targetContainerPos);
             BlockHitResult bhr = new BlockHitResult(hitVec, face, targetContainerPos, false);
             mc.gameMode.useItemOn(mc.player, InteractionHand.MAIN_HAND, bhr);
             autoActionCooldownMs = now + 350L;
@@ -632,6 +684,83 @@ public class AutoTradeManager {
         }
         mc.player.closeContainer();
         transitionAuto(AutoState.DECIDE, now);
+    }
+
+    // CHANGED (v2.3.3): Deposits all Emeralds from player inventory (main + hotbar) into the open Lime Shulker Box!
+    private void tickAutoDepositEmeraldShulker(Minecraft mc, ModConfig cfg, long now) {
+        releaseKeys(mc, false);
+        if (!(mc.screen instanceof AbstractContainerScreen<?> cs) || cs instanceof MerchantScreen) {
+            transitionAuto(AutoState.DECIDE, now);
+            return;
+        }
+        if (now < autoActionCooldownMs) {
+            return;
+        }
+        AbstractContainerMenu menu = cs.getMenu();
+        int containerSlots = Math.max(0, menu.slots.size() - 36);
+
+        int emeraldCount = countSpecificItem(mc.player.getInventory(), Items.EMERALD);
+        if (emeraldCount <= 0) {
+            mc.player.closeContainer();
+            transitionAuto(AutoState.DECIDE, now);
+            return;
+        }
+
+        if (!canContainerAcceptItem(menu, containerSlots, Items.EMERALD)) {
+            if (targetContainerPos != null) {
+                fullEmeraldShulkers.add(targetContainerPos.asLong());
+            }
+            mc.player.closeContainer();
+            transitionAuto(AutoState.DECIDE, now);
+            return;
+        }
+
+        int pushed = 0;
+        for (int i = containerSlots; i < menu.slots.size(); i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (st.isEmpty() || !st.is(Items.EMERALD)) continue;
+            if (!canContainerAcceptItem(menu, containerSlots, Items.EMERALD)) {
+                break;
+            }
+            if (pushed < 6) {
+                try {
+                    mc.gameMode.handleContainerInput(menu.containerId, i, 0, ContainerInput.QUICK_MOVE, mc.player);
+                    pushed++;
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        int emeraldAfter = countSpecificItem(mc.player.getInventory(), Items.EMERALD);
+        if (pushed > 0 && emeraldAfter < emeraldCount) {
+            depositNoChangeTicks = 0;
+            autoActionCooldownMs = now + 90L;
+            return;
+        }
+
+        depositNoChangeTicks++;
+        if (depositNoChangeTicks < 2 && pushed > 0) {
+            autoActionCooldownMs = now + 120L;
+            return;
+        }
+
+        // Still have Emeralds but shulker stopped accepting -> mark Lime Shulker full & close cleanly
+        if (emeraldAfter > 0 && targetContainerPos != null) {
+            fullEmeraldShulkers.add(targetContainerPos.asLong());
+        }
+        mc.player.closeContainer();
+        transitionAuto(AutoState.DECIDE, now);
+    }
+
+    private boolean canContainerAcceptItem(AbstractContainerMenu menu, int containerSlots, Item item) {
+        for (int i = 0; i < containerSlots; i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (st.isEmpty()) return true;
+            if (st.is(item) && st.getCount() < st.getMaxStackSize()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private void tickAutoMoveToVillager(Minecraft mc, ModConfig cfg, long now) {
@@ -904,28 +1033,87 @@ public class AutoTradeManager {
         return (bestContainer != null && bestStand != null) ? new BlockPos[]{bestContainer, bestStand} : null;
     }
 
+    // CHANGED (v2.3.3): Restock containers exclude Lime Shulker Boxes (reserved exclusively for Emerald storage!)
     private boolean isStorageContainerBlock(BlockState st) {
-        if (st == null || st.isAir()) return false;
+        if (st == null || st.isAir() || st.is(Blocks.LIME_SHULKER_BOX)) return false;
         Block b = st.getBlock();
         return b instanceof ChestBlock || b instanceof BarrelBlock || b instanceof ShulkerBoxBlock;
     }
 
+    // CHANGED (v2.3.3): Dynamically locates the nearest accessible, non-full Lime Shulker Box anywhere in/around the trading hall!
+    private BlockPos[] findBestAccessibleLimeShulker(Minecraft mc, AutoTradeLogic.TradingHallZone zone) {
+        double radius = AutoTradeLogic.LIME_SHULKER_SEARCH_RADIUS;
+        int minX = (int) Math.floor(zone.minX() - radius);
+        int maxX = (int) Math.ceil(zone.maxX() + radius);
+        int minY = Math.max(-64, (int) Math.floor(zone.minY() - 2));
+        int maxY = Math.min(319, (int) Math.ceil(zone.maxY() + 3));
+        int minZ = (int) Math.floor(zone.minZ() - radius);
+        int maxZ = (int) Math.ceil(zone.maxZ() + radius);
+
+        BlockPos bestShulker = null;
+        BlockPos bestStand = null;
+        double bestScore = Double.POSITIVE_INFINITY;
+
+        for (int x = minX; x <= maxX; x++) {
+            for (int z = minZ; z <= maxZ; z++) {
+                mutA.set(x, minY, z);
+                if (!mc.level.hasChunkAt(mutA)) continue;
+                for (int y = minY; y <= maxY; y++) {
+                    if (!AutoTradeLogic.isWithinHallRadius(x + 0.5, y + 0.5, z + 0.5, zone, radius)) {
+                        continue;
+                    }
+                    long key = BlockPos.asLong(x, y, z);
+                    if (fullEmeraldShulkers.contains(key) || inaccessibleContainers.contains(key)) {
+                        continue;
+                    }
+                    mutA.set(x, y, z);
+                    if (!mc.level.getBlockState(mutA).is(Blocks.LIME_SHULKER_BOX)) continue;
+
+                    BlockPos stand = findAccessibleStandSpotForContainer(mc, mutA);
+                    if (stand == null) {
+                        inaccessibleContainers.add(key);
+                        continue;
+                    }
+                    double sc = AutoTradeLogic.scoreMultiFloorDistance(
+                            mc.player.getX(), mc.player.getY(), mc.player.getZ(), x + 0.5, y + 0.5, z + 0.5);
+                    if (sc < bestScore) {
+                        bestScore = sc;
+                        bestShulker = mutA.immutable();
+                        bestStand = stand;
+                    }
+                }
+            }
+        }
+        return (bestShulker != null && bestStand != null) ? new BlockPos[]{bestShulker, bestStand} : null;
+    }
+
+    // CHANGED (v2.3.2): Supports floor-sunken containers (dy = +1, e.g. chest flush with floor at Y=62, player on Y=63)
+    // and checks unobstructed line-of-sight to EITHER center (0.5) OR exposed top face (0.94)!
     private BlockPos findAccessibleStandSpotForContainer(Minecraft mc, BlockPos containerPos) {
         int cx = containerPos.getX(), cy = containerPos.getY(), cz = containerPos.getZ();
         BlockPos best = null;
-        double bestDist = Double.POSITIVE_INFINITY;
+        double bestScore = Double.POSITIVE_INFINITY;
         for (int dx = -2; dx <= 2; dx++) {
             for (int dz = -2; dz <= 2; dz++) {
-                if (dx == 0 && dz == 0) continue;
-                for (int dy = -1; dy <= 0; dy++) {
+                for (int dy = -1; dy <= 1; dy++) {
+                    if (!AutoTradeLogic.isAllowedContainerStandOffset(dx, dy, dz)) continue;
                     int sx = cx + dx, sy = cy + dy, sz = cz + dz;
                     if (!isTwoBlockAirPassable(mc, sx, sy, sz)) continue;
-                    if (!isRayUnblockedBetween(mc, sx + 0.5, sy + 1.4, sz + 0.5, cx + 0.5, cy + 0.5, cz + 0.5, containerPos)) {
+                    // Require solid walkable support below standing spot (unless flying)
+                    if (!mc.player.getAbilities().flying) {
+                        mutB.set(sx, sy - 1, sz);
+                        if (!mc.level.hasChunkAt(mutB)) continue;
+                        BlockState below = mc.level.getBlockState(mutB);
+                        if (below.isAir() || !below.blocksMotion()) continue;
+                    }
+                    if (!hasClearRayToContainerFrom(mc, sx + 0.5, sy + 1.4, sz + 0.5, containerPos)) {
                         continue;
                     }
                     double d = Math.hypot(sx + 0.5 - mc.player.getX(), sz + 0.5 - mc.player.getZ());
-                    if (d < bestDist) {
-                        bestDist = d;
+                    // Slight preference for standing beside a sunken chest rather than directly on top of it
+                    double score = d + ((dx == 0 && dz == 0) ? 0.65 : 0.0);
+                    if (score < bestScore) {
+                        bestScore = score;
                         best = new BlockPos(sx, sy, sz);
                     }
                 }
@@ -945,12 +1133,20 @@ public class AutoTradeManager {
     }
 
     private boolean hasClearLineOfSightToBlock(Minecraft mc, BlockPos targetPos) {
-        return isRayUnblockedBetween(
-                mc,
-                mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(),
-                targetPos.getX() + 0.5, targetPos.getY() + 0.5, targetPos.getZ() + 0.5,
-                targetPos
-        );
+        return hasClearRayToContainerFrom(mc, mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(), targetPos);
+    }
+
+    private boolean hasClearRayToContainerFrom(Minecraft mc, double eyeX, double eyeY, double eyeZ, BlockPos targetPos) {
+        double cx = targetPos.getX() + 0.5;
+        double cz = targetPos.getZ() + 0.5;
+        // 1. Check exposed top face first when eye is above the container (essential for sunken floor chests!)
+        if (eyeY > targetPos.getY() + 0.95) {
+            if (isRayUnblockedBetween(mc, eyeX, eyeY, eyeZ, cx, targetPos.getY() + 0.94, cz, targetPos)) {
+                return true;
+            }
+        }
+        // 2. Standard block-center check for wall/floor-standing containers
+        return isRayUnblockedBetween(mc, eyeX, eyeY, eyeZ, cx, targetPos.getY() + 0.5, cz, targetPos);
     }
 
     private boolean isRayUnblockedBetween(
@@ -1069,6 +1265,8 @@ public class AutoTradeManager {
         transitShaftPos = null;
         exhaustedContainers.clear();
         inaccessibleContainers.clear();
+        fullEmeraldShulkers.clear();
+        depositNoChangeTicks = 0;
         restockLockedVillagers.clear();
         skippedLootUntil.clear();
         needRestockBecauseInsufficient = false;
@@ -1108,6 +1306,17 @@ public class AutoTradeManager {
             }
         }
         return out;
+    }
+
+    private int countSpecificItem(Inventory inv, Item item) {
+        int total = 0;
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && st.is(item)) {
+                total += st.getCount();
+            }
+        }
+        return total;
     }
 
     private int countTotalTargetItems(Inventory inv, Set<Item> wantItems) {

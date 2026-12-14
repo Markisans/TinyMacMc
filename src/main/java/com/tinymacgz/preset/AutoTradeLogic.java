@@ -3,13 +3,17 @@ package com.tinymacgz.preset;
 import java.util.List;
 
 /**
- * Pure decision & spatial math helpers for Autonomous Auto Trade (no Minecraft dependencies).
+ * Pure decision & spatial math helpers for Autonomous Auto Trade v2.3.3 (no Minecraft dependencies).
  * Designed for multi-floor trading halls: computes dynamic villager zone bounds, enforces the strict
- * 5-block container/loot radius from the outermost villagers of the trading hall, and prioritizes
- * floating loot (racing ClearLag) -> trading ready villagers -> restocking from accessible containers.
+ * 5-block container/loot radius from outermost villagers, prioritizes ClearLag floating loot,
+ * deposits Emeralds into dynamically-detected Lime Shulker Boxes when sticks drop to <= 30 before restocking,
+ * and handles floor-sunken containers cleanly.
  */
 public final class AutoTradeLogic {
     public static final double DEFAULT_HALL_CONTAINER_RADIUS = 5.0;
+    public static final double LIME_SHULKER_SEARCH_RADIUS = 6.0;
+    // Fletcher accepts 31-32 sticks per Emerald trade; <= 30 sticks triggers Emerald deposit + restock immediately
+    public static final int STICK_MIN_TRADABLE_COUNT = 31;
 
     private AutoTradeLogic() {
     }
@@ -33,6 +37,7 @@ public final class AutoTradeLogic {
 
     public enum AutoTradeTask {
         VACUUM_LOOT,
+        DEPOSIT_EMERALD,
         TRADE_VILLAGER,
         LOOT_CONTAINER,
         DONE_ALL_LOCKED,
@@ -89,21 +94,59 @@ public final class AutoTradeLogic {
     }
 
     /**
-     * CHANGED (v2.3.1): Accepts canAcceptTargetItem (empty slots > 0 OR partial stack space for target item)
-     * so full-emerald bags NEVER infinite-loop LOOT_CONTAINER, while partial stacks can still top up!
+     * CHANGED (v2.3.3): Checks whether inventory holds enough input items to trade.
+     * For Fletcher Stick trades, sticks <= 30 (below STICK_MIN_TRADABLE_COUNT = 31) immediately count as
+     * insufficient so the bot deposits Emeralds into the Lime Shulker Box and restocks sticks without wasting a trip!
+     */
+    public static boolean hasEnoughInputItemsToTrade(
+            boolean stickRuleActive,
+            int stickCount,
+            int otherTargetInputCount,
+            boolean flaggedInsufficientAfterCheck
+    ) {
+        if (flaggedInsufficientAfterCheck) {
+            return false;
+        }
+        if (otherTargetInputCount > 0) {
+            return true;
+        }
+        if (stickRuleActive) {
+            return stickCount >= STICK_MIN_TRADABLE_COUNT;
+        }
+        return false;
+    }
+
+    /**
+     * CHANGED (v2.3.3): Deterministic task priority with dynamic Lime Shulker Emerald deposit:
+     * 1. If floating target loot exists & bag can accept it & villagers ready -> VACUUM_LOOT (race ClearLag).
+     * 2. If Emeralds need banking into an available Lime Shulker Box AND either:
+     *    - input items are exhausted/insufficient (e.g. sticks <= 30 -> empty bag BEFORE restock!), OR
+     *    - bag cannot accept more items, OR
+     *    - all villagers are locked (bank final Emeralds cleanly before stopping!)
+     *    -> DEPOSIT_EMERALD.
+     * 3. If no ready villagers left -> DONE_ALL_LOCKED.
+     * 4. If player has enough tradable items -> TRADE_VILLAGER.
+     * 5. If accessible restock container exists -> LOOT_CONTAINER (or DONE_BAG_FULL if bag is still full).
+     * 6. Otherwise -> DONE_NO_ITEMS (or DONE_BAG_FULL if floating loot couldn't fit).
      */
     public static AutoTradeTask decideNextAutonomousTask(
             boolean hasReadyVillager,
             boolean hasFloatingTargetLoot,
             boolean canAcceptTargetItem,
             boolean hasTradableItems,
-            boolean hasUncheckedAccessibleContainer
+            boolean hasUncheckedAccessibleContainer,
+            boolean hasEmeraldsToDeposit,
+            boolean hasAvailableLimeShulker
     ) {
+        if (hasReadyVillager && hasFloatingTargetLoot && canAcceptTargetItem) {
+            return AutoTradeTask.VACUUM_LOOT;
+        }
+        if (hasEmeraldsToDeposit && hasAvailableLimeShulker
+                && (!hasTradableItems || !canAcceptTargetItem || !hasReadyVillager)) {
+            return AutoTradeTask.DEPOSIT_EMERALD;
+        }
         if (!hasReadyVillager) {
             return AutoTradeTask.DONE_ALL_LOCKED;
-        }
-        if (hasFloatingTargetLoot && canAcceptTargetItem) {
-            return AutoTradeTask.VACUUM_LOOT;
         }
         if (hasTradableItems) {
             return AutoTradeTask.TRADE_VILLAGER;
@@ -125,5 +168,16 @@ public final class AutoTradeLogic {
         double dy = Math.abs(ty - py);
         double floorPenalty = (dy <= 2.2) ? 0.0 : (14.0 + dy * 2.5);
         return hDist + floorPenalty;
+    }
+
+    public static boolean isAllowedContainerStandOffset(int dx, int dy, int dz) {
+        if (dx < -2 || dx > 2 || dz < -2 || dz > 2 || dy < -1 || dy > 1) {
+            return false;
+        }
+        return !(dx == 0 && dz == 0 && dy != 1);
+    }
+
+    public static double preferredContainerAimYOffset(int containerY, int playerFeetY) {
+        return (containerY < playerFeetY) ? 0.92 : 0.50;
     }
 }
