@@ -8,19 +8,22 @@ import java.util.ArrayList;
 import java.util.List;
 
 /**
- * Layer 2 (Autonomous Brain) — Pure Java GOAP (Goal-Oriented Action Planning) + Utility AI Planner.
+ * CHANGED: Layer 2 (Deterministic Priority Rule-Based Planner) — Pure Java planner mapping an immutable WorldSnapshot
+ * to the next FarmPlan. Zero Minecraft dependencies so every priority rule and edge case can be unit-tested offline.
  *
- * Guarantees mathematical hard invariants:
- * 1. NEVER chases floating loot when emptySlots == 0 (GOAP chains SELL or PLANT first).
+ * Hard invariants:
+ * 1. NEVER chases floating loot when emptySlots == 0 (resolves via SELL or PLANT first).
  * 2. NEVER sells the last seeds required for remaining empty farmland.
- * 3. Preserves high-speed Rolling 5x5 batching (harvests full rows straight, then 1x 5x5 plant pass).
- * 4. Dynamically solves ClearLag emergencies by simulating bag capacity vs floor loot vs replant needs.
- * 5. Supports all 4 modes (FULL_MONEY, FULL, HARVEST, PLANT) + multi-floor mixed-crop towers + half-harvested resume.
+ * 3. NEVER leaves a floor (TRANSIT_FLOOR / STANDBY / STOP) while floating farm loot remains.
+ * 4. NEVER starts a new harvest row during ClearLag pre-hold (<= 32s) so 0 newly dropped loot is wiped.
+ * 5. Preserves high-speed Rolling 5x5 batching (5 full harvest rows with inline selling -> 1x 5x5 plant -> 1x fast corridor vacuum).
  */
 public final class FarmGoalPlanner {
 
     public static final int CLEARLAG_EMERGENCY_SEC = 22;
-    public static final int CLEARLAG_CAUTION_SEC = 36;
+    // CHANGED: Hard cutoff — never launch a new harvest row within 32s of ClearLag (gives full margin to vacuum/plant/sell cleanly!)
+    public static final int CLEARLAG_NO_NEW_HARVEST_SEC = 32;
+    public static final int CLEARLAG_CAUTION_SEC = 38;
 
     private FarmGoalPlanner() {
     }
@@ -100,15 +103,28 @@ public final class FarmGoalPlanner {
         return Math.max(0.28, Math.min(0.42, (clamped / 100.0) * 0.40));
     }
 
+    // CHANGED: Pure row eligibility with contiguous cluster detection (catches edge patches & half-planted rows; rejects 1-2 random regrowth!)
     public static boolean isRowHarvestEligible(RowSnapshot r, int floorMinMaturePct, boolean auditRecovery) {
-        if (r == null || r.isHarvestLocked() || r.farmSpots() <= 0) {
+        if (r == null || r.farmSpots() <= 0) {
+            return false;
+        }
+        if (auditRecovery) {
+            if (r.cycleState() == FarmWorldSnapshot.RowCycleState.EXHAUSTED) {
+                return false;
+            }
+            if (r.isHarvestLocked()) {
+                return r.maxContiguousMature() >= 4;
+            }
+            return r.matureCount() >= 3 && (r.maxContiguousMature() >= 3 || r.matureRatio() >= 0.05 || r.emptyCount() >= 4);
+        }
+        if (r.isHarvestLocked()) {
             return false;
         }
         if (r.matureCount() <= 0) {
             return r.unloadedSpots() > 0;
         }
-        if (auditRecovery) {
-            return r.matureCount() >= 3 && (r.matureRatio() >= 0.06 || r.emptyCount() >= 4);
+        if (r.maxContiguousMature() >= 5) {
+            return true;
         }
         double ratio = r.matureRatio();
         if (ratio >= computeUnlockedRowMinRatio(floorMinMaturePct)) {
@@ -166,6 +182,38 @@ public final class FarmGoalPlanner {
         int margin = Math.min(96, Math.max(16, (curEmptyFarmland + standingMatureCount) / 4));
         int needed = (int) Math.ceil((curEmptyFarmland + standingMatureCount) * 1.15) + margin;
         return (guaranteedFuture + offhandSeedCount) >= needed;
+    }
+
+    /**
+     * CHANGED: Pure decision rule for zero-stop inline background selling during HARVEST or VACUUM_LOOT!
+     */
+    public static boolean shouldFireInlineBackgroundSell(
+            boolean isVacuum,
+            boolean acquiringSeedsForPlant,
+            boolean harvestOnlyMode,
+            boolean separateSeed,
+            int emptySlots,
+            int activeCropCount,
+            int curEmptyFarmland,
+            boolean safeToSellSeeds,
+            int clearLagSec,
+            int floorSeedItems,
+            int offhandSeedCount
+    ) {
+        if (activeCropCount <= 0 || acquiringSeedsForPlant) {
+            return false;
+        }
+        int threshold = isVacuum ? 4 : 5;
+        if (emptySlots > threshold) {
+            return false;
+        }
+        if (harvestOnlyMode || separateSeed || curEmptyFarmland <= 0 || safeToSellSeeds) {
+            return true;
+        }
+        if (isVacuum && clearLagSec >= 0 && clearLagSec <= CLEARLAG_EMERGENCY_SEC) {
+            return (floorSeedItems + offhandSeedCount) >= (curEmptyFarmland + 16);
+        }
+        return false;
     }
 
     /**
@@ -234,7 +282,7 @@ public final class FarmGoalPlanner {
         return bestY;
     }
 
-    // ==================== CORE GOAP + UTILITY AI PLANNER ====================
+    // ==================== PRIORITY RULE-BASED PLANNER ====================
 
     public static AgentPlan decide(WorldSnapshot s) {
         boolean fullMoney = "FULL_MONEY".equals(s.cycleMode());
@@ -310,10 +358,11 @@ public final class FarmGoalPlanner {
             }
         }
 
-        // 5. GOAP SUB-GOAL: ACTIVE SEED ACQUISITION (when planting ran out of seeds -> NEVER sell harvested seeds!)
+        // 5. ACTIVE SEED ACQUISITION (when planting ran out of seeds -> NEVER sell harvested seeds, and NEVER harvest during ClearLag <= 32s!)
         if (!harvestOnly && s.acquiringSeedsForPlant()) {
-            if (s.activeSeedCount() >= Math.min(64, Math.max(16, curEmpty)) && !allPlantBands.isEmpty()) {
-                BandCandidate bestP = pickEdgeFirst(allPlantBands, s.preferHighToLow(), s.playerSweep(), s.playerShift());
+            List<BandCandidate> targetPlantList = !fullPlantBands.isEmpty() ? fullPlantBands : allPlantBands;
+            if (s.activeSeedCount() >= Math.min(64, Math.max(16, curEmpty)) && !targetPlantList.isEmpty()) {
+                BandCandidate bestP = pickEdgeFirst(targetPlantList, s.preferHighToLow(), s.playerSweep(), s.playerShift());
                 return toBandPlan(GoalType.PLANT_BAND, 920.0, "Bibit terisi -> langsung prioritas TANAM", bestP, true, false);
             }
             if (fullMoney && floorSeedItems > 0 && s.emptySlots() > 0) {
@@ -323,6 +372,11 @@ public final class FarmGoalPlanner {
                 BandCandidate bestP = pickEdgeFirst(allPlantBands, s.preferHighToLow(), s.playerSweep(), s.playerShift());
                 return toBandPlan(GoalType.PLANT_BAND, 910.0, "Gunakan bibit yang ada untuk tanam dulu", bestP, true, false);
             }
+            // CHANGED: Hard ClearLag <= 32s guard — NEVER start a new restock harvest within 32s of ClearLag!
+            if (fullMoney && s.clearLagSec() >= 0 && s.clearLagSec() <= CLEARLAG_NO_NEW_HARVEST_SEC) {
+                return AgentPlan.vacuum(GoalType.CLEARLAG_VACUUM, 908.0,
+                        "Tahan panen bibit baru (CL " + s.clearLagSec() + "s <= 32s)", false, true);
+            }
             List<BandCandidate> restockHarvest = !harvestBands.isEmpty() ? harvestBands : buildHarvestBands(s, true);
             if (!restockHarvest.isEmpty()) {
                 BandCandidate nearestH = pickNearest(restockHarvest, s.playerSweep(), s.playerShift());
@@ -330,7 +384,7 @@ public final class FarmGoalPlanner {
             }
         }
 
-        // 6. FULL BAG / LOW SLOT RESOLUTION (GOAP PRECONDITION FOR HARVEST & VACUUM)
+        // 6. FULL BAG / LOW SLOT RESOLUTION (PRECONDITION FOR HARVEST & VACUUM)
         if (s.emptySlots() <= Math.max(2, Math.min(s.safeEmptySlots(), s.usableSlots() / 3))) {
             // 6a. Separate-seed crop (Wheat/Beetroot): sell main crop freely anytime!
             if (s.separateSeed() && s.activeCropCount() > 0 && s.sellCommandItemSafe()) {
@@ -363,8 +417,10 @@ public final class FarmGoalPlanner {
             }
         }
 
-        // 7. CHECK IF CURRENT FLOOR IS STILL IMMATURE ON ENTRY (< Matang% & no half-harvested cluster & no empty farmland)
+        // 7. CHANGED: ONLY skip immature floor on clean entry when floor has ZERO floating loot & ZERO empty farmland!
+        int totalUnignoredLootCount = Math.max(floorLootCount, s.rawLoot() != null ? s.rawLoot().entityCount() : 0);
         boolean floorImmatureSkip = !plantOnly && s.floorTotalFarmland() > 0 && curEmpty == 0
+                && (!fullMoney || totalUnignoredLootCount == 0)
                 && s.floorMaturePct() < s.minMaturePct()
                 && !s.floorHasHalfHarvestedCluster()
                 && s.autoLoopEnabled();
@@ -372,7 +428,7 @@ public final class FarmGoalPlanner {
             return planFloorCompleteOrTransition(s, false);
         }
 
-        // 8. UTILITY-RANKED NORMAL WORKFLOW (ALL 4 MODES)
+        // 8. PRIORITY-ORDERED NORMAL WORKFLOW (ALL 4 MODES)
         // 8a. PLANT-ONLY mode
         if (plantOnly) {
             if (!allPlantBands.isEmpty()) {
@@ -394,18 +450,30 @@ public final class FarmGoalPlanner {
             return planFloorCompleteOrTransition(s, true);
         }
 
-        // 8c. FULL & FULL_MONEY — Utility Competition:
-        //     Full 5x5 Plant Band (utility 100) > ClearLag Caution Vacuum (95) > Harvest Next Full Row (80) > End-of-floor Partial Plant (70) > Cleanup Vacuum (65)
+        // 8c. CHANGED: Deterministic priority workflow for FULL & FULL_MONEY (honest priority order — zero loot wiped by ClearLag!)
+        //     1) ClearLag Caution & Pre-Hold (23..38s): vacuum all loot -> plant empty -> if <= 32s, sell or HOLD (never start new harvest!)
         if (fullMoney && s.clearLagSec() > CLEARLAG_EMERGENCY_SEC && s.clearLagSec() <= CLEARLAG_CAUTION_SEC) {
             if (floorLootCount > 0 && s.emptySlots() > 0) {
-                return AgentPlan.vacuum(GoalType.VACUUM_LOOT, 95.0, "ClearLag waspada -> sedot loot dulu", false, false);
+                return AgentPlan.vacuum(GoalType.VACUUM_LOOT, 95.0,
+                        "ClearLag " + s.clearLagSec() + "s -> sedot " + floorLootItems + " loot dulu", false, false);
             }
             if (!allPlantBands.isEmpty() && s.activeSeedCount() > 0) {
                 BandCandidate nearP = pickNearest(allPlantBands, s.playerSweep(), s.playerShift());
-                return toBandPlan(GoalType.PLANT_BAND, 92.0, "ClearLag waspada & lantai bersih -> sambil tanam", nearP, true, false);
+                return toBandPlan(GoalType.PLANT_BAND, 92.0,
+                        "ClearLag " + s.clearLagSec() + "s & lantai bersih -> sambil tanam", nearP, true, false);
+            }
+            if (s.clearLagSec() <= CLEARLAG_NO_NEW_HARVEST_SEC) {
+                if (curEmpty == 0 && s.emptySlots() <= Math.max(s.safeEmptySlots() + 2, s.usableSlots() / 2)
+                        && s.activeCropCount() > 0 && (s.separateSeed() || safeToSellSeeds)) {
+                    return AgentPlan.sell(91.0, "ClearLag " + s.clearLagSec() + "s -> jual proaktif sambil tunggu",
+                            formatSellCommand(s.baseSellCommand(), s.cropSellToken()), true);
+                }
+                return AgentPlan.vacuum(GoalType.CLEARLAG_VACUUM, 90.0,
+                        "Tahan panen baru (CL " + s.clearLagSec() + "s, lantai aman 0 loot)", false, true);
             }
         }
 
+        //     2) Full 5x5 Plant Band ALWAYS takes priority over post-plant vacuum so 5-row harvest -> 1x 5x5 plant stays unbroken!
         if (!fullPlantBands.isEmpty()) {
             BandCandidate outer5 = pickEdgeFirst(fullPlantBands, s.preferHighToLow(), s.playerSweep(), s.playerShift());
             int minSeedNeed = Math.min(64, Math.max(16, outer5.estimatedBlocks() / 3));
@@ -415,6 +483,13 @@ public final class FarmGoalPlanner {
             if (s.activeSeedCount() > 0) {
                 return toBandPlan(GoalType.PLANT_BAND, 100.0, "Pita 5x5 penuh siap -> tanam optimal 5 baris", outer5, true, false);
             }
+        }
+
+        //     3) Fast Corridor Sprint-Fly loot banking right after PLANT_BAND (or emergency entity cap >= 6500 items)
+        if (fullMoney && floorLootCount > 0 && s.emptySlots() > 0
+                && ((s.justFinishedPlantBand() && floorLootItems >= 32) || floorLootItems >= 6500)) {
+            return AgentPlan.vacuum(GoalType.VACUUM_LOOT, 96.0,
+                    "Amankan profit: sedot " + floorLootItems + " loot lantai (Corridor Sprint-Fly)", false, false);
         }
 
         if (!harvestBands.isEmpty()) {
@@ -478,7 +553,7 @@ public final class FarmGoalPlanner {
     }
 
     /**
-     * Dynamic ClearLag AI (User requirement #2):
+     * ClearLag Emergency Planner (<= 22s):
      * Evaluates bag free space vs floating loot vs empty farmland seed needs and synthesizes the highest-profit safe sequence:
      * - Bag fits all loot -> VACUUM ALL -> PLANT -> SELL
      * - Loot exceeds bag -> if floor/standing seeds guarantee replant: VACUUM/SELL -> VACUUM remainder -> PLANT -> SELL
@@ -560,6 +635,38 @@ public final class FarmGoalPlanner {
     }
 
     private static AgentPlan planFloorCompleteOrTransition(WorldSnapshot s, boolean floorFinished) {
+        // CHANGED: HARD INVARIANT #1 — Check rawLoot (100% unignored drops) so NO loot is ever left behind on floor transition!
+        FarmWorldSnapshot.LootSnapshot checkLoot = (s.rawLoot() != null && s.rawLoot().entityCount() > s.loot().entityCount())
+                ? s.rawLoot()
+                : s.loot();
+        if ("FULL_MONEY".equals(s.cycleMode()) && checkLoot.entityCount() > 0) {
+            if (s.emptySlots() > 0) {
+                return AgentPlan.vacuum(GoalType.VACUUM_LOOT, 66.0,
+                        "Wajib sedot " + checkLoot.totalItems() + " loot sebelum pindah lantai!", false, false);
+            }
+            if (s.nonSeedSellCommand() != null) {
+                return AgentPlan.sell(67.0, "Jual item sampingan agar bisa sedot sisa loot", s.nonSeedSellCommand(), false);
+            }
+            if (s.activeCropCount() > 0) {
+                return AgentPlan.sell(67.0, "Jual penuh agar bisa sedot sisa loot sebelum pindah lantai",
+                        formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
+            }
+            if (s.totalFarmItems() <= 0) {
+                return AgentPlan.simple(GoalType.STOP_ERROR, 67.0, "Tas penuh oleh item non-farm saat audit loot!");
+            }
+        }
+        // CHANGED: HARD INVARIANT #2 — Sell remaining harvest before leaving floor in BOTH HARVEST mode (where farmland stays empty) and FULL/FULL_MONEY (once planted)!
+        boolean harvestModeExit = "HARVEST".equals(s.cycleMode());
+        if ((harvestModeExit || s.floorEmptyCount() == 0) && (!s.separateSeed() || s.sellCommandItemSafe())) {
+            if (s.activeCropCount() > 0) {
+                return AgentPlan.sell(62.0, "Jual seluruh sisa panen sebelum pindah lantai",
+                        formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
+            }
+            if (harvestModeExit && s.separateSeed() && s.activeSeedCount() > 0) {
+                return AgentPlan.sell(61.0, "Jual sisa bibit mode Panen sebelum pindah lantai",
+                        formatSellCommand(s.baseSellCommand(), s.seedSellName()), false);
+            }
+        }
         boolean hasAnySeed = s.activeSeedCount() > 0 || s.offhandSeedCount() > 0;
         if (s.multiFloorEnabled()) {
             int nextReadyY = chooseNextReadyFloorY(

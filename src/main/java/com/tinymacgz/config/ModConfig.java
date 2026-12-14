@@ -240,6 +240,9 @@ public class ModConfig {
     // Server pertama yang mengimpor log lama (tanpa tag server=) agar tidak mencampur profil server lain
     public String bjLegacyLogClaimedBy = "";
     public boolean bjShowOverlayWhenManual = true;
+    // CHANGED: Auto-Loop Blackjack sessions after Stop Win is reached
+    public boolean bjAutoLoop = false;
+    public int bjLoopDelaySec = 5;
 
     public static ModConfig get() {
         return INSTANCE;
@@ -473,6 +476,8 @@ public class ModConfig {
         if (bjTrailingDrop < 0L) bjTrailingDrop = 0L;
         if (bjMinBalance < 0L) bjMinBalance = 0L;
         if (bjMaxRounds < 0) bjMaxRounds = 0;
+        if (bjLoopDelaySec < 2) bjLoopDelaySec = 2;
+        if (bjLoopDelaySec > 300) bjLoopDelaySec = 300;
         if (bjClickDelayMinMs < 150) bjClickDelayMinMs = 150;
         if (bjClickDelayMinMs > 4000) bjClickDelayMinMs = 4000;
         if (bjClickDelayMaxMs < bjClickDelayMinMs) bjClickDelayMaxMs = bjClickDelayMinMs;

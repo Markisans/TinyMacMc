@@ -3,7 +3,7 @@ package com.tinymacgz.farm;
 import java.util.List;
 
 /**
- * Layer 1 (Perception) — Pure immutable snapshot of the farm world state for the GOAP + Utility AI planner.
+ * Layer 1 (Perception) — Pure immutable snapshot of the farm world state for the deterministic rule-based planner.
  * Zero Minecraft dependencies so the entire brain can be unit-tested offline.
  */
 public final class FarmWorldSnapshot {
@@ -24,6 +24,8 @@ public final class FarmWorldSnapshot {
             int youngCount,
             int emptyCount,
             int unloadedSpots,
+            // CHANGED: Longest consecutive run of mature crops in this row (catches half-harvested & edge patches!)
+            int maxContiguousMature,
             double minMatureSweep,
             double maxMatureSweep,
             double minEmptySweep,
@@ -117,8 +119,9 @@ public final class FarmWorldSnapshot {
             int floorMaturePct,
             boolean floorHasHalfHarvestedCluster,
             List<RowSnapshot> rows,
-            // Loot & ClearLag state
+            // Loot & ClearLag state (loot = active targets; rawLoot = 100% unignored drops on floor so floor transitions NEVER leave loot behind!)
             LootSnapshot loot,
+            LootSnapshot rawLoot,
             int clearLagSec,           // -1 if unknown
             // Multi-floor atlas
             List<FloorSummary> allFloors,
@@ -128,7 +131,9 @@ public final class FarmWorldSnapshot {
             boolean acquiringSeedsForPlant,
             boolean activeSkillRunning,
             String activeGoalName,
-            int currentFloorAuditsDone
+            int currentFloorAuditsDone,
+            // CHANGED: True right after finishing a PLANT_BAND so FULL_MONEY banks loot via fast Corridor Sprint-Fly!
+            boolean justFinishedPlantBand
     ) {
         public double playerSweep() {
             return sweepAlongX ? playerX : playerZ;

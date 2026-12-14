@@ -29,7 +29,7 @@ import java.util.Locale;
 
 /**
  * CHANGED: v2.0.0 Modular Facade delegating autonomous 24/7 farming to com.tinymacgz.farm.FarmAgentEngine
- * (GOAP + Utility AI + 3D FloorAtlas + Self-Healing Watchdog) while preserving Setup Gold, Motion Calibration,
+ * (Priority Rule-Based Planner + 3D FloorAtlas + Self-Healing Watchdog) while preserving Setup Gold, Motion Calibration,
  * CE Radius Test, and all existing cross-module APIs.
  */
 public class AutoFarmManager {

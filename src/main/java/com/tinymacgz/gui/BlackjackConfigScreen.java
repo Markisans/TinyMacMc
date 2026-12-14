@@ -36,6 +36,8 @@ public class BlackjackConfigScreen extends Screen {
     private EditBox clickMaxBox;
     private EditBox roundMinBox;
     private EditBox roundMaxBox;
+    // CHANGED: Auto-Loop delay (seconds) EditBox
+    private EditBox loopDelayBox;
 
     // Pre-cached per-tier AI profiles loaded once in init() (zero disk I/O in render loop)
     private BlackjackProfile cachedLowProf;
@@ -69,6 +71,7 @@ public class BlackjackConfigScreen extends Screen {
         this.clickMaxBox = null;
         this.roundMinBox = null;
         this.roundMaxBox = null;
+        this.loopDelayBox = null;
 
         boolean inWorld = this.minecraft != null && this.minecraft.player != null;
         if (inWorld) {
@@ -305,6 +308,23 @@ public class BlackjackConfigScreen extends Screen {
         this.roundMinBox = addNumericBox(rightX, ry, halfR, "RndMin", String.valueOf(cfg.bjRoundDelayMinMs), 4);
         this.roundMaxBox = addNumericBox(col2X, ry, halfR, "RndMax", String.valueOf(cfg.bjRoundDelayMaxMs), 4);
 
+        // CHANGED: Auto-Loop Stop Win toggle + Loop Delay (sec) EditBox
+        ry += 28;
+        this.addRenderableWidget(Button.builder(
+                Component.literal("Loop Win: " + (cfg.bjAutoLoop ? "ON" : "OFF")),
+                b -> {
+                    saveFields();
+                    cfg.bjAutoLoop = !cfg.bjAutoLoop;
+                    ModConfig.save();
+                    feedbackText = cfg.bjAutoLoop
+                            ? "Auto-Loop Stop Win ON: otomatis mulai sesi baru!"
+                            : "Auto-Loop Stop Win OFF.";
+                    feedbackColor = cfg.bjAutoLoop ? 0xFF55FF77 : 0xFFFFCC44;
+                    this.rebuildWidgets();
+                }
+        ).bounds(rightX, ry, halfR, 16).build());
+        this.loopDelayBox = addNumericBox(col2X, ry, halfR, "LoopDelay", String.valueOf(cfg.bjLoopDelaySec), 3);
+
         this.addRenderableWidget(Button.builder(
                 Component.literal("Save"),
                 b -> {
@@ -366,6 +386,7 @@ public class BlackjackConfigScreen extends Screen {
         if (clickMaxBox != null) cfg.bjClickDelayMaxMs = parseIntSafe(clickMaxBox.getValue(), cfg.bjClickDelayMaxMs);
         if (roundMinBox != null) cfg.bjRoundDelayMinMs = parseIntSafe(roundMinBox.getValue(), cfg.bjRoundDelayMinMs);
         if (roundMaxBox != null) cfg.bjRoundDelayMaxMs = parseIntSafe(roundMaxBox.getValue(), cfg.bjRoundDelayMaxMs);
+        if (loopDelayBox != null) cfg.bjLoopDelaySec = parseIntSafe(loopDelayBox.getValue(), cfg.bjLoopDelaySec);
         ModConfig.save();
     }
 
@@ -509,10 +530,8 @@ public class BlackjackConfigScreen extends Screen {
         graphics.text(this.font, Component.literal("Delay Ronde Min:"), rightX, ry, 0xFFDDDDDD);
         graphics.text(this.font, Component.literal("Max (ms):"), col2X, ry, 0xFFDDDDDD);
 
-        int feedbackY = panelTop + panelHeight - 40;
-        if (panelTop + 225 <= feedbackY - 2) {
-            graphics.text(this.font, Component.literal("Isi 0 pada Stop/Lock/Saldo = nonaktif."), rightX, panelTop + 217, 0xFF8899AA);
-        }
+        graphics.text(this.font, Component.literal("Auto-Loop Sesi:"), rightX, panelTop + 214, 0xFF66EEFF);
+        graphics.text(this.font, Component.literal("Jeda Loop (dtk):"), col2X, panelTop + 214, 0xFFDDDDDD);
         if (panelTop + 236 <= feedbackY - 2) {
             graphics.text(this.font, Component.literal("Lock: keluar jika turun dari puncak profit."), rightX, panelTop + 228, 0xFF77AACC);
         }

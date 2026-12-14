@@ -54,7 +54,9 @@ public class BlackjackManager {
         WAITING_GUI_OPEN,
         IN_TABLE,
         IN_CHIP_MENU,
-        WAITING_RELAUNCH
+        WAITING_RELAUNCH,
+        // CHANGED: Auto-Loop cooldown between completed Stop-Win sessions
+        WAITING_LOOP_NEXT_SESSION
     }
 
     public enum RoundOutcome {
@@ -169,6 +171,12 @@ public class BlackjackManager {
     private double sessionProfit = 0.0;
     private double peakSessionProfit = 0.0;
     private double lastKnownBalance = -1.0;
+    // CHANGED: Blackjack Auto-Loop session tracking
+    private int loopSessionNumber = 1;
+    private int loopCompletedWins = 0;
+    private double loopCumulativeProfit = 0.0;
+    private long loopNextSessionStartMs = 0L;
+    private String lastLoopSummary = "";
     private RoundOutcome lastOutcome = RoundOutcome.NONE;
     private String statusText = "Siap";
 
@@ -183,6 +191,29 @@ public class BlackjackManager {
 
     public static BlackjackManager getInstance() {
         return INSTANCE;
+    }
+
+    /**
+     * CHANGED: Pure check deciding whether a Blackjack session stop reason qualifies for Auto-Looping.
+     * ONLY positive win targets (Stop Win or profitable Trailing Stop) may loop — NEVER Stop Loss, Min Balance, or Errors!
+     */
+    public static boolean isLoopableWinStop(boolean autoLoopEnabled, String stopReason, double sessionProfit) {
+        if (!autoLoopEnabled || stopReason == null || sessionProfit <= 0.0) {
+            return false;
+        }
+        return stopReason.contains("Target Profit") || stopReason.contains("Trailing Stop");
+    }
+
+    public int getLoopSessionNumber() {
+        return loopSessionNumber;
+    }
+
+    public int getLoopCompletedWins() {
+        return loopCompletedWins;
+    }
+
+    public double getLoopCumulativeProfit() {
+        return loopCumulativeProfit;
     }
 
     public static boolean isGuiChipPreset(long amount) {
@@ -283,12 +314,22 @@ public class BlackjackManager {
 
     // ==================== PUBLIC CONTROLS ====================
     public void startAutoSession(Minecraft mc) {
+        startAutoSessionInternal(mc, false);
+    }
+
+    private void startAutoSessionInternal(Minecraft mc, boolean isLoopContinuation) {
         if (mc == null || mc.player == null || mc.player.connection == null) {
             return;
         }
         ModConfig cfg = ModConfig.get();
         cfg.sanitize();
 
+        if (!isLoopContinuation) {
+            this.loopSessionNumber = 1;
+            this.loopCompletedWins = 0;
+            this.loopCumulativeProfit = 0.0;
+            this.lastLoopSummary = "";
+        }
         resetSessionStatistics(cfg.bjBaseBet);
         this.manualOverride = false;
         this.exitNextRound = false;
@@ -312,12 +353,16 @@ public class BlackjackManager {
         this.state = BotState.WAITING_GUI_OPEN;
         this.guiWaitStartMs = System.currentTimeMillis();
         this.statusText = "Menunggu meja ($" + formatMoney(this.pendingBetToSend) + ")...";
-        appendLog("=== BJ SESSION START [" + cfg.bjDeckModel + "-EV] | server=" + prof.serverKey
+        String loopTag = cfg.bjAutoLoop ? (" loop=#" + loopSessionNumber) : "";
+        appendLog("=== BJ SESSION START" + loopTag + " [" + cfg.bjDeckModel + "-EV] | server=" + prof.serverKey
                 + " tier=" + prof.betTier
                 + " ai=" + (cfg.bjAdaptiveLearning ? "ON(" + prof.totalRounds + "R)" : "OFF")
                 + " mode=" + cfg.bjBetMode + " base=$" + cfg.bjBaseBet + " max=$" + cfg.bjMaxBet
                 + " dealer=" + cfg.bjDealerRule + " peek=" + cfg.bjDealerPeekRule + " ===", true);
-        showToast("✦ BJ Mode dimulai (/blackjack " + this.pendingBetToSend + ") — menunggu GUI...", 0xFF55FF88, 5000L);
+        String startBanner = cfg.bjAutoLoop
+                ? ("✦ BJ Loop #" + loopSessionNumber + " dimulai (/blackjack " + this.pendingBetToSend + ")...")
+                : ("✦ BJ Mode dimulai (/blackjack " + this.pendingBetToSend + ") — menunggu GUI...");
+        showToast(startBanner, 0xFF55FF88, 5000L);
     }
 
     public void stopSession(Minecraft mc, String reason, int accentColor) {
@@ -326,6 +371,12 @@ public class BlackjackManager {
         }
         this.state = BotState.IDLE;
         this.sessionOpen = false;
+        this.loopSessionNumber = 1;
+        this.loopCompletedWins = 0;
+        this.loopCumulativeProfit = 0.0;
+        this.loopSessionNumber = 1;
+        this.loopCompletedWins = 0;
+        this.loopCumulativeProfit = 0.0;
         this.manualOverride = false;
         this.exitNextRound = false;
         this.pendingExitAfterSurrender = false;
@@ -459,6 +510,23 @@ public class BlackjackManager {
                 return;
             }
             ignoredClosingScreen = null;
+        }
+
+        // CHANGED: Handle Auto-Loop between completed Stop-Win sessions
+        if (state == BotState.WAITING_LOOP_NEXT_SESSION) {
+            if (now >= loopNextSessionStartMs) {
+                long nextBase = clampBet(cfg.bjBaseBet, cfg.bjMaxBet);
+                if (lastKnownBalance >= 0.0 && nextBase > lastKnownBalance) {
+                    stopSession(mc, "✦ BJ Loop berhenti: Saldo tidak cukup untuk sesi berikutnya!", 0xFFFF6666);
+                    return;
+                }
+                if (cfg.bjMinBalance > 0 && lastKnownBalance >= 0.0 && (lastKnownBalance - nextBase) < cfg.bjMinBalance) {
+                    stopSession(mc, "✦ BJ Loop berhenti: Saldo mendekati batas minimal $" + formatMoney(cfg.bjMinBalance) + "!", 0xFFFF6666);
+                    return;
+                }
+                startAutoSessionInternal(mc, true);
+            }
+            return;
         }
 
         // 1. Cek apakah layar MEJA BLACKJACK (54 slot) sedang terbuka
@@ -873,6 +941,36 @@ public class BlackjackManager {
                     clickSlot(mc, menu, snap.slotExitTable());
                     lastClickedFingerprint = snap.fingerprint();
                     clickRetryAfterMs = now + 2000L;
+                }
+                // CHANGED: If Auto-Loop is ON and stop was triggered by a win target -> schedule next session automatically!
+                if (isLoopableWinStop(cfg.bjAutoLoop, stopReason, sessionProfit)) {
+                    int finishedNum = this.loopSessionNumber;
+                    this.loopCompletedWins++;
+                    this.loopCumulativeProfit += this.sessionProfit;
+                    this.loopSessionNumber = finishedNum + 1;
+                    int delaySec = Math.max(2, cfg.bjLoopDelaySec);
+                    this.loopNextSessionStartMs = now + delaySec * 1000L;
+                    if (mc.screen != null) {
+                        this.ignoredClosingScreen = mc.screen;
+                    }
+                    this.sessionOpen = false;
+                    this.manualOverride = false;
+                    this.exitNextRound = false;
+                    this.pendingExitAfterSurrender = false;
+                    this.relaunchPending = false;
+                    this.switchingBetInGui = false;
+                    this.chipClickedAwaitingTable = false;
+                    this.awaitingNewRound = false;
+                    this.lastSolvedFingerprint = "";
+                    this.state = BotState.WAITING_LOOP_NEXT_SESSION;
+                    this.lastLoopSummary = "Sesi #" + finishedNum + " (" + formatSignedMoney(sessionProfit) + ")";
+                    this.statusText = "Loop #" + loopSessionNumber + " dalam " + delaySec + "s";
+                    appendLog("=== BJ LOOP SESI #" + finishedNum + " WIN (" + formatSignedMoney(sessionProfit)
+                            + ") | Total Loop=" + formatSignedMoney(loopCumulativeProfit)
+                            + " -> Sesi #" + loopSessionNumber + " dalam " + delaySec + "s ===", false);
+                    showToast("✦ BJ Loop: Sesi #" + finishedNum + " target tercapai (" + formatSignedMoney(sessionProfit)
+                            + ")! Mulai Sesi #" + loopSessionNumber + " dalam " + delaySec + "s...", 0xFF55FF88, 5000L);
+                    return;
                 }
                 int color = (stopReason.contains("Target Profit")
                         || (stopReason.contains("Trailing Stop") && sessionProfit >= 0.0))
@@ -1459,7 +1557,7 @@ public class BlackjackManager {
     }
 
     public boolean isWaitingGuiOpen() {
-        return state == BotState.WAITING_GUI_OPEN || state == BotState.WAITING_RELAUNCH;
+        return state == BotState.WAITING_GUI_OPEN || state == BotState.WAITING_RELAUNCH || state == BotState.WAITING_LOOP_NEXT_SESSION;
     }
 
     public boolean isManualOverride() {
@@ -1570,9 +1668,15 @@ public class BlackjackManager {
     }
 
     public String getHudBanner() {
+        if (state == BotState.WAITING_LOOP_NEXT_SESSION) {
+            long remSec = Math.max(0L, (loopNextSessionStartMs - System.currentTimeMillis() + 999L) / 1000L);
+            return "🔄 BJ LOOP: " + lastLoopSummary + " -> Sesi #" + loopSessionNumber
+                    + " dalam " + remSec + "s (Total: " + formatSignedMoney(loopCumulativeProfit) + ")";
+        }
         if (state == BotState.WAITING_GUI_OPEN) {
             long sec = Math.max(0L, (System.currentTimeMillis() - guiWaitStartMs) / 1000L);
-            return "⏳ BJ MODE: Menunggu Meja Blackjack (" + sec + "s)...";
+            String loopTag = ModConfig.get().bjAutoLoop ? (" [Loop #" + loopSessionNumber + "]") : "";
+            return "⏳ BJ MODE" + loopTag + ": Menunggu Meja Blackjack (" + sec + "s)...";
         }
         if (state == BotState.WAITING_RELAUNCH) {
             return "⏳ BJ MODE: Ganti bet ke $" + formatMoney(pendingBetToSend) + "...";

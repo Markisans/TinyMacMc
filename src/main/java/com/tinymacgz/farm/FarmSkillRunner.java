@@ -114,6 +114,10 @@ public final class FarmSkillRunner {
     private int consecutiveSellFails = 0;
     private double sellHoldX = Double.NaN;
     private double sellHoldZ = Double.NaN;
+    // CHANGED: Inline background sell tracking (sells on the fly without braking or leaving HARVEST/VACUUM!)
+    private long lastInlineSellCheckMs = 0L;
+    private boolean cachedInlineSellSafe = false;
+    private int cachedCurEmpty = 0;
 
     private long standbyStartMs = 0L;
 
@@ -357,6 +361,87 @@ public final class FarmSkillRunner {
         }
     }
 
+    /**
+     * CHANGED: Zero-Stop Inline Background Sell — fires /sellall inventory <crop> directly during HARVEST or VACUUM
+     * WITHOUT releasing W/Sprint/Attack, WITHOUT braking, and WITHOUT exiting the active strip!
+     */
+    private boolean tryInlineSellOrCheckCanContinue(
+            Minecraft mc,
+            ModConfig cfg,
+            FarmFloorAtlas atlas,
+            FarmAdaptiveProfiler profiler,
+            CropKind activeCrop,
+            int floorBlockY,
+            boolean sweepAlongX,
+            boolean isVacuum,
+            boolean acquiringSeedsForPlant,
+            int clearLagSec,
+            int floorSeedItems,
+            long now
+    ) {
+        Inventory inv = mc.player.getInventory();
+        int emptySlots = FarmCropTools.countEmptySlots(inv);
+        int triggerThreshold = isVacuum ? 4 : 5;
+        if (emptySlots > triggerThreshold) {
+            return true;
+        }
+        if ((now - lastInlineSellCheckMs) >= 400L || emptySlots == 0) {
+            lastInlineSellCheckMs = now;
+            int minX = cfg.getAutoFarmMinX(), maxX = cfg.getAutoFarmMaxX();
+            int minZ = cfg.getAutoFarmMinZ(), maxZ = cfg.getAutoFarmMaxZ();
+            var rows = atlas.scanAllRows(mc, minX, maxX, minZ, maxZ, floorBlockY, sweepAlongX);
+            int remMat = 0, curEmp = 0;
+            for (var r : rows) {
+                if (FarmGoalPlanner.isRowHarvestEligible(r, cfg.presetAutoFarmLoopMinMaturePct, false)) {
+                    remMat += r.matureCount();
+                }
+                if (r.cycleState() != RowCycleState.EXHAUSTED) {
+                    curEmp += r.emptyCount();
+                }
+            }
+            int offSeeds = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
+            cachedCurEmpty = curEmp;
+            cachedInlineSellSafe = FarmGoalPlanner.isSafeToSellActiveSeeds(
+                    remMat, curEmp, offSeeds, profiler.getConservativeYieldPerBlock(true));
+        }
+
+        boolean itemSafe = com.tinymacgz.preset.AutoFarmManager.isSellCommandItemSafe(cfg.presetAutoFarmSellCommand);
+        String cmdToSend = FarmCropTools.pickOtherNonSeedSellCommand(inv, cfg, activeCrop.seedItem, itemSafe);
+        if (cmdToSend == null) {
+            int activeCrops = FarmCropTools.countItemInventoryAndHotbar(inv, activeCrop.cropItem);
+            int offSeeds = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
+            boolean allowInline = FarmGoalPlanner.shouldFireInlineBackgroundSell(
+                    isVacuum,
+                    acquiringSeedsForPlant,
+                    "HARVEST".equals(cfg.presetAutoFarmCycleMode),
+                    activeCrop.separateSeed,
+                    emptySlots,
+                    activeCrops,
+                    cachedCurEmpty,
+                    cachedInlineSellSafe,
+                    clearLagSec,
+                    floorSeedItems,
+                    offSeeds
+            );
+            if (allowInline) {
+                cmdToSend = FarmGoalPlanner.formatSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+            }
+        }
+
+        long minCd = profiler.getAdaptiveSellCooldownMs();
+        if (cmdToSend != null && !cmdToSend.isEmpty() && now >= sellBackoffUntilMs && (now - lastSellCmdMs) >= minCd) {
+            if (mc.player.connection != null) {
+                mc.player.connection.sendCommand(cmdToSend);
+                lastSellCmdMs = now;
+                return true;
+            }
+        }
+        if (emptySlots == 0) {
+            return cmdToSend != null && (now - lastSellCmdMs) < 1200L;
+        }
+        return true;
+    }
+
     public SkillStatus tick(
             Minecraft mc,
             ModConfig cfg,
@@ -374,6 +459,7 @@ public final class FarmSkillRunner {
             double sweepMax,
             int clearLagSec,
             long lastShopChatSaleMs,
+            boolean acquiringSeedsForPlant,
             long now
     ) {
         return switch (mode) {
@@ -381,10 +467,10 @@ public final class FarmSkillRunner {
             case APPROACH_ENTRY -> tickApproachEntry(mc, cfg, atlas, motion, profiler, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, now);
             case STRIP_MOVE_START -> tickStripMoveStart(mc, cfg, motion, profiler, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, now);
             case STRIP_ROTATE -> tickStripRotate(mc, cfg, motion, lockedFloorY, lockedFlyY, lockedMaxFlyY, now);
-            case STRIP_EDGE_START -> tickStripEdge(mc, cfg, atlas, motion, profiler, stats, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, sweepMin, sweepMax, true, now);
-            case STRIP_SWEEP -> tickStripSweep(mc, cfg, atlas, motion, profiler, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, now);
-            case STRIP_EDGE_END -> tickStripEdge(mc, cfg, atlas, motion, profiler, stats, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, sweepMin, sweepMax, false, now);
-            case VACUUM_LOOT -> tickVacuumLoot(mc, cfg, atlas, motion, profiler, stats, activeCrop, lockedFloorY, lockedFlyY, lockedMaxFlyY, clearLagSec, now);
+            case STRIP_EDGE_START -> tickStripEdge(mc, cfg, atlas, motion, profiler, stats, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, sweepMin, sweepMax, clearLagSec, acquiringSeedsForPlant, true, now);
+            case STRIP_SWEEP -> tickStripSweep(mc, cfg, atlas, motion, profiler, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, clearLagSec, acquiringSeedsForPlant, now);
+            case STRIP_EDGE_END -> tickStripEdge(mc, cfg, atlas, motion, profiler, stats, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, sweepMin, sweepMax, clearLagSec, acquiringSeedsForPlant, false, now);
+            case VACUUM_LOOT -> tickVacuumLoot(mc, cfg, atlas, motion, profiler, stats, activeCrop, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, sweepAlongX, clearLagSec, acquiringSeedsForPlant, now);
             case SELL_INVENTORY -> tickSellInventory(mc, cfg, motion, profiler, lockedFloorY, lockedFlyY, lockedMaxFlyY, lastShopChatSaleMs, now);
             case TRANSIT_TO_SHAFT -> tickTransitHorizontal(mc, cfg, motion, profiler, lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY, false, now);
             case TRANSIT_VERTICAL -> tickTransitVertical(mc, motion, now);
@@ -613,6 +699,7 @@ public final class FarmSkillRunner {
             FarmAdaptiveProfiler profiler, AutoFarmStats stats, CropKind activeCrop,
             int floorBlockY, double floorY, double flyY, double maxFlyY,
             boolean sweepAlongX, double sweepMin, double sweepMax,
+            int clearLagSec, boolean acquiringSeedsForPlant,
             boolean isStartEdge, long now
     ) {
         if (stripIsPlant && FarmCropTools.countItemAllSlots(mc, activeCrop.seedItem) <= 0) {
@@ -620,7 +707,8 @@ public final class FarmSkillRunner {
             mode = SkillMode.NONE;
             return SkillStatus.NEED_REPLAN;
         }
-        if (!stripIsPlant && FarmCropTools.countEmptySlots(mc.player.getInventory()) <= 1) {
+        if (!stripIsPlant && !tryInlineSellOrCheckCanContinue(mc, cfg, atlas, profiler, activeCrop,
+                floorBlockY, sweepAlongX, false, acquiringSeedsForPlant, clearLagSec, 0, now)) {
             motion.releaseKeys(mc, true, false);
             mode = SkillMode.NONE;
             return SkillStatus.NEED_REPLAN;
@@ -674,20 +762,23 @@ public final class FarmSkillRunner {
     private SkillStatus tickStripSweep(
             Minecraft mc, ModConfig cfg, FarmFloorAtlas atlas, FarmMotionController motion, FarmAdaptiveProfiler profiler,
             CropKind activeCrop, int floorBlockY, double floorY, double flyY, double maxFlyY,
-            boolean sweepAlongX, long now
+            boolean sweepAlongX, int clearLagSec, boolean acquiringSeedsForPlant, long now
     ) {
         if (stripIsPlant && FarmCropTools.countItemAllSlots(mc, activeCrop.seedItem) <= 0) {
             motion.releaseKeys(mc, true, false);
             mode = SkillMode.NONE;
             return SkillStatus.NEED_REPLAN;
         }
-        if (!stripIsPlant && FarmCropTools.countEmptySlots(mc.player.getInventory()) <= 1) {
+        // CHANGED: Zero-stop inline background selling during HARVEST (sells on the fly at <=5 empty slots without braking or bablas!)
+        if (!stripIsPlant && !tryInlineSellOrCheckCanContinue(mc, cfg, atlas, profiler, activeCrop,
+                floorBlockY, sweepAlongX, false, acquiringSeedsForPlant, clearLagSec, 0, now)) {
             motion.releaseKeys(mc, true, false);
             mode = SkillMode.NONE;
             return SkillStatus.NEED_REPLAN;
         }
 
         double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
+        double distFromStart = Math.abs(curSw - stripStartSweep);
         double remSw = (stripEndSweep - curSw) * stripSweepDir;
         Vec3 vel = mc.player.getDeltaMovement();
         double velSw = (sweepAlongX ? vel.x : vel.z) * stripSweepDir;
@@ -712,7 +803,9 @@ public final class FarmSkillRunner {
 
         float lockedYaw = FarmMotionController.getSweepYaw(sweepAlongX, stripSweepDir);
         float aimPitch = (float) cfg.presetAutoFarmPitch;
-        if (remSw < 2.2) aimPitch = Math.min(82.0F, aimPitch + 8.0F);
+        if (distFromStart < 1.8 || remSw < 2.2) {
+            aimPitch = Math.min(84.0F, Math.max(aimPitch + 10.0F, 80.0F));
+        }
 
         motion.applyFlyAltitudeControl(mc, floorY, flyY, maxFlyY, stripIsPlant, "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode), now);
 
@@ -728,15 +821,17 @@ public final class FarmSkillRunner {
         boolean isFlying = mc.player.getAbilities().flying;
         double brake = profiler.getBrakeTicks(cfg, isFlying);
         double sprintLead = profiler.getSprintLead(cfg, isFlying);
+        boolean obsAhead = !stripIsPlant && atlas.hasObstacleAheadOnRow(
+                sweepAlongX, curSw, stripSweepDir, stripFlightShift, 0.5, (effH <= 1) ? 2.2 : 4.0);
 
         boolean holdForShift = stripIsPlant && isFlying && (!mc.options.keyShift.isDown() || !mc.player.isShiftKeyDown());
         boolean allowSprint = false;
         if (!holdForShift && !"WALK".equals(cfg.presetAutoFarmMoveMode) && !stripSlowRevisit && (remSw - velSw * brake) > sprintLead) {
             if (!stripIsPlant && effH <= 1 && isFlying) {
-                harvest1x1Sprinting = AutoFarmLogic.shouldSprintHarvest1x1(false, false, velSw, harvest1x1Sprinting);
+                harvest1x1Sprinting = AutoFarmLogic.shouldSprintHarvest1x1(false, obsAhead, velSw, harvest1x1Sprinting);
                 allowSprint = harvest1x1Sprinting;
             } else {
-                allowSprint = !stripIsPlant || effP >= 3;
+                allowSprint = (!stripIsPlant && !obsAhead) || (stripIsPlant && effP >= 3);
             }
         }
 
@@ -814,30 +909,58 @@ public final class FarmSkillRunner {
         return SkillStatus.COMPLETED;
     }
 
+    // CHANGED: Full-speed Corridor Rail-Lock Sprint-Fly Vacuum + Zero-Stop Inline Background Selling!
     private SkillStatus tickVacuumLoot(
             Minecraft mc, ModConfig cfg, FarmFloorAtlas atlas, FarmMotionController motion,
             FarmAdaptiveProfiler profiler, AutoFarmStats stats, CropKind activeCrop,
-            double floorY, double flyY, double maxFlyY, int clearLagSec, long now
+            int floorBlockY, double floorY, double flyY, double maxFlyY,
+            boolean sweepAlongX, int clearLagSec, boolean acquiringSeedsForPlant, long now
     ) {
         mc.options.keyAttack.setDown(false);
         mc.options.keyUse.setDown(false);
-
-        int emptySlots = FarmCropTools.countEmptySlots(mc.player.getInventory());
-        if (emptySlots == 0) {
-            motion.releaseKeys(mc, true, false);
-            mode = SkillMode.NONE;
-            return SkillStatus.NEED_REPLAN;
-        }
 
         LootSnapshot scan = atlas.scanFloorLoot(
                 mc, cfg.getAutoFarmMinX(), cfg.getAutoFarmMaxX(), cfg.getAutoFarmMinZ(), cfg.getAutoFarmMaxZ(),
                 floorY, activeCrop, vacuumIgnored, now);
 
+        // CHANGED: Zero-stop inline sell during VACUUM_LOOT — if 0-slot inline sell was JUST sent (< 900ms),
+        //          hover briefly for server packet ack instead of aborting to a duplicate SELL_INVENTORY!
+        if (!tryInlineSellOrCheckCanContinue(mc, cfg, atlas, profiler, activeCrop,
+                floorBlockY, sweepAlongX, true, acquiringSeedsForPlant, clearLagSec, scan.seedItems(), now)) {
+            motion.releaseKeys(mc, true, false);
+            mode = SkillMode.NONE;
+            return SkillStatus.NEED_REPLAN;
+        }
+        int emptySlots = FarmCropTools.countEmptySlots(mc.player.getInventory());
+        if (emptySlots == 0) {
+            if ((now - lastSellCmdMs) < 900L) {
+                motion.applyRawMovementKeys(mc, false, false, false, false, false);
+                motion.applyFlyAltitudeControl(mc, floorY, flyY, maxFlyY, false, true, now);
+                return SkillStatus.RUNNING;
+            }
+            motion.releaseKeys(mc, true, false);
+            mode = SkillMode.NONE;
+            return SkillStatus.NEED_REPLAN;
+        }
+
+        if (scan.drops().isEmpty() && !vacuumIgnored.isEmpty()) {
+            // CHANGED: Re-check unignored floor loot so temporarily banned items are retried instead of left behind!
+            LootSnapshot rawCheck = atlas.scanFloorLoot(
+                    mc, cfg.getAutoFarmMinX(), cfg.getAutoFarmMaxX(), cfg.getAutoFarmMinZ(), cfg.getAutoFarmMaxZ(),
+                    floorY, activeCrop, null, now);
+            if (!rawCheck.drops().isEmpty()) {
+                vacuumIgnored.clear();
+                scan = rawCheck;
+            }
+        }
+
         if (scan.drops().isEmpty()) {
             motion.releaseKeys(mc, true, false);
-            if (activePlan != null && activePlan.urgentClearLag() && clearLagSec >= 0 && clearLagSec <= FarmGoalPlanner.CLEARLAG_EMERGENCY_SEC) {
+            // CHANGED: Hold smoothly across the full ClearLag pre-hold window (<= 32s) without 20Hz replan churn!
+            if (activePlan != null && activePlan.urgentClearLag()
+                    && clearLagSec >= 0 && clearLagSec <= FarmGoalPlanner.CLEARLAG_NO_NEW_HARVEST_SEC) {
                 motion.applyFlyAltitudeControl(mc, floorY, flyY, maxFlyY, false, true, now);
-                if ((now - vacuumLastProgressMs) >= 600L) {
+                if ((now - vacuumLastProgressMs) >= 750L) {
                     vacuumLastProgressMs = now;
                     return SkillStatus.NEED_REPLAN;
                 }
@@ -858,46 +981,168 @@ public final class FarmSkillRunner {
         vacuumLastCount = scan.entityCount();
 
         boolean urgent = activePlan != null && activePlan.urgentClearLag();
-        if (!urgent && (now - vacuumLastPickupMs) > 10_000L) {
+        if (!urgent && (now - vacuumLastPickupMs) > 12_000L) {
             motion.releaseKeys(mc, true, false);
             mode = SkillMode.NONE;
             return SkillStatus.COMPLETED;
         }
 
-        if (emptySlots <= 1 && scan.estimatedStacks() >= 2 && (now - vacuumLastProgressMs) >= 400L) {
-            motion.releaseKeys(mc, true, false);
-            mode = SkillMode.NONE;
-            return SkillStatus.NEED_REPLAN;
+        double px = mc.player.getX(), pz = mc.player.getZ();
+        Vec3 vel = mc.player.getDeltaMovement();
+        double spSq = vel.x * vel.x + vel.z * vel.z;
+        double headX, headZ;
+        if (spSq > 0.01) {
+            double sp = Math.sqrt(spSq);
+            headX = vel.x / sp;
+            headZ = vel.z / sp;
+        } else {
+            double yr = Math.toRadians(mc.player.getYRot());
+            headX = -Math.sin(yr);
+            headZ = Math.cos(yr);
         }
 
-        double px = mc.player.getX(), pz = mc.player.getZ();
-        LootDrop best = scan.drops().get(0);
-        double bestDist = Double.POSITIVE_INFINITY;
+        List<LootDrop> candidates = new ArrayList<>();
         for (LootDrop d : scan.drops()) {
-            double dist = Math.hypot(d.x() - px, d.z() - pz);
-            if (dist < bestDist) {
-                bestDist = dist;
-                best = d;
+            if (Math.hypot(d.x() - px, d.z() - pz) > 1.15) {
+                candidates.add(d);
+            }
+        }
+        if (candidates.isEmpty()) {
+            candidates = scan.drops();
+        }
+
+        LootDrop nearest = candidates.get(0);
+        double bestScore = Double.POSITIVE_INFINITY;
+        for (LootDrop d : candidates) {
+            double tdx = d.x() - px, tdz = d.z() - pz;
+            double dDist = Math.hypot(tdx, tdz);
+            double cosAng = (tdx * headX + tdz * headZ) / Math.max(0.001, dDist);
+            double sc = dDist * (1.0 + 0.45 * (1.0 - cosAng));
+            if (sc < bestScore) {
+                bestScore = sc;
+                nearest = d;
             }
         }
 
-        if (best.entityId() != vacuumTargetId) {
-            vacuumTargetId = best.entityId();
-            vacuumBestDist = bestDist;
+        double dx = nearest.x() - px;
+        double dz = nearest.z() - pz;
+        double dist = Math.hypot(dx, dz);
+
+        if (nearest.entityId() != vacuumTargetId) {
+            vacuumTargetId = nearest.entityId();
+            vacuumBestDist = dist;
             vacuumLastProgressMs = now;
-        } else if (bestDist < vacuumBestDist - 0.30) {
-            vacuumBestDist = bestDist;
+        } else if (dist < vacuumBestDist - 0.35) {
+            vacuumBestDist = dist;
             vacuumLastProgressMs = now;
-        } else if ((now - vacuumLastProgressMs) > 2200L) {
-            vacuumIgnored.put(best.entityId(), now + AutoFarmLogic.computeVacuumBanMs(urgent));
+        } else if ((now - vacuumLastProgressMs) > 2400L) {
+            vacuumIgnored.put(nearest.entityId(), now + AutoFarmLogic.computeVacuumBanMs(urgent));
             vacuumTargetId = -1;
             vacuumBestDist = Double.POSITIVE_INFINITY;
             return SkillStatus.RUNNING;
         }
 
-        float yaw = (float) Math.toDegrees(Math.atan2(-(best.x() - px), (best.z() - pz)));
-        double brake = profiler.getBrakeTicks(cfg, mc.player.getAbilities().flying) * 0.45;
-        motion.driveHorizontal4Way(mc, cfg, best.x(), best.z(), brake, bestDist > 1.6, yaw, 42.0F);
+        double pSweep = sweepAlongX ? px : pz;
+        double pShift = sweepAlongX ? pz : px;
+        double nSweep = sweepAlongX ? nearest.x() : nearest.z();
+        double nShift = sweepAlongX ? nearest.z() : nearest.x();
+        int laneDir = (nSweep >= pSweep) ? 1 : -1;
+
+        double laneShiftSum = nShift;
+        int laneCount = 1;
+        double laneMaxFwd = Math.max(0.0, (nSweep - pSweep) * laneDir);
+        for (LootDrop o : scan.drops()) {
+            if (o.entityId() == nearest.entityId()) continue;
+            double oSw = sweepAlongX ? o.x() : o.z();
+            double oSh = sweepAlongX ? o.z() : o.x();
+            double oFwd = (oSw - pSweep) * laneDir;
+            double oLat = Math.abs(oSh - nShift);
+            if (oFwd > 0.5 && oFwd <= 28.0 && oLat <= 1.65) {
+                laneCount++;
+                laneShiftSum += oSh;
+                if (oFwd > laneMaxFwd) laneMaxFwd = oFwd;
+            }
+        }
+
+        boolean inStraightLane = (laneCount >= 2)
+                && Math.abs(nShift - pShift) <= 2.4
+                && ((nSweep - pSweep) * laneDir) > 0.3;
+
+        boolean pressUp, pressDown, pressLeft, pressRight, allowSprint;
+        if (inStraightLane) {
+            float laneYaw = FarmMotionController.getSweepYaw(sweepAlongX, laneDir);
+            motion.smoothLook(mc, laneYaw, 48.0F, 0.45F);
+
+            double yawRad = Math.toRadians(laneYaw);
+            double fwdX = -Math.sin(yawRad), fwdZ = Math.cos(yawRad);
+            double rightX = -Math.cos(yawRad), rightZ = -Math.sin(yawRad);
+
+            double avgShift = laneShiftSum / laneCount;
+            double targetShift = AutoFarmLogic.computeCorridorTargetShift(nShift, avgShift, 0.50);
+            double latDx = sweepAlongX ? 0.0 : (targetShift - pShift);
+            double latDz = sweepAlongX ? (targetShift - pShift) : 0.0;
+            double latErr = latDx * rightX + latDz * rightZ;
+
+            double velFwd = vel.x * fwdX + vel.z * fwdZ;
+            double velLat = vel.x * rightX + vel.z * rightZ;
+            boolean hasCont = laneMaxFwd > 2.5;
+            double brake = hasCont ? 0.0 : (profiler.getBrakeTicks(cfg, mc.player.getAbilities().flying) * 0.45);
+            double predFwd = laneMaxFwd - velFwd * brake;
+            double predRight = latErr - velLat * 1.15;
+
+            pressUp = hasCont || predFwd > 0.15;
+            pressDown = false;
+            pressRight = predRight > 0.25;
+            pressLeft = predRight < -0.25;
+            allowSprint = pressUp && !"WALK".equals(cfg.presetAutoFarmMoveMode) && (hasCont || laneMaxFwd > 1.4);
+        } else {
+            float rawYaw = (float) Math.toDegrees(Math.atan2(-dx, dz));
+            double rawRad = Math.toRadians(rawYaw);
+            double rfX = -Math.sin(rawRad), rfZ = Math.cos(rawRad);
+            double rrX = -Math.cos(rawRad), rrZ = -Math.sin(rawRad);
+
+            double aimX = nearest.x(), aimZ = nearest.z();
+            double bestAhead = dist;
+            boolean hasCont = false;
+            for (LootDrop o : scan.drops()) {
+                if (o.entityId() == nearest.entityId()) continue;
+                double odx = o.x() - px, odz = o.z() - pz;
+                double oFwd = odx * rfX + odz * rfZ;
+                double oLat = Math.abs(odx * rrX + odz * rrZ);
+                if (oFwd > dist + 0.5 && oFwd < dist + 20.0 && oLat <= 1.8) {
+                    hasCont = true;
+                    if (oFwd > bestAhead) {
+                        bestAhead = oFwd;
+                        aimX = o.x();
+                        aimZ = o.z();
+                    }
+                }
+            }
+
+            float desiredYaw = (dist < 1.8 && !hasCont)
+                    ? mc.player.getYRot()
+                    : (float) Math.toDegrees(Math.atan2(-(aimX - px), (aimZ - pz)));
+            motion.smoothLook(mc, desiredYaw, 46.0F, 0.42F);
+
+            double yawRad = Math.toRadians(mc.player.getYRot());
+            double fwdX = -Math.sin(yawRad), fwdZ = Math.cos(yawRad);
+            double rightX = -Math.cos(yawRad), rightZ = -Math.sin(yawRad);
+            double errFwd = dx * fwdX + dz * fwdZ;
+            double errRight = dx * rightX + dz * rightZ;
+            double velFwd = vel.x * fwdX + vel.z * fwdZ;
+            double velRight = vel.x * rightX + vel.z * rightZ;
+            double brake = hasCont ? 0.0 : (profiler.getBrakeTicks(cfg, mc.player.getAbilities().flying) * 0.45);
+            double predFwd = errFwd - velFwd * brake;
+            double predRight = errRight - velRight * 1.05;
+
+            pressUp = hasCont || predFwd > 0.12;
+            pressDown = !hasCont && predFwd < -0.35;
+            pressRight = predRight > 0.25;
+            pressLeft = predRight < -0.25;
+            allowSprint = pressUp && !"WALK".equals(cfg.presetAutoFarmMoveMode) && (hasCont || dist > 1.45);
+        }
+
+        motion.applyRawMovementKeys(mc, pressUp, pressDown, pressLeft, pressRight, allowSprint);
         motion.applyFlyAltitudeControl(mc, floorY, flyY, maxFlyY, false, true, now);
         return SkillStatus.RUNNING;
     }
@@ -915,12 +1160,24 @@ public final class FarmSkillRunner {
         }
         motion.applyFlyAltitudeControl(mc, floorY, flyY, maxFlyY, false, false, now);
 
+        Inventory invCheck = mc.player.getInventory();
+        int preEmpNow = FarmCropTools.countEmptySlots(invCheck);
+        int preFarmNow = FarmCropTools.countAllFarmItemsInventory(invCheck);
         long minCd = profiler.getAdaptiveSellCooldownMs();
         if (sellSentMs == 0L) {
+            // CHANGED: If a recent inline background sell already cleared the inventory while waiting for cooldown, complete immediately!
+            if (preEmpNow > sellEmptyBefore || preFarmNow < sellFarmItemsBefore
+                    || (lastSellCmdMs > 0L && lastShopChatSaleMs >= lastSellCmdMs && preEmpNow >= 6)) {
+                consecutiveSellFails = 0;
+                sellBackoffUntilMs = 0L;
+                profiler.recordSellSuccess();
+                mode = SkillMode.NONE;
+                return SkillStatus.COMPLETED;
+            }
             if (now >= sellBackoffUntilMs && (now - lastSellCmdMs) >= minCd) {
                 if (mc.player.connection != null) {
-                    sellEmptyBefore = FarmCropTools.countEmptySlots(mc.player.getInventory());
-                    sellFarmItemsBefore = FarmCropTools.countAllFarmItemsInventory(mc.player.getInventory());
+                    sellEmptyBefore = preEmpNow;
+                    sellFarmItemsBefore = preFarmNow;
                     mc.player.connection.sendCommand(sellCmd);
                     lastSellCmdMs = now;
                     sellSentMs = now;

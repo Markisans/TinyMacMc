@@ -418,7 +418,7 @@ public final class FarmMotionController {
             }
         }
         if (cropPos == null && effHStep <= 1) {
-            cropPos = findRowAssistMatureCrop(mc, atlas, floorBlockY, sweepAlongX, sweepDir, rowLowBlk, rowHighBlk, activeShift);
+            cropPos = findRowAssistMatureCrop(mc, atlas, floorBlockY, sweepAlongX, sweepDir, rowLowBlk, rowHighBlk, activeShift, now);
             usedRowAssist = (cropPos != null);
         }
         if (cropPos == null) {
@@ -456,6 +456,7 @@ public final class FarmMotionController {
         return true;
     }
 
+    // CHANGED: Trailing-to-front (-1..+4) scan with 105ms lastHarvestPos ack skip so high-speed 1x1 Sprint-Fly catches 100% of crops including both walls!
     private BlockPos findRowAssistMatureCrop(
             Minecraft mc,
             FarmFloorAtlas atlas,
@@ -464,16 +465,16 @@ public final class FarmMotionController {
             int sweepDir,
             int rowLowBlk,
             int rowHighBlk,
-            double activeShift
+            double activeShift,
+            long now
     ) {
         int cropY = floorBlockY + 1;
         double px = mc.player.getX(), py = mc.player.getEyeY(), pz = mc.player.getZ();
         int rowBlk = Math.max(rowLowBlk, Math.min(rowHighBlk, (int) Math.floor(activeShift)));
         int pSw = (int) Math.floor(sweepAlongX ? px : pz);
+        double maxReachSq = 4.05 * 4.05;
 
-        BlockPos best = null;
-        double bestDistSq = 4.05 * 4.05;
-        for (int d = -1; d <= 3; d++) {
+        for (int d = -1; d <= 4; d++) {
             int s = pSw + d * sweepDir;
             int bx = sweepAlongX ? s : rowBlk;
             int bz = sweepAlongX ? rowBlk : s;
@@ -481,17 +482,22 @@ public final class FarmMotionController {
             if (!mc.level.hasChunkAt(mutPos)) continue;
             BlockState ast = mc.level.getBlockState(mutPos);
             if (!FarmCropTools.isMatureCropState(ast) || FarmCropTools.isWaterCoverState(ast)) continue;
-            atlas.markCellFarmland(bx, bz);
+            if (lastHarvestPos != null
+                    && lastHarvestPos.getX() == bx
+                    && lastHarvestPos.getY() == cropY
+                    && lastHarvestPos.getZ() == bz
+                    && (now - lastHarvestClickMs) < 105L) {
+                continue;
+            }
             double dx = (bx + 0.5) - px;
             double dy = (cropY + 0.25) - py;
             double dz = (bz + 0.5) - pz;
-            double distSq = dx * dx + dy * dy + dz * dz;
-            if (distSq < bestDistSq) {
-                bestDistSq = distSq;
-                best = mutPos.immutable();
+            if ((dx * dx + dy * dy + dz * dz) <= maxReachSq) {
+                atlas.markCellFarmland(bx, bz);
+                return mutPos.immutable();
             }
         }
-        return best;
+        return null;
     }
 
     public boolean tryFirePlantClick(Minecraft mc, ModConfig cfg, int plantStep, long intervalMs, long now) {
@@ -565,6 +571,19 @@ public final class FarmMotionController {
         } finally {
             injectingClick = false;
         }
+    }
+
+    // CHANGED: Direct rail-locked movement helper for high-speed Corridor Sprint-Fly Vacuum (zero camera wobble!)
+    public void applyRawMovementKeys(Minecraft mc, boolean up, boolean down, boolean left, boolean right, boolean sprint) {
+        mc.options.keyUp.setDown(up);
+        mc.options.keyDown.setDown(down);
+        mc.options.keyLeft.setDown(left);
+        mc.options.keyRight.setDown(right);
+        mc.options.keySprint.setDown(sprint);
+        if (mc.player != null) {
+            mc.player.setSprinting(sprint);
+        }
+        keysControlled = true;
     }
 
     public static float getSweepYaw(boolean sweepAlongX, int sweepDir) {

@@ -136,10 +136,8 @@ public final class AutoFarmWatchdog {
         lastZ = pz;
         lastDim = dim;
 
-        if (!jumpedFar && nearFarm) {
-            return false;
-        }
-        if (!jumpedFar && !nearFarm) {
+        // CHANGED: Only trigger contextual teleport recovery when player actually jumped OUTSIDE the farm!
+        if (!jumpedFar || nearFarm) {
             return false;
         }
 

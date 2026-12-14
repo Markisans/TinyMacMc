@@ -39,10 +39,10 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * Layer 0 (Agentic AI Orchestrator) — 4-Phase Autonomous Loop:
+ * Layer 0 (Modular Auto-Farm Engine) — 4-Phase Autonomous Loop:
  * 1. Watchdog & external guard checks (contextual teleport /back, reconnect resume, durability emergency).
  * 2. Build fresh immutable FarmWorldSnapshot (Perception + 3D FloorAtlas + ClearLag Scoreboard).
- * 3. Execute active skill OR invoke FarmGoalPlanner (GOAP + Utility AI) when replanning is needed.
+ * 3. Execute active skill OR invoke FarmGoalPlanner (Priority Rule-Based Planner) when replanning is needed.
  * 4. Record live stats, adaptive profiling, and structured debug log (autofarm.log).
  */
 public final class FarmAgentEngine {
@@ -70,6 +70,8 @@ public final class FarmAgentEngine {
     private boolean sessionInitialized = false;
     private boolean afkGuardCleanActive = false;
     private boolean acquiringSeedsForPlant = false;
+    // CHANGED: Triggers immediate Corridor Sprint-Fly loot banking right after finishing a PLANT_BAND in FULL_MONEY!
+    private boolean justFinishedPlantBand = false;
     private CropKind activeCrop = CropKind.CARROT;
     private int fullMoneyPickaxeSlot = -1;
     private int fullMoneyHoeSlot = -1;
@@ -177,7 +179,7 @@ public final class FarmAgentEngine {
             sessionInitialized = false;
             running = false;
             appendLog("[WATCHDOG] Gangguan terdeteksi (" + FarmCropTools.stripColors(reason) + ") -> auto-restart dalam 1.8s!", false);
-            notifyFarm(mc, "§e✦ Watchdog AI: Memulihkan & melanjutkan Auto Farm otomatis...", 0xFFFFCC44, 3500L);
+            notifyFarm(mc, "§e✦ Watchdog: Memulihkan & melanjutkan Auto Farm otomatis...", 0xFFFFCC44, 3500L);
             return;
         }
         stopInternal(mc, reason, ringBell, false);
@@ -189,6 +191,7 @@ public final class FarmAgentEngine {
         sessionInitialized = false;
         afkGuardCleanActive = false;
         acquiringSeedsForPlant = false;
+        justFinishedPlantBand = false;
         lastStatsTickMs = 0L;
         stats.save();
         if (disableConfigToggle) {
@@ -223,7 +226,7 @@ public final class FarmAgentEngine {
         sessionInitialized = false;
         watchdog.triggerContextualTeleportRecovery(now, "Teleport ke luar ladang (non-staff)");
         appendLog("[WATCHDOG] Teleport kontekstual (tanpa Staff/Captcha) -> tunggu 8s lalu /back otomatis!", false);
-        notifyFarm(mc, "§b✦ Watchdog AI: Terdeteksi teleport event/lobby — auto /back dalam 8s...", 0xFF66EEFF, 4500L);
+        notifyFarm(mc, "§b✦ Watchdog: Terdeteksi teleport event/lobby — auto /back dalam 8s...", 0xFF66EEFF, 4500L);
     }
 
     public boolean enterAfkGuardCleanAndSecure(Minecraft mc, long now) {
@@ -318,8 +321,8 @@ public final class FarmAgentEngine {
         if (watchdog.isRecovering()) {
             boolean nearFarm = isPlayerWithinFarmMargin(mc, cfg, 22.0);
             if (watchdog.tickRecovery(mc, cfg, now, nearFarm)) {
-                appendLog("[WATCHDOG] Pemulihan selesai (" + watchdog.getLastReason() + ") -> melanjutkan Agentic Auto Farm!", false);
-                notifyFarm(mc, "§a✦ Watchdog AI: Kembali ke ladang — melanjutkan Auto Farm!", 0xFF44FF66, 4000L);
+                appendLog("[WATCHDOG] Pemulihan selesai (" + watchdog.getLastReason() + ") -> melanjutkan Auto Farm!", false);
+                notifyFarm(mc, "§a✦ Watchdog: Kembali ke ladang — melanjutkan Auto Farm!", 0xFF44FF66, 4000L);
                 sessionInitialized = false;
                 running = true;
             }
@@ -371,7 +374,7 @@ public final class FarmAgentEngine {
             running = false;
             sessionInitialized = false;
             appendLog("[WATCHDOG] Terdeteksi teleport mendadak ke luar ladang -> tunggu 8s lalu /back!", false);
-            notifyFarm(mc, "§b✦ Watchdog AI: Teleport terdeteksi — auto /back dalam 8s...", 0xFF66EEFF, 4500L);
+            notifyFarm(mc, "§b✦ Watchdog: Teleport terdeteksi — auto /back dalam 8s...", 0xFF66EEFF, 4500L);
             return;
         }
         if (sessionHasPlannedOnce && !nearFarm && !runner.isInApproachOrMoveMode() && !runner.isInFloorTransit()) {
@@ -397,14 +400,25 @@ public final class FarmAgentEngine {
                     sweepAlongX, sweepMin, sweepMax, fullMoneyPickaxeSlot, fullMoneyHoeSlot, now);
         }
 
+        // CHANGED: Earlier ClearLag safety interrupt — at <= 26s for big loot piles (>= 1200) during harvest,
+        //          at <= 22s for ANY loot during harvest, and at <= 18s during planting ONLY when bag has >= 4 empty slots (zero ping-pong!)
         if ("FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
-                && clSec >= 0 && clSec <= FarmGoalPlanner.CLEARLAG_EMERGENCY_SEC
-                && runner.isActivelyHarvesting()
+                && clSec >= 0 && clSec <= 26
+                && (runner.isActivelyHarvesting() || runner.isActivelyPlanting())
                 && (now - lastClearLagInterruptCheckMs) >= 400L) {
             lastClearLagInterruptCheckMs = now;
             LootSnapshot liveLoot = atlas.scanFloorLoot(mc, cfg.getAutoFarmMinX(), cfg.getAutoFarmMaxX(),
                     cfg.getAutoFarmMinZ(), cfg.getAutoFarmMaxZ(), lockedFloorY, activeCrop, runner.getVacuumIgnored(), now);
-            if (liveLoot.entityCount() > 0) {
+            boolean interruptHarvest = runner.isActivelyHarvesting()
+                    && ((clSec <= FarmGoalPlanner.CLEARLAG_EMERGENCY_SEC && liveLoot.entityCount() > 0)
+                    || (clSec <= 26 && liveLoot.totalItems() >= 1200));
+            int empNow = FarmCropTools.countEmptySlots(mc.player.getInventory());
+            boolean interruptPlant = runner.isActivelyPlanting()
+                    && !acquiringSeedsForPlant
+                    && clSec <= 18
+                    && empNow >= 4
+                    && liveLoot.totalItems() >= 256;
+            if (interruptHarvest || interruptPlant) {
                 stats.incrementClearLagSave();
                 motion.releaseKeys(mc, true, false);
                 replanAndLaunch(mc, cfg, now, clSec);
@@ -415,7 +429,7 @@ public final class FarmAgentEngine {
         if (runner.getMode() != SkillMode.NONE) {
             SkillStatus st = runner.tick(mc, cfg, atlas, motion, profiler, stats, activeCrop,
                     lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY,
-                    sweepAlongX, sweepMin, sweepMax, clSec, lastShopChatSaleMs, now);
+                    sweepAlongX, sweepMin, sweepMax, clSec, lastShopChatSaleMs, acquiringSeedsForPlant, now);
             if (st == SkillStatus.RUNNING) {
                 return;
             }
@@ -443,6 +457,7 @@ public final class FarmAgentEngine {
         sessionInitialized = true;
         afkGuardCleanActive = false;
         acquiringSeedsForPlant = false;
+        justFinishedPlantBand = false;
         completedFloorsCount = 0;
         currentFloorAuditsDone = 0;
         sessionHasPlannedOnce = false;
@@ -454,7 +469,7 @@ public final class FarmAgentEngine {
 
         bindFloorContext(mc, cfg, false, Integer.MIN_VALUE);
         appendLog(String.format(
-                "=== AGENTIC AI v2.0 START | mode=%s crop=%s Y=%d P1=(%d,%d) P2=(%d,%d) flyY=%.2f ===",
+                "=== AUTO FARM v2.1.1 START | mode=%s crop=%s Y=%d P1=(%d,%d) P2=(%d,%d) flyY=%.2f ===",
                 cfg.presetAutoFarmCycleMode, activeCrop.displayName, lockedFloorBlockY,
                 cfg.presetAutoFarmP1X, cfg.presetAutoFarmP1Z, cfg.presetAutoFarmP2X, cfg.presetAutoFarmP2Z, lockedFlyY
         ), true);
@@ -519,6 +534,9 @@ public final class FarmAgentEngine {
             bindFloorContext(mc, cfg, false, Integer.MIN_VALUE);
         } else if (done.goal() == GoalType.PLANT_BAND) {
             acquiringSeedsForPlant = false;
+            justFinishedPlantBand = true;
+        } else if (done.goal() == GoalType.VACUUM_LOOT || done.goal() == GoalType.CLEARLAG_VACUUM) {
+            justFinishedPlantBand = false;
         }
     }
 
@@ -560,6 +578,9 @@ public final class FarmAgentEngine {
         if (plan.goal() == GoalType.HARVEST_ROW && plan.reason().startsWith("Audit akhir")) {
             currentFloorAuditsDone++;
         }
+        if (plan.goal() != GoalType.PLANT_BAND && plan.goal() != GoalType.SELL_INVENTORY) {
+            justFinishedPlantBand = false;
+        }
         if (plan.goal() == GoalType.STANDBY_REGROW) {
             atlas.resetForFloor(lockedFloorBlockY);
         }
@@ -572,7 +593,7 @@ public final class FarmAgentEngine {
         if (!planKey.equals(lastLoggedPlanKey) || (now - lastLoggedPlanMs) >= 5000L) {
             lastLoggedPlanKey = planKey;
             lastLoggedPlanMs = now;
-            appendLog(String.format("[AGENT_PLAN] %s (u=%.0f)%s | %s | Y=%d crop=%s empSlots=%d seeds=%d empty=%d loot=%d CL=%ds",
+            appendLog(String.format("[FARM_PLAN] %s (u=%.0f)%s | %s | Y=%d crop=%s empSlots=%d seeds=%d empty=%d loot=%d CL=%ds",
                     plan.goal(), plan.utility(), bandTag, plan.reason(), lockedFloorBlockY, activeCrop.displayName,
                     snap.emptySlots(), snap.activeSeedCount(), snap.floorEmptyCount(), snap.loot().totalItems(), clearLagSec), false);
         }
@@ -630,6 +651,9 @@ public final class FarmAgentEngine {
         LootSnapshot loot = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
                 ? atlas.scanFloorLoot(mc, minX, maxX, minZ, maxZ, lockedFloorY, activeCrop, runner.getVacuumIgnored(), now)
                 : LootSnapshot.EMPTY;
+        LootSnapshot rawLoot = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
+                ? atlas.scanFloorLoot(mc, minX, maxX, minZ, maxZ, lockedFloorY, activeCrop, null, now)
+                : LootSnapshot.EMPTY;
 
         boolean forceAtlas = (runner.getMode() == SkillMode.STANDBY_REGROW || (totMat == 0 && totEmp == 0));
         List<FloorSummary> allFloors = cfg.presetAutoFarmMultiFloor
@@ -667,13 +691,14 @@ public final class FarmAgentEngine {
                 usableSlots, emptySlots, activeCrops, activeSeeds, offhandSeeds,
                 nonSeedCmd != null ? 1 : 0, nonSeedCmd, totalFarmItems,
                 lockedFloorBlockY, totFarm, totMat, totEmp, floorPct, halfCluster, rows,
-                loot, clearLagSec, allFloors,
+                loot, rawLoot, clearLagSec, allFloors,
                 profiler.getConservativeYieldPerBlock(ench),
                 afkGuardCleanActive,
                 acquiringSeedsForPlant,
                 runner.getMode() != SkillMode.NONE,
                 runner.getActivePlan() != null ? runner.getActivePlan().goal().name() : "",
-                currentFloorAuditsDone
+                currentFloorAuditsDone,
+                justFinishedPlantBand
         );
     }
 
@@ -795,30 +820,30 @@ public final class FarmAgentEngine {
             return watchdog.getHudLabel();
         }
         if (!running) {
-            return "Farm:AI(" + cfg.presetAutoFarmCycleMode + ")";
+            return "Farm:" + cfg.presetAutoFarmCycleMode;
         }
         int cl = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode) ? getEffectiveClearLagSec(System.currentTimeMillis()) : -1;
         String clTag = (cl >= 0) ? (" CL:" + cl + "s") : "";
         String flTag = cfg.presetAutoFarmMultiFloor ? (" Y" + lockedFloorBlockY) : "";
         return switch (runner.getMode()) {
-            case ENSURE_MOVE_MODE -> "AI:Fly" + flTag;
-            case APPROACH_ENTRY -> "AI:MasukPintu";
-            case SELL_INVENTORY -> "AI:Jual$" + clTag;
-            case VACUUM_LOOT -> "AI:Sedot" + clTag;
-            case TRANSIT_TO_SHAFT, TRANSIT_VERTICAL, TRANSIT_ENTER_FARM -> "AI:PindahLantai";
-            case STANDBY_REGROW -> "AI:Tunggu " + lastBestRegrowPct + "%/" + cfg.presetAutoFarmLoopMinMaturePct + "%";
+            case ENSURE_MOVE_MODE -> "Farm:Fly" + flTag;
+            case APPROACH_ENTRY -> "Farm:MasukPintu";
+            case SELL_INVENTORY -> "Farm:Jual$" + clTag;
+            case VACUUM_LOOT -> "Farm:Sedot" + clTag;
+            case TRANSIT_TO_SHAFT, TRANSIT_VERTICAL, TRANSIT_ENTER_FARM -> "Farm:PindahLantai";
+            case STANDBY_REGROW -> "Farm:Tunggu " + lastBestRegrowPct + "%/" + cfg.presetAutoFarmLoopMinMaturePct + "%";
             case STRIP_MOVE_START, STRIP_ROTATE, STRIP_EDGE_START, STRIP_SWEEP, STRIP_EDGE_END -> {
                 String p = runner.isActivelyPlanting() ? "Tanam" : "Panen";
                 String ax = sweepAlongX ? "Z" : "X";
-                yield String.format("AI:%s%s %s=%.1f%s", p, flTag, ax, runner.getActiveStripShift(), clTag);
+                yield String.format("Farm:%s%s %s=%.1f%s", p, flTag, ax, runner.getActiveStripShift(), clTag);
             }
-            default -> "AI:Berpikir" + flTag + clTag;
+            default -> "Farm:Siap" + flTag + clTag;
         };
     }
 
     public void appendLog(String message, boolean isSessionStart) {
         String formatted = "[" + LocalTime.now().format(LOG_FMT) + "] " + message;
-        System.out.println("[TinyMacGz][FarmAI] " + formatted);
+        System.out.println("[TinyMacGz][Farm] " + formatted);
         try {
             Path logFile = ModConfig.getConfigDir().resolve("autofarm.log");
             Files.createDirectories(logFile.getParent());

@@ -3,8 +3,7 @@ package com.tinymacgz.farm;
 import com.tinymacgz.config.ModConfig;
 
 /**
- * Layer 4 (Online Adaptive Profiler) — Continuously learns real server parameters
- * (Fortune yield/block, sell cooldown, braking ticks, sprint lead) via smooth EMA.
+ * Layer 4 (Online Adaptive Profiler) — Tracks session EMA for Fortune yield/block & adaptive sell cooldown, plus computes braking/click timing from config.
  */
 public final class FarmAdaptiveProfiler {
     private double emaYieldPerBlock = 2.4;

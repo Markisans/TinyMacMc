@@ -143,7 +143,8 @@ public final class BlackjackOverlay {
         int rounds = mgr.getRoundsPlayed();
         int decided = mgr.getWins() + mgr.getLosses() + mgr.getSurrenders();
         double wr = decided > 0 ? (mgr.getWins() * 100.0 / decided) : 0.0;
-        graphics.text(mc.font, Component.literal(trimText(mc, String.format(Locale.US, "Ronde: %d | WR: %.0f%%", rounds, wr), panelW - 14)), lx, y, 0xFF99EEFF);
+        String loopBadge = cfg.bjAutoLoop ? (" | Loop#" + mgr.getLoopSessionNumber()) : "";
+        graphics.text(mc.font, Component.literal(trimText(mc, String.format(Locale.US, "Ronde: %d | WR: %.0f%%%s", rounds, wr, loopBadge), panelW - 14)), lx, y, 0xFF99EEFF);
         y += 11;
 
         String wlp = "W:" + mgr.getWins() + " L:" + mgr.getLosses() + " P:" + mgr.getPushes()

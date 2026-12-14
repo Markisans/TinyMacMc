@@ -290,6 +290,21 @@ public final class FarmFloorAtlas {
         return obstacleGrid[lx + lz * gridWidthX] == CELL_OBSTACLE;
     }
 
+    // CHANGED: Look-ahead water/slab/obstacle detector so 1x1 Sprint-Fly slows gently around water holes & catches every crop
+    public boolean hasObstacleAheadOnRow(boolean sweepAlongX, double curSweep, int sweepDir, double shiftCoord, double minAhead, double maxAhead) {
+        int shBlk = (int) Math.floor(shiftCoord);
+        int sA = (int) Math.floor(curSweep + sweepDir * minAhead);
+        int sB = (int) Math.floor(curSweep + sweepDir * maxAhead);
+        int lo = Math.min(sA, sB);
+        int hi = Math.max(sA, sB);
+        for (int s = lo; s <= hi; s++) {
+            int bx = sweepAlongX ? s : shBlk;
+            int bz = sweepAlongX ? shBlk : s;
+            if (isObstacleTile(bx, bz)) return true;
+        }
+        return false;
+    }
+
     public boolean isEmptyFarmlandColumn(Minecraft mc, int bx, int bz, int floorBlockY) {
         mutA.set(bx, floorBlockY, bz);
         if (!mc.level.hasChunkAt(mutA)) return false;
@@ -314,6 +329,7 @@ public final class FarmFloorAtlas {
         List<RowSnapshot> out = new ArrayList<>(shMax - shMin + 1);
         for (int rowBlk = shMin; rowBlk <= shMax; rowBlk++) {
             int farm = 0, mature = 0, young = 0, empty = 0, unloaded = 0;
+            int curMatRun = 0, maxMatRun = 0;
             double minMat = Double.POSITIVE_INFINITY, maxMat = Double.NEGATIVE_INFINITY;
             double minEmp = Double.POSITIVE_INFINITY, maxEmp = Double.NEGATIVE_INFINITY;
 
@@ -345,19 +361,25 @@ public final class FarmFloorAtlas {
                 if (liveCrop) {
                     if (FarmCropTools.isMatureCropState(cst)) {
                         mature++;
+                        curMatRun++;
+                        if (curMatRun > maxMatRun) maxMatRun = curMatRun;
                         if (swC < minMat) minMat = swC;
                         if (swC > maxMat) maxMat = swC;
                     } else {
                         young++;
+                        curMatRun = 0;
                     }
                 } else if (cst.isAir()) {
                     empty++;
+                    curMatRun = 0;
                     if (swC < minEmp) minEmp = swC;
                     if (swC > maxEmp) maxEmp = swC;
+                } else {
+                    curMatRun = 0;
                 }
             }
             out.add(new RowSnapshot(
-                    rowBlk, farm, mature, young, empty, unloaded,
+                    rowBlk, farm, mature, young, empty, unloaded, maxMatRun,
                     mature > 0 ? minMat : Double.NaN,
                     mature > 0 ? maxMat : Double.NaN,
                     empty > 0 ? minEmp : Double.NaN,
