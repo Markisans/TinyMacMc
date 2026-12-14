@@ -638,17 +638,18 @@ public final class AutoFarmLogic {
     // ==================== CHANGED: GLOBAL MATANG% ROW/FLOOR THRESHOLDS & EDGE PLANTING ALIGNMENT ====================
 
     /**
-     * Scales per-row harvest maturity threshold with the user's UI Matang% setting
-     * (e.g., 98% -> 63.7% per row, 80% -> 52%, 50% -> 35%), eliminating early-regrowth backtracking.
+     * CHANGED: Balanced per-row harvest threshold for unlocked rows (28%..42%, e.g. 39.2% at Matang%=98%).
+     * Floor-level Matang% is strictly enforced at floor entry/transition & WAITING_REGROW, while completed rows
+     * are locked by completedHarvestRowsThisFloor — so unlocked rows never get skipped at 45-63% maturity!
      */
     public static double computeRowHarvestMinRatio(int floorMinMaturePct) {
         int clamped = Math.max(40, Math.min(100, floorMinMaturePct));
-        return Math.max(0.35, Math.min(0.75, (clamped / 100.0) * 0.65));
+        return Math.max(0.28, Math.min(0.42, (clamped / 100.0) * 0.40));
     }
 
     /**
-     * Pure row harvest-readiness rule honoring UI Matang% and preventing 1-2 regrown crops
-     * on partially empty rows from triggering endless backtracking.
+     * Pure row harvest-readiness rule for unlocked rows: rejects scattered 1-10% regrowth
+     * while guaranteeing partially harvested/replanted rows (>= ~39% mature) are NEVER left striped!
      */
     public static boolean isRowReadyForHarvest(
             int farmSpots,
@@ -664,12 +665,12 @@ public final class AutoFarmLogic {
         if (matRatio >= computeRowHarvestMinRatio(floorMinMaturePct)) {
             return true;
         }
-        if (emptyCount >= 8 && youngCount <= farmSpots * 0.35 && matureCount >= 6) {
+        if (emptyCount >= 8 && youngCount <= farmSpots * 0.45 && matureCount >= 4) {
             return true;
         }
         int planted = matureCount + youngCount;
-        int minStandalone = Math.max(8, (int) Math.ceil(farmSpots * 0.25));
-        return planted > 0 && (matureCount / (double) planted) >= 0.65 && matureCount >= minStandalone;
+        int minStandalone = Math.max(8, (int) Math.ceil(farmSpots * 0.18));
+        return planted > 0 && (matureCount / (double) planted) >= 0.45 && matureCount >= minStandalone;
     }
 
     /**
@@ -708,11 +709,13 @@ public final class AutoFarmLogic {
     // ==================== CHANGED: STRICT PLANT-BEFORE-SELL & SEED RESTOCK PROTECTION ====================
 
     /**
-     * Forbids selling the active seed item (including Carrot/Potato/Nether Wart where crop == seed)
-     * whenever we are:
-     * 1. Actively restocking seeds after running out during PLANT, OR
+     * CHANGED: High-speed Rolling 5x5 seed-sell rule!
+     * Forbids selling the active seed item ONLY when:
+     * 1. Actively restocking seeds after running out during PLANT (restockingSeedsForPlant == true), OR
      * 2. Currently in / launching a PLANT phase while empty farmland remains, OR
-     * 3. Farming a crop==seed plant (!separateSeed) while plantable empty rows are waiting to be planted!
+     * 3. Seed-lock zone (!safeToSellSeeds) where remaining standing mature crops can no longer replenish seeds!
+     * During normal HARVEST with abundant standing mature crops (safeToSellSeeds == true), selling excess crops
+     * IS ALLOWED so the bot completes all 5 consecutive harvest rows at full Sprint-Fly speed before 1x 5x5 PLANT!
      */
     public static boolean shouldForbidActiveSeedSell(
             boolean restockingSeedsForPlant,
@@ -721,18 +724,32 @@ public final class AutoFarmLogic {
             int curEmptyFarmland,
             boolean hasPlantableRows
     ) {
+        return shouldForbidActiveSeedSell(restockingSeedsForPlant, isPlantPhase, separateSeed, curEmptyFarmland, hasPlantableRows, false);
+    }
+
+    public static boolean shouldForbidActiveSeedSell(
+            boolean restockingSeedsForPlant,
+            boolean isPlantPhase,
+            boolean separateSeed,
+            int curEmptyFarmland,
+            boolean hasPlantableRows,
+            boolean safeToSellSeeds
+    ) {
         if (restockingSeedsForPlant) {
             return true;
         }
         if (isPlantPhase && curEmptyFarmland > 0) {
             return true;
         }
-        return !separateSeed && curEmptyFarmland > 0 && hasPlantableRows;
+        return !separateSeed && curEmptyFarmland > 0 && hasPlantableRows && !safeToSellSeeds;
     }
 
     /**
-     * During VACUUM_LOOT, prioritizes planting empty farmland BEFORE selling active seed-crops
-     * whenever bag slots get low (<= 2) while empty farmland & seeds exist.
+     * CHANGED: During VACUUM_LOOT, interrupts to PLANT FIRST only when:
+     * - Actively restocking seeds (restockingSeedsForPlant), OR
+     * - In seed-lock zone (!safeToSellSeeds), OR
+     * - A full Rolling 5x5 plant band is ready (hasFullPlantBand).
+     * Prevents breaking 5x5 batching into slow 1-row plants when abundant mature crops remain!
      */
     public static boolean shouldPrioritizePlantOverVacuumSell(
             boolean restockingSeedsForPlant,
@@ -741,10 +758,25 @@ public final class AutoFarmLogic {
             int curEmptyFarmland,
             int seedsInInventory
     ) {
-        return emptySlots <= 2
-                && curEmptyFarmland > 0
-                && seedsInInventory >= 16
-                && (restockingSeedsForPlant || !separateSeed);
+        return shouldPrioritizePlantOverVacuumSell(restockingSeedsForPlant, separateSeed, emptySlots, curEmptyFarmland, seedsInInventory, false, false);
+    }
+
+    public static boolean shouldPrioritizePlantOverVacuumSell(
+            boolean restockingSeedsForPlant,
+            boolean separateSeed,
+            int emptySlots,
+            int curEmptyFarmland,
+            int seedsInInventory,
+            boolean safeToSellSeeds,
+            boolean hasFullPlantBand
+    ) {
+        if (emptySlots > 2 || curEmptyFarmland <= 0 || seedsInInventory < 16) {
+            return false;
+        }
+        if (restockingSeedsForPlant) {
+            return true;
+        }
+        return !separateSeed && (!safeToSellSeeds || hasFullPlantBand);
     }
 
 
