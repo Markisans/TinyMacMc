@@ -82,9 +82,9 @@ public class PresetMacroManager {
             tickAutoCommand(mc, cfg, now);
         }
 
-        // 6. Auto Trade Villager Vanilla (yields when Auto Gacha Villager is actively rolling!)
-        if (!AutoGachaManager.getInstance().isActive()) {
-            AutoTradeManager.getInstance().tick(mc);
+        // 6. Auto Trade Villager (Manual & Autonomous multi-floor mode; yields to Auto Gacha & AFK Guard!)
+        if (!AutoGachaManager.getInstance().isActive() && !guardAlertActive) {
+            AutoTradeManager.getInstance().tick(mc, eatingFood);
         }
 
         // CHANGED: 7. Auto Gacha Villager (inside Preset Macro)
@@ -430,7 +430,7 @@ public class PresetMacroManager {
         if (cfg.presetAutoEatEnabled) active.add("Eat");
         if (cfg.presetAutoHoldEnabled) active.add("Hold");
         if (cfg.presetAutoCmdEnabled) active.add("Cmd");
-        if (cfg.presetAutoTradeEnabled) active.add("Trade");
+        if (cfg.presetAutoTradeEnabled) active.add(AutoTradeManager.getInstance().getHudLabel());
         if (cfg.presetAutoGachaEnabled) active.add(AutoGachaManager.getInstance().getHudLabel());
         if (cfg.presetAutoFarmEnabled || AutoFarmManager.getInstance().isCalibrating()) {
             active.add(AutoFarmManager.getInstance().getHudLabel());

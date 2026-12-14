@@ -18,8 +18,10 @@ import com.tinymacgz.macro.MacroManager;
 import com.tinymacgz.macro.MacroStorage;
 import com.tinymacgz.preset.AutoFarmManager;
 import com.tinymacgz.preset.AutoGachaManager;
+import com.tinymacgz.preset.AutoTradeManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.gui.screens.inventory.AbstractContainerScreen;
 import net.minecraft.client.gui.screens.inventory.MerchantScreen;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.Component;
@@ -428,6 +430,7 @@ public class AfkGuardManager {
         // Stop/pause non-farm automations immediately
         MacroManager.getInstance().emergencyStop(false);
         AutoGachaManager.getInstance().stop(mc, "", false);
+        AutoTradeManager.getInstance().stopAutonomous(mc, "", false);
         BlackjackManager bjMgr = BlackjackManager.getInstance();
         if (bjMgr.isSessionActive() && BlackjackStatsLogic.shouldPauseBlackjackForAfkGuard(cfg.bjAutoLoop, critical, cfg.afkGuardAction)) {
             this.blackjackLoopPausedOnTrigger = true;
@@ -685,6 +688,7 @@ public class AfkGuardManager {
     private boolean isAnyAutomationActive(ModConfig cfg) {
         return AutoFarmManager.getInstance().isRunning()
                 || AutoGachaManager.getInstance().isActive()
+                || AutoTradeManager.getInstance().isAutonomousActive()
                 || MacroManager.getInstance().isPlaying()
                 || BlackjackManager.getInstance().isSessionActive();
     }
@@ -701,6 +705,7 @@ public class AfkGuardManager {
                 || s instanceof BlackjackConfigScreen
                 || s instanceof AfkGuardConfigScreen
                 || s instanceof MerchantScreen
+                || (s instanceof AbstractContainerScreen<?> && AutoTradeManager.getInstance().isExpectingContainerScreen())
                 || BlackjackManager.getInstance().isBlackjackOrChipScreen(s);
     }
 

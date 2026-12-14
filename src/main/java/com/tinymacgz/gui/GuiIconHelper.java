@@ -72,4 +72,37 @@ public class GuiIconHelper {
             g.fill(ox + 2, oy + 6, ox + 4, oy + 8, 0xFF555C6B);
         }
     }
+
+    /**
+     * CHANGED: Unified 6x6 status indicator square matching TinyMacGzScreen & PresetMacroScreen
+     * (bright green 0xFF44FF66 when selected/active, muted slate 0xFF555D6E when unselected, dark 1px border).
+     */
+    public static void drawStatusSquare(GuiGraphicsExtractor g, int x, int y, boolean active) {
+        int col = active ? 0xFF44FF66 : 0xFF555D6E;
+        g.fill(x - 1, y - 1, x + 7, y + 7, 0xCC0D1018);
+        g.fill(x, y, x + 6, y + 6, col);
+    }
+
+    /**
+     * CHANGED: Compact vertical scrollbar renderer for scrollable lists.
+     */
+    public static void drawVerticalScrollbar(
+            GuiGraphicsExtractor g,
+            int trackX,
+            int trackTop,
+            int trackHeight,
+            int scrollOffset,
+            int visibleCount,
+            int totalCount
+    ) {
+        if (totalCount <= visibleCount || trackHeight <= 8) {
+            return;
+        }
+        g.fill(trackX, trackTop, trackX + 3, trackTop + trackHeight, 0x55202838);
+        int maxScroll = Math.max(1, totalCount - visibleCount);
+        int thumbH = Math.max(14, (int) Math.round(trackHeight * (visibleCount / (double) totalCount)));
+        int thumbRange = Math.max(1, trackHeight - thumbH);
+        int thumbY = trackTop + (int) Math.round(thumbRange * (scrollOffset / (double) maxScroll));
+        g.fill(trackX, thumbY, trackX + 3, thumbY + thumbH, 0xCC66EEFF);
+    }
 }

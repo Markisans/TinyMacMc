@@ -1,7 +1,9 @@
 package com.tinymacgz.gui;
 
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.preset.AutoGachaLogic;
 import com.tinymacgz.preset.AutoGachaManager;
+import com.tinymacgz.preset.AutoTradeManager;
 import com.tinymacgz.preset.PresetMacroManager;
 import com.tinymacgz.preset.VillagerTradeCatalog;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
@@ -41,6 +43,8 @@ public class PresetMacroScreen extends Screen {
     private final Button[] hungerButtons = new Button[10];
     private int presetHudBoxX;
     private int presetHudBoxY;
+    private Button tradeManualBtn;
+    private Button tradeAutoBtn;
 
     private EditBox commandBox;
     private EditBox param1Box;
@@ -98,12 +102,14 @@ public class PresetMacroScreen extends Screen {
         this.param1Box = null;
         this.param2Box = null;
         this.param3Box = null;
+        this.tradeManualBtn = null;
+        this.tradeAutoBtn = null;
         for (int i = 0; i < 10; i++) {
             this.hungerButtons[i] = null;
         }
 
-        this.panelWidth = Math.min(448, this.width - 16);
-        this.panelHeight = Math.min(258, this.height - 14);
+        this.panelWidth = Math.min(462, this.width - 14);
+        this.panelHeight = Math.min(302, this.height - 8);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
@@ -135,7 +141,7 @@ public class PresetMacroScreen extends Screen {
         this.presetHudBoxX = leftX;
         this.presetHudBoxY = panelTop + panelHeight - 52;
         this.addRenderableWidget(Button.builder(
-                Component.literal(cfg.presetShowHud ? "✓" : ""),
+                Component.empty(),
                 b -> {
                     saveCurrentFields();
                     cfg.presetShowHud = !cfg.presetShowHud;
@@ -333,21 +339,36 @@ public class PresetMacroScreen extends Screen {
             case PRESET_TRADE -> {
                 int halfR = (rightW - 4) / 2;
 
-                // Mode: Otomatis / Semi-Otomatis
-                boolean isSemi = "SEMI".equals(cfg.presetAutoTradeMode);
-                String modeLabel = isSemi ? "Semi-Otomatis" : "Mode: Otomatis";
-                this.addRenderableWidget(Button.builder(
-                        Component.literal(modeLabel),
+                // CHANGED (Poin 9): Dual mode buttons (Manual vs Otomatis) with small explanation right below!
+                this.tradeManualBtn = Button.builder(
+                        Component.literal("Manual   "),
                         b -> {
                             saveCurrentFields();
                             listeningForKeybind = false;
-                            cfg.presetAutoTradeMode = isSemi ? "AUTO" : "SEMI";
+                            cfg.presetAutoTradeMode = "MANUAL";
                             ModConfig.save();
+                            feedbackText = "Mode Auto Trade: Manual.";
                             this.rebuildWidgets();
                         }
-                ).bounds(rightX, ry, halfR, 20).build());
+                ).bounds(rightX, ry, halfR, 18).build();
+                this.addRenderableWidget(this.tradeManualBtn);
 
-                // Auto Close GUI Villager
+                this.tradeAutoBtn = Button.builder(
+                        Component.literal("Otomatis   "),
+                        b -> {
+                            saveCurrentFields();
+                            listeningForKeybind = false;
+                            cfg.presetAutoTradeMode = "AUTO";
+                            ModConfig.save();
+                            feedbackText = "Mode Auto Trade: Otomatis (Hall).";
+                            this.rebuildWidgets();
+                        }
+                ).bounds(rightX + halfR + 4, ry, rightW - halfR - 4, 18).build();
+                this.addRenderableWidget(this.tradeAutoBtn);
+
+                // Leave 24px space for the 2 compact explanation lines right below Manual / Otomatis buttons
+                ry += 44;
+
                 this.addRenderableWidget(Button.builder(
                         Component.literal("AutoClose: " + (cfg.presetAutoTradeAutoClose ? "ON" : "OFF")),
                         b -> {
@@ -357,13 +378,10 @@ public class PresetMacroScreen extends Screen {
                             ModConfig.save();
                             this.rebuildWidgets();
                         }
-                ).bounds(rightX + halfR + 4, ry, halfR, 20).build());
+                ).bounds(rightX, ry, halfR, 18).build());
 
-                ry += 24;
-
-                // Natural Timing terpisah khusus Auto Trade
                 this.addRenderableWidget(Button.builder(
-                        Component.literal("Trade Natural Timing: " + (cfg.presetAutoTradeNaturalTiming ? "ON" : "OFF")),
+                        Component.literal("Natural: " + (cfg.presetAutoTradeNaturalTiming ? "ON" : "OFF")),
                         b -> {
                             saveCurrentFields();
                             listeningForKeybind = false;
@@ -371,24 +389,22 @@ public class PresetMacroScreen extends Screen {
                             ModConfig.save();
                             this.rebuildWidgets();
                         }
-                ).bounds(rightX, ry, rightW, 20).build());
+                ).bounds(rightX + halfR + 4, ry, rightW - halfR - 4, 18).build());
 
-                ry += 24;
+                ry += 21;
 
-                // Delay (ms) & Jitter (ms) khusus Auto Trade
-                this.param1Box = new EditBox(this.font, rightX + 42, ry, 46, 18, Component.literal("Delay ms"));
+                this.param1Box = new EditBox(this.font, rightX + 42, ry, 46, 16, Component.literal("Delay ms"));
                 this.param1Box.setMaxLength(4);
                 this.param1Box.setValue(String.valueOf(cfg.presetAutoTradeDelayMs));
                 this.addRenderableWidget(this.param1Box);
 
-                this.param2Box = new EditBox(this.font, rightX + rightW - 58, ry, 42, 18, Component.literal("Jitter ms"));
+                this.param2Box = new EditBox(this.font, rightX + rightW - 58, ry, 42, 16, Component.literal("Jitter ms"));
                 this.param2Box.setMaxLength(4);
                 this.param2Box.setValue(String.valueOf(cfg.presetAutoTradeJitterMs));
                 this.addRenderableWidget(this.param2Box);
 
-                ry += 24;
+                ry += 20;
 
-                // Tombol buka layar pemilihan Villager & Item Trade
                 this.addRenderableWidget(Button.builder(
                         Component.literal("Atur Villager & Item (" + cfg.presetAutoTradeRules.size() + ") ›"),
                         b -> {
@@ -398,9 +414,30 @@ public class PresetMacroScreen extends Screen {
                                 this.minecraft.setScreen(new AutoTradeConfigScreen(this));
                             }
                         }
-                ).bounds(rightX, ry, rightW, 20).build());
+                ).bounds(rightX, ry, rightW, 18).build());
+
+                // Space for selected Villager & Item indicator box (ry+21 .. ry+53)
+                ry += 56;
+
+                // CHANGED (Poin 7): Reset Target & Simpan Target buttons on Auto Trade main preset screen
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Reset Target"),
+                        b -> {
+                            cfg.presetAutoTradeRules.clear();
+                            ModConfig.save();
+                            feedbackText = "Target Auto Trade direset!";
+                            this.rebuildWidgets();
+                        }
+                ).bounds(rightX, ry, halfR, 18).build());
+
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Simpan Target"),
+                        b -> {
+                            saveCurrentFields();
+                            feedbackText = "Target Auto Trade tersimpan!";
+                        }
+                ).bounds(rightX + halfR + 4, ry, rightW - halfR - 4, 18).build());
             }
-            // CHANGED: Preset #7 Auto Gacha Villager controls
             case PRESET_GACHA -> {
                 int halfR = (rightW - 4) / 2;
                 this.addRenderableWidget(Button.builder(
@@ -412,9 +449,8 @@ public class PresetMacroScreen extends Screen {
                             ModConfig.save();
                             this.rebuildWidgets();
                         }
-                ).bounds(rightX, ry, halfR, 20).build());
+                ).bounds(rightX, ry, halfR, 19).build());
 
-                // CHANGED: Direct Telepathy mode toggle (With Telepathy / No Telepathy) in Preset Macro panel
                 boolean withTelep = "WITH_TELEPATHY".equals(cfg.presetAutoGachaTelepathyMode);
                 this.addRenderableWidget(Button.builder(
                         Component.literal(withTelep ? "With Telepathy" : "No Telepathy"),
@@ -425,21 +461,21 @@ public class PresetMacroScreen extends Screen {
                             ModConfig.save();
                             this.rebuildWidgets();
                         }
-                ).bounds(rightX + halfR + 4, ry, rightW - halfR - 4, 20).build());
+                ).bounds(rightX + halfR + 4, ry, rightW - halfR - 4, 19).build());
 
-                ry += 24;
+                ry += 23;
 
-                this.param1Box = new EditBox(this.font, rightX + 54, ry, 46, 18, Component.literal("Delay"));
+                this.param1Box = new EditBox(this.font, rightX + 54, ry, 46, 17, Component.literal("Delay"));
                 this.param1Box.setMaxLength(4);
                 this.param1Box.setValue(String.valueOf(cfg.presetAutoGachaDelayMs));
                 this.addRenderableWidget(this.param1Box);
 
-                this.param2Box = new EditBox(this.font, rightX + rightW - 34, ry, 34, 18, Component.literal("MaxEm"));
+                this.param2Box = new EditBox(this.font, rightX + rightW - 34, ry, 34, 17, Component.literal("MaxEm"));
                 this.param2Box.setMaxLength(2);
                 this.param2Box.setValue(String.valueOf(cfg.presetAutoGachaMaxEmerald));
                 this.addRenderableWidget(this.param2Box);
 
-                ry += 24;
+                ry += 22;
 
                 int targetCount = cfg.presetAutoGachaTargetRules.size();
                 this.addRenderableWidget(Button.builder(
@@ -451,7 +487,30 @@ public class PresetMacroScreen extends Screen {
                                 this.minecraft.setScreen(new AutoGachaConfigScreen(this));
                             }
                         }
-                ).bounds(rightX, ry, rightW, 20).build());
+                ).bounds(rightX, ry, rightW, 19).build());
+
+                // Space for selected Villager & Target Items indicator box (ry+23 .. ry+76)
+                ry += 80;
+
+                // CHANGED (Poin 7): Reset Target & Simpan Target buttons on Auto Gacha main preset screen
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Reset Target"),
+                        b -> {
+                            cfg.presetAutoGachaTargetRules.clear();
+                            cfg.presetAutoGachaCustomTargets = "";
+                            ModConfig.save();
+                            feedbackText = "Target Auto Gacha direset!";
+                            this.rebuildWidgets();
+                        }
+                ).bounds(rightX, ry, halfR, 19).build());
+
+                this.addRenderableWidget(Button.builder(
+                        Component.literal("Simpan Target"),
+                        b -> {
+                            saveCurrentFields();
+                            feedbackText = "Target Auto Gacha tersimpan!";
+                        }
+                ).bounds(rightX + halfR + 4, ry, rightW - halfR - 4, 19).build());
             }
         }
 
@@ -578,7 +637,10 @@ public class PresetMacroScreen extends Screen {
             case PRESET_EAT -> cfg.presetAutoEatEnabled = val;
             case PRESET_HOLD -> cfg.presetAutoHoldEnabled = val;
             case PRESET_CMD -> cfg.presetAutoCmdEnabled = val;
-            case PRESET_TRADE -> cfg.presetAutoTradeEnabled = val;
+            case PRESET_TRADE -> {
+                cfg.presetAutoTradeEnabled = val;
+                if (!val) AutoTradeManager.getInstance().onDisconnected();
+            }
             case PRESET_GACHA -> {
                 cfg.presetAutoGachaEnabled = val;
                 if (!val) AutoGachaManager.getInstance().onDisconnected(this.minecraft);
@@ -676,7 +738,8 @@ public class PresetMacroScreen extends Screen {
             }
         }
 
-        // Label checkbox Preset HUD di kiri bawah
+        // Label checkbox Preset HUD di kiri bawah (dengan kotak hijau seragam)
+        GuiIconHelper.drawStatusSquare(graphics, presetHudBoxX + 5, presetHudBoxY + 5, cfg.presetShowHud);
         graphics.text(this.font, Component.literal("Preset HUD"), presetHudBoxX + 20, presetHudBoxY + 4, 0xFFDDDDDD);
 
         // Label Keybind di kolom kanan
@@ -738,30 +801,123 @@ public class PresetMacroScreen extends Screen {
                 graphics.text(this.font, Component.literal("s"), rightX + 156, cfgY + 41, 0xFFBBBBBB);
             }
             case PRESET_TRADE -> {
-                int delayY = cfgY + 53;
+                boolean isAutoMode = "AUTO".equals(cfg.presetAutoTradeMode);
+                if (tradeManualBtn != null) {
+                    GuiIconHelper.drawStatusSquare(graphics, tradeManualBtn.getX() + tradeManualBtn.getWidth() - 11,
+                            tradeManualBtn.getY() + 6, !isAutoMode);
+                }
+                if (tradeAutoBtn != null) {
+                    GuiIconHelper.drawStatusSquare(graphics, tradeAutoBtn.getX() + tradeAutoBtn.getWidth() - 11,
+                            tradeAutoBtn.getY() + 6, isAutoMode);
+                }
+                // Compact dual-mode explanation right below Manual / Otomatis buttons
+                var pose = graphics.pose();
+                pose.pushMatrix();
+                pose.translate(rightX, cfgY + 21.0F);
+                pose.scale(0.76F, 0.76F);
+                graphics.text(this.font, Component.literal("Manual: Buka GUI villager sendiri, mod auto-trade item target."), 0, 0, !isAutoMode ? 0xFF77EE88 : 0xFF99AABB);
+                graphics.text(this.font, Component.literal("Otomatis: Sedot loot & peti (<=5 blk hall), trade multi-lantai."), 0, 12, isAutoMode ? 0xFF77EE88 : 0xFF99AABB);
+                pose.popMatrix();
+
+                int delayY = cfgY + 69;
                 graphics.text(this.font, Component.literal("Delay:"), rightX, delayY, 0xFFDDDDDD);
                 graphics.text(this.font, Component.literal("ms"), rightX + 91, delayY, 0xFFBBBBBB);
                 graphics.text(this.font, Component.literal("Jitter:"), rightX + rightW - 96, delayY, 0xFFDDDDDD);
                 graphics.text(this.font, Component.literal("ms"), rightX + rightW - 13, delayY, 0xFFBBBBBB);
+
+                // Selected Villager & Target Items indicator card
+                int boxTop = cfgY + 106;
+                int boxBot = cfgY + 138;
+                graphics.fill(rightX, boxTop, rightX + rightW, boxBot, 0xCC0E1420);
+                graphics.fill(rightX, boxTop, rightX + 2, boxBot, cfg.presetAutoTradeRules.isEmpty() ? 0xFFFF6666 : 0xFF44FF66);
+                String vLine = buildTradeSelectedVillagersSummary(cfg);
+                String iLine = buildTradeSelectedItemsSummary(cfg);
+                graphics.text(this.font, Component.literal(trimToWidth("Villager: " + vLine, rightW - 10)), rightX + 6, boxTop + 5, 0xFF66EEFF);
+                graphics.text(this.font, Component.literal(trimToWidth("Item: " + iLine, rightW - 10)), rightX + 6, boxTop + 18, 0xFFDDDDDD);
             }
             case PRESET_GACHA -> {
-                int delayY = cfgY + 29;
+                int delayY = cfgY + 27;
                 graphics.text(this.font, Component.literal("Delay(ms):"), rightX, delayY, 0xFFDDDDDD);
                 graphics.text(this.font, Component.literal("MaxEm(0=∞):"), rightX + rightW - 102, delayY, 0xFFDDDDDD);
+
+                // Selected Villager/Workstation & Target Items indicator card
+                int boxTop = cfgY + 69;
+                int boxBot = cfgY + 121;
+                graphics.fill(rightX, boxTop, rightX + rightW, boxBot, 0xCC0E1420);
+                boolean hasTgt = !cfg.presetAutoGachaTargetRules.isEmpty() || !cfg.presetAutoGachaCustomTargets.isBlank();
+                graphics.fill(rightX, boxTop, rightX + 2, boxBot, hasTgt ? 0xFF44FF66 : 0xFFFF6666);
                 String wsName = VillagerTradeCatalog.getWorkstationDisplayName(cfg.presetAutoGachaProfession);
                 String profName = VillagerTradeCatalog.getProfession(cfg.presetAutoGachaProfession).displayName();
-                graphics.text(this.font, Component.literal("Workstation: " + wsName + " (" + profName + ")"),
-                        rightX, cfgY + 76, 0xFF66EEFF);
-                graphics.text(this.font, Component.literal("Taruh workstation + kapak/pickaxe di hotbar."),
-                        rightX, cfgY + 90, 0xFF99AABB);
-                graphics.text(this.font, Component.literal("Otomatis pasang, cek trade, & kunci saat cocok!"),
-                        rightX, cfgY + 104, 0xFF8899AA);
+                String itemSummary = buildGachaSelectedTargetsSummary(cfg);
+                graphics.text(this.font, Component.literal(trimToWidth("Villager: " + profName + " (" + wsName + ")", rightW - 10)),
+                        rightX + 6, boxTop + 5, 0xFF66EEFF);
+                graphics.text(this.font, Component.literal(trimToWidth("Target: " + itemSummary, rightW - 10)),
+                        rightX + 6, boxTop + 18, 0xFF55FF77);
+                graphics.text(this.font, Component.literal(trimToWidth("Multi-villager aktif | Bel bunyi saat target dapat.", rightW - 10)),
+                        rightX + 6, boxTop + 34, 0xFF99AABB);
             }
         }
 
         if (!feedbackText.isEmpty()) {
-            graphics.text(this.font, Component.literal(feedbackText), rightX, panelTop + panelHeight - 44, 0xFF55FF77);
+            graphics.text(this.font, Component.literal(feedbackText), rightX, panelTop + panelHeight - 40, 0xFF55FF77);
         }
+    }
+
+    private String buildTradeSelectedVillagersSummary(ModConfig cfg) {
+        if (!cfg.presetAutoTradeMultiProf) {
+            return VillagerTradeCatalog.getProfession(cfg.presetAutoTradeSingleProf).displayName();
+        }
+        java.util.LinkedHashSet<String> names = new java.util.LinkedHashSet<>();
+        for (String id : cfg.presetAutoTradeRules) {
+            VillagerTradeCatalog.TradeRule r = VillagerTradeCatalog.getRule(id);
+            if (r != null) {
+                names.add(VillagerTradeCatalog.getProfession(r.professionId()).displayName());
+            }
+        }
+        return names.isEmpty() ? "(Belum ada)" : String.join(", ", names);
+    }
+
+    private String buildTradeSelectedItemsSummary(ModConfig cfg) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (String id : cfg.presetAutoTradeRules) {
+            VillagerTradeCatalog.TradeRule r = VillagerTradeCatalog.getRule(id);
+            if (r == null) continue;
+            if (!cfg.presetAutoTradeMultiProf && !r.professionId().equals(cfg.presetAutoTradeSingleProf)) continue;
+            names.add(r.displayName());
+        }
+        return names.isEmpty() ? "(Belum pilih target)" : String.join(", ", names);
+    }
+
+    private String buildGachaSelectedTargetsSummary(ModConfig cfg) {
+        java.util.List<String> names = new java.util.ArrayList<>();
+        String activeProf = AutoGachaLogic.normalizeProfessionId(cfg.presetAutoGachaProfession);
+        for (String rawTok : cfg.presetAutoGachaTargetRules) {
+            if (rawTok == null || rawTok.isBlank()) continue;
+            int at = rawTok.lastIndexOf('@');
+            String baseId = (at > 0) ? rawTok.substring(0, at) : rawTok;
+            VillagerTradeCatalog.GachaRule gr = VillagerTradeCatalog.getGachaRule(baseId);
+            if (gr == null) continue;
+            if (gr.category() == VillagerTradeCatalog.GachaCategory.VANILLA && !activeProf.equals(gr.professionId())) continue;
+            AutoGachaLogic.EncodedTarget enc = AutoGachaLogic.parseTargetToken(rawTok, gr.maxLevel());
+            names.add(gr.hasLevel() ? (gr.baseName() + " " + VillagerTradeCatalog.toRoman(enc.level())) : gr.baseName());
+        }
+        if (cfg.presetAutoGachaCustomTargets != null && !cfg.presetAutoGachaCustomTargets.isBlank()) {
+            names.add(cfg.presetAutoGachaCustomTargets.trim());
+        }
+        return names.isEmpty() ? "(Belum pilih target)" : String.join(", ", names);
+    }
+
+    private String trimToWidth(String text, int maxPx) {
+        if (text == null || text.isEmpty() || this.font.width(text) <= maxPx) {
+            return text == null ? "" : text;
+        }
+        String ell = "..";
+        int lim = Math.max(12, maxPx - this.font.width(ell));
+        int end = text.length();
+        while (end > 0 && this.font.width(text.substring(0, end)) > lim) {
+            end--;
+        }
+        return text.substring(0, end) + ell;
     }
 
     @Override

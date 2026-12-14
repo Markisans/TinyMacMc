@@ -10,12 +10,16 @@ import net.minecraft.network.chat.Component;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * CHANGED: Scrollable trade item picker (v2.3.0) with unified green square indicators (replaces ✓/+ and Prev/Next).
+ */
 public class AddTradePickerScreen extends Screen {
-    private static final int PAGE_SIZE = 6;
+    private static final int VISIBLE_ROWS = 7;
 
     private final Screen parent;
     private final String professionId;
-    private int currentPage = 0;
+    private int scrollOffset = 0;
+    private int totalRules = 0;
 
     private final List<RowEntry> visibleRows = new ArrayList<>();
 
@@ -23,6 +27,8 @@ public class AddTradePickerScreen extends Screen {
     private int panelTop;
     private int panelWidth;
     private int panelHeight;
+    private int listTop;
+    private int listBottom;
 
     private record RowEntry(VillagerTradeCatalog.TradeRule rule, Button button, boolean active) {
     }
@@ -38,22 +44,23 @@ public class AddTradePickerScreen extends Screen {
         visibleRows.clear();
         ModConfig cfg = ModConfig.get();
         List<VillagerTradeCatalog.TradeRule> allRules = VillagerTradeCatalog.getRulesForProfession(professionId);
+        this.totalRules = allRules.size();
 
-        this.panelWidth = Math.min(310, this.width - 20);
-        this.panelHeight = Math.min(226, this.height - 16);
+        this.panelWidth = Math.min(324, this.width - 20);
+        this.panelHeight = Math.min(248, this.height - 14);
         this.panelLeft = (this.width - this.panelWidth) / 2;
         this.panelTop = (this.height - this.panelHeight) / 2;
 
-        int maxPages = Math.max(1, (int) Math.ceil(allRules.size() / (double) PAGE_SIZE));
-        if (currentPage >= maxPages) currentPage = maxPages - 1;
-        if (currentPage < 0) currentPage = 0;
+        int maxScroll = Math.max(0, totalRules - VISIBLE_ROWS);
+        this.scrollOffset = Math.max(0, Math.min(maxScroll, scrollOffset));
 
-        int start = currentPage * PAGE_SIZE;
-        int end = Math.min(allRules.size(), start + PAGE_SIZE);
+        int start = scrollOffset;
+        int end = Math.min(totalRules, start + VISIBLE_ROWS);
 
         int x = panelLeft + 12;
-        int w = panelWidth - 24;
-        int y = panelTop + 34;
+        int w = panelWidth - 30;
+        this.listTop = panelTop + 34;
+        int y = this.listTop;
 
         for (int i = start; i < end; i++) {
             VillagerTradeCatalog.TradeRule rule = allRules.get(i);
@@ -75,34 +82,41 @@ public class AddTradePickerScreen extends Screen {
             visibleRows.add(new RowEntry(rule, rowBtn, alreadyAdded));
             y += 24;
         }
+        this.listBottom = this.listTop + VISIBLE_ROWS * 24 - 2;
 
-        int bottomY = panelTop + panelHeight - 28;
-        int navW = (w - 8) / 3;
-
+        int bottomY = panelTop + panelHeight - 26;
+        int halfW = (panelWidth - 28) / 2;
         this.addRenderableWidget(Button.builder(
-                Component.literal("< Prev"),
+                Component.literal("Reset Profesi Ini"),
                 b -> {
-                    if (currentPage > 0) {
-                        currentPage--;
-                        this.rebuildWidgets();
-                    }
+                    cfg.presetAutoTradeRules.removeIf(id -> {
+                        VillagerTradeCatalog.TradeRule r = VillagerTradeCatalog.getRule(id);
+                        return r != null && r.professionId().equals(professionId);
+                    });
+                    ModConfig.save();
+                    this.rebuildWidgets();
                 }
-        ).bounds(x, bottomY, navW, 20).build());
+        ).bounds(x, bottomY, halfW, 19).build());
 
         this.addRenderableWidget(Button.builder(
-                Component.literal("Selesai"),
+                Component.literal("Simpan & Selesai"),
                 b -> this.onClose()
-        ).bounds(x + navW + 4, bottomY, navW, 20).build());
+        ).bounds(x + halfW + 4, bottomY, panelWidth - 24 - halfW - 4, 19).build());
+    }
 
-        this.addRenderableWidget(Button.builder(
-                Component.literal("Next >"),
-                b -> {
-                    if ((currentPage + 1) * PAGE_SIZE < allRules.size()) {
-                        currentPage++;
-                        this.rebuildWidgets();
-                    }
-                }
-        ).bounds(x + (navW + 4) * 2, bottomY, navW, 20).build());
+    @Override
+    public boolean mouseScrolled(double mouseX, double mouseY, double scrollX, double scrollY) {
+        if (scrollY == 0.0) {
+            return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY);
+        }
+        int delta = (scrollY > 0.0) ? -1 : 1;
+        int maxS = Math.max(0, totalRules - VISIBLE_ROWS);
+        int next = Math.max(0, Math.min(maxS, scrollOffset + delta));
+        if (next != scrollOffset) {
+            scrollOffset = next;
+            this.rebuildWidgets();
+        }
+        return true;
     }
 
     @Override
@@ -115,14 +129,16 @@ public class AddTradePickerScreen extends Screen {
 
         VillagerTradeCatalog.ProfessionInfo prof = VillagerTradeCatalog.getProfession(professionId);
         GuiIconHelper.drawVillagerPortrait(graphics, prof, panelLeft + 10, panelTop + 3);
-        graphics.text(this.font, Component.literal("Tambah Trade — " + prof.displayName()), panelLeft + 32, panelTop + 9, 0xFF66EEFF);
+        graphics.text(this.font, Component.literal("Pilih Item — " + prof.displayName() + " (Scroll)"), panelLeft + 32, panelTop + 9, 0xFF66EEFF);
 
-        // Render ikon [Input] -> [Output] + nama + tanda centang di atas setiap baris tombol
         for (RowEntry row : visibleRows) {
             int bx = row.button().getX();
             int by = row.button().getY();
             int bw = row.button().getWidth();
 
+            if (row.active()) {
+                graphics.fill(bx, by, bx + 2, by + 22, 0xFF44FF66);
+            }
             graphics.item(row.rule().createInputIcon(), bx + 6, by + 3);
             graphics.text(this.font, Component.literal("→"), bx + 26, by + 7, 0xFF66EEFF);
             graphics.item(row.rule().createOutputIcon(), bx + 38, by + 3);
@@ -130,10 +146,12 @@ public class AddTradePickerScreen extends Screen {
             int textColor = row.active() ? 0xFF55FF77 : 0xFFEEEEEE;
             graphics.text(this.font, Component.literal(row.rule().displayName()), bx + 60, by + 7, textColor);
 
-            String mark = row.active() ? "✓" : "+";
-            int markColor = row.active() ? 0xFF44FF66 : 0xFFAAAAAA;
-            graphics.text(this.font, Component.literal(mark), bx + bw - 14, by + 7, markColor);
+            // Unified 6x6 green square indicator matching TinyMacGzScreen
+            GuiIconHelper.drawStatusSquare(graphics, bx + bw - 11, by + 8, row.active());
         }
+
+        GuiIconHelper.drawVerticalScrollbar(graphics, panelLeft + panelWidth - 13, listTop, listBottom - listTop,
+                scrollOffset, VISIBLE_ROWS, totalRules);
     }
 
     @Override
@@ -143,6 +161,7 @@ public class AddTradePickerScreen extends Screen {
 
     @Override
     public void onClose() {
+        ModConfig.save();
         if (this.minecraft != null) {
             this.minecraft.setScreen(this.parent);
         }
