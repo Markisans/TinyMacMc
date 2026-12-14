@@ -1,7 +1,9 @@
 package com.tinymacgz.preset;
 
 import com.mojang.blaze3d.platform.InputConstants;
+import com.tinymacgz.blackjack.BlackjackManager;
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.guard.AfkGuardManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.input.KeyEvent;
 import net.minecraft.core.component.DataComponents;
@@ -46,32 +48,37 @@ public class PresetMacroManager {
         ModConfig cfg = ModConfig.get();
         long now = System.currentTimeMillis();
 
-        // 1. Auto Sell Inventory (otomatis jeda saat Auto Farm dalam mode Tanam agar bibit tidak terjual!)
-        if (cfg.presetAutoSellEnabled && !AutoFarmManager.getInstance().isManagingSelling()) {
+        // CHANGED: Unified conflict arbitration — suppress competing presets while AFK Guard or Blackjack is active!
+        boolean guardAlertActive = AfkGuardManager.getInstance().isAlertActive();
+        boolean bjActive = BlackjackManager.getInstance().isSessionActive();
+
+        // 1. Auto Sell Inventory (yields to Auto Farm and AFK Guard alerts!)
+        if (cfg.presetAutoSellEnabled && !guardAlertActive && !AutoFarmManager.getInstance().isManagingSelling()) {
             tickAutoSell(mc, cfg, now);
         }
 
-        // 2. Auto Repair / Fix
-        if (cfg.presetAutoRepairEnabled) {
+        // 2. Auto Repair / Fix (yields while AFK Guard is actively evacuating/idle)
+        if (cfg.presetAutoRepairEnabled && !guardAlertActive) {
             tickAutoRepair(mc, cfg, now);
         }
 
-        // 3. Auto Eat (Mode FOOD atau Mode COMMAND)
-        if (cfg.presetAutoEatEnabled) {
+        // 3. Auto Eat (Mode FOOD atau Mode COMMAND; yields during active AFK Guard alert)
+        if (cfg.presetAutoEatEnabled && !guardAlertActive) {
             tickAutoEat(mc, cfg, now);
         } else if (eatingFood) {
             stopEatingFood(mc);
         }
 
-        // CHANGED: Auto Hold Click yields to both Auto Farm and Auto Gacha Villager
-        if (cfg.presetAutoHoldEnabled && !eatingFood && !cfg.presetAutoFarmEnabled && !cfg.presetAutoGachaEnabled) {
+        // CHANGED: Auto Hold Click yields to Auto Farm, Auto Gacha, Blackjack, and AFK Guard
+        if (cfg.presetAutoHoldEnabled && !eatingFood && !guardAlertActive && !bjActive
+                && !cfg.presetAutoFarmEnabled && !cfg.presetAutoGachaEnabled) {
             tickAutoHold(mc, cfg);
         } else {
             releaseHoldButtons(mc);
         }
 
-        // 5. Auto Command Berkala
-        if (cfg.presetAutoCmdEnabled) {
+        // 5. Auto Command Berkala (yields during AFK Guard alert)
+        if (cfg.presetAutoCmdEnabled && !guardAlertActive) {
             tickAutoCommand(mc, cfg, now);
         }
 

@@ -747,4 +747,72 @@ public final class AutoFarmLogic {
                 && (restockingSeedsForPlant || !separateSeed);
     }
 
+
+    // ==================== CHANGED: UNIFIED CLEARLAG / VACUUM / PLANT ARBITER & SELF-FEEDING GUARD ====================
+
+    /**
+     * Identifies internal TinyMacGz HUD/overlay notifications so our own ClearLag or AFK Guard toasts
+     * are NEVER fed back into onServerGameMessage().
+     */
+    public static boolean isInternalModNotification(String plainMessage) {
+        if (plainMessage == null || plainMessage.isEmpty()) {
+            return false;
+        }
+        String t = plainMessage.trim();
+        return t.startsWith("✦")
+                || t.startsWith("⚠")
+                || t.startsWith("✔")
+                || t.startsWith("[TinyMacGz]");
+    }
+
+    /**
+     * Single arbiter deciding whether ClearLag Emergency Panic may interrupt the current farm task.
+     * Prevents 20Hz VACUUM <-> PLANT ping-pong when the bag is 100% full (emptySlots == 0) during PLANT
+     * or while a plant-override window is active!
+     */
+    public static boolean shouldTriggerClearLagPanicInterrupt(
+            int clearLagSec,
+            int emergencySec,
+            int floorLootEntityCount,
+            boolean isPlantPhase,
+            int emptySlots,
+            boolean withinPlantOverrideWindow
+    ) {
+        if (clearLagSec < 0 || clearLagSec > emergencySec || floorLootEntityCount <= 0) {
+            return false;
+        }
+        if (isPlantPhase && (emptySlots <= 0 || withinPlantOverrideWindow)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Explicit arbitration inside VACUUM_LOOT when bag is critically full (emptySlots <= 1) during ClearLag Emergency:
+     * - Returns true if we should SELL immediately (opens 30 slots in 0.2s to save floating loot before ClearLag wipes it)
+     *   whenever curEmpty == 0 OR floor loot + offhand strictly covers curEmpty (+16 margin) OR standing mature crops cover it.
+     * - Returns false if the bag holds the ONLY remaining seeds needed for empty farmland -> transition to PLANT with override lock.
+     */
+    public static boolean shouldEmergencySellInClearLagVacuum(
+            boolean clearLagEmergencyActive,
+            boolean restockingSeedsForPlant,
+            boolean separateSeed,
+            int emptySlots,
+            int curEmptyFarmland,
+            int floorSeedItems,
+            int offhandSeeds,
+            boolean safeToSellSeeds
+    ) {
+        if (!clearLagEmergencyActive || emptySlots > 1) {
+            return false;
+        }
+        if (separateSeed || curEmptyFarmland <= 0) {
+            return true;
+        }
+        if (restockingSeedsForPlant) {
+            return false;
+        }
+        return safeToSellSeeds || (floorSeedItems + offhandSeeds) >= (curEmptyFarmland + 16);
+    }
+
 }

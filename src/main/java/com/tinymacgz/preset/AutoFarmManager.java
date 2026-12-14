@@ -451,6 +451,9 @@ public class AutoFarmManager {
     private String fullMoneyHoeName = "";
     private volatile int clearLagLastSec = -1;
     private volatile long clearLagUpdatedMs = 0L;
+    // CHANGED: Scoreboard freshness timestamp + anti-ping-pong override lock between ClearLag Vacuum & Rolling Plant
+    private volatile long lastScoreboardClearLagMs = 0L;
+    private long clearLagPlantOverrideUntilMs = 0L;
     private long lastClearLagPollMs = 0L;
     private volatile boolean clearLagPanicMode = false;
     private boolean vacuumFullFarm = false;
@@ -1217,6 +1220,7 @@ public class AutoFarmManager {
         clearLagLastSec = -1;
         clearLagUpdatedMs = 0L;
         clearLagPanicMode = false;
+        clearLagPlantOverrideUntilMs = 0L;
         vacuumFullFarm = false;
         vacuumTargetEntityId = -1;
         vacuumBestTargetDist = Double.POSITIVE_INFINITY;
@@ -1301,6 +1305,7 @@ public class AutoFarmManager {
         fullMoneyPickaxeName = "";
         fullMoneyHoeName = "";
         clearLagPanicMode = false;
+        clearLagPlantOverrideUntilMs = 0L;
         vacuumFullFarm = false;
         vacuumTargetEntityId = -1;
         vacuumBestTargetDist = Double.POSITIVE_INFINITY;
@@ -1663,6 +1668,7 @@ public class AutoFarmManager {
         this.fullMoneyPickaxeName = "";
         this.fullMoneyHoeName = "";
         this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
         this.vacuumFullFarm = false;
         this.vacuumTargetEntityId = -1;
         this.vacuumBestTargetDist = Double.POSITIVE_INFINITY;
@@ -2293,14 +2299,23 @@ public class AutoFarmManager {
                 int clSec = getEffectiveClearLagSec(now);
                 LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
 
-                // 1. ClearLag Darurat (<= 18s): sedot SEMUA loot dulu (Sprint-Fly cepat), lalu SAMBIL TANAM atau JUAL PROAKTIF!
+                // 1. ClearLag Darurat (<= 22s): sedot SEMUA loot dulu (jika slot cukup atau aman jual darurat), jika tas 0 slot & butuh tanam -> TANAM dulu dengan override!
                 if (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC) {
-                    if (fieldLoot.entityCount() > 0) {
+                    int offhandCl = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
+                    boolean safeSellCl = AutoFarmLogic.isSafeToSellActiveSeed(
+                            totalMatureReady, totalEmpty, offhandCl, getConservativeYieldPerBlock(mc));
+                    boolean canEmergencySell = AutoFarmLogic.shouldEmergencySellInClearLagVacuum(
+                            true, this.restockingSeedsForPlant, activeCrop.separateSeed,
+                            emptySlots, totalEmpty, fieldLoot.seedItems(), offhandCl, safeSellCl);
+                    if (fieldLoot.entityCount() > 0 && (emptySlots > 0 || canEmergencySell)) {
                         enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, true);
                         return;
                     }
                     if (!allPTasks.isEmpty() && seedsInAllSlots > 0) {
                         chosen = pickNearestTask(allPTasks, curSweep, curShift);
+                        if (fieldLoot.entityCount() > 0 && emptySlots <= 0) {
+                            this.clearLagPlantOverrideUntilMs = now + 5000L;
+                        }
                     } else if (!hTasks.isEmpty()) {
                         // Tidak ada yang perlu ditanam -> manfaatkan waktu tunggu untuk jual proaktif jika tas sudah cukup terisi
                         if (emptySlots <= Math.max(effSafeSlots + 2, usableSlots / 2)) {
@@ -2318,9 +2333,9 @@ public class AutoFarmManager {
                     }
                 }
 
-                // 2. ClearLag Waspada (23..38s): sedot SEMUA loot di seluruh lahan dulu (Sprint-Fly cepat), baru sambil TANAM!
+                // 2. ClearLag Waspada (23..38s): bila tas 0 slot & ada baris kosong -> tanam dulu agar slot lega; selain itu sedot loot!
                 if (chosen == null && clSec > CLEARLAG_EMERGENCY_SEC && clSec <= CLEARLAG_CAUTION_SEC) {
-                    if (fieldLoot.entityCount() > 0) {
+                    if (fieldLoot.entityCount() > 0 && (emptySlots > 0 || allPTasks.isEmpty() || activeCrop.separateSeed)) {
                         enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
                         return;
                     }
@@ -4785,6 +4800,10 @@ public class AutoFarmManager {
                 this.rotStartPitch = mc.player.getXRot();
                 this.rotStartMs = now;
             }
+            if (stateAfterSell == FarmState.VACUUM_LOOT) {
+                this.vacuumLastPickupMs = now;
+                this.vacuumLastProgressMs = now;
+            }
             this.state = stateAfterSell;
             this.lastMoveCheckX = mc.player.getX();
             this.lastMoveCheckZ = mc.player.getZ();
@@ -6261,6 +6280,10 @@ public class AutoFarmManager {
         if (plain.isEmpty()) {
             return;
         }
+        // CHANGED: NEVER parse TinyMacGz's own notifyFarm()/HUD overlay messages (prevents CL:22s self-feeding freeze!)
+        if (AutoFarmLogic.isInternalModNotification(plain)) {
+            return;
+        }
         long now = System.currentTimeMillis();
 
         if (!overlay && (state != FarmState.IDLE || (now - lastSellCommandMs) <= 6000L)) {
@@ -6298,12 +6321,16 @@ public class AutoFarmManager {
             this.clearLagLastSec = -1;
             this.clearLagUpdatedMs = now;
             this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
             return;
         }
-        int parsed = parseClearLagSecondsFromLine(plain, true);
-        if (parsed >= 0) {
-            this.clearLagLastSec = parsed;
-            this.clearLagUpdatedMs = now;
+        // CHANGED: Ignore noisy chat/overlay ClearLag guesses while live Scoreboard is actively updating (<4s fresh)!
+        if ((now - this.lastScoreboardClearLagMs) >= 4000L) {
+            int parsed = parseClearLagSecondsFromLine(plain, true);
+            if (parsed >= 0) {
+                this.clearLagLastSec = parsed;
+                this.clearLagUpdatedMs = now;
+            }
         }
     }
 
@@ -6364,8 +6391,10 @@ public class AutoFarmManager {
                 if (parsed >= 0) {
                     this.clearLagLastSec = parsed;
                     this.clearLagUpdatedMs = now;
+                    this.lastScoreboardClearLagMs = now;
                     if (parsed > CLEARLAG_EMERGENCY_SEC + 4) {
                         this.clearLagPanicMode = false;
+                        this.clearLagPlantOverrideUntilMs = 0L;
                     }
                     return;
                 }
@@ -6414,6 +6443,7 @@ public class AutoFarmManager {
         if (rawRem < -3) {
             this.clearLagLastSec = -1;
             this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
             return -1;
         }
         return Math.max(0, rawRem);
@@ -6430,9 +6460,13 @@ public class AutoFarmManager {
         if (clSec < 0 || clSec > CLEARLAG_EMERGENCY_SEC) {
             return false;
         }
-        // Zona darurat ClearLag (<= 22s): interupsi baik PANEN maupun TANAM segera jika masih ada 1 pun loot di seluruh lahan!
+        int emptySlots = countEmptySlots(mc.player.getInventory());
+        boolean withinPlantOverride = (now < this.clearLagPlantOverrideUntilMs) && emptySlots < 4;
         LootScan fieldLoot = scanFarmLootItems(mc, true, 0, 0);
-        if (fieldLoot.entityCount() > 0) {
+        // CHANGED: Single unified arbiter — NEVER hijack PLANT into VACUUM_LOOT when bag is 0-slot full or within plant-override window!
+        if (AutoFarmLogic.shouldTriggerClearLagPanicInterrupt(
+                clSec, CLEARLAG_EMERGENCY_SEC, fieldLoot.entityCount(),
+                phase == Phase.PLANT, emptySlots, withinPlantOverride)) {
             // CHANGED: Flush partial harvested/planted block stats before ClearLag panic clears activeTask & record save
             flushActiveTaskStatsBeforeInterrupt(mc);
             farmStats.incrementClearLagSave();
@@ -6544,7 +6578,8 @@ public class AutoFarmManager {
         int emptySlots = countEmptySlots(inv);
         int clSec = getEffectiveClearLagSec(now);
 
-        // CHANGED: During VACUUM_LOOT, ALWAYS prioritize PLANTING empty farmland FIRST before selling active seed-crops!
+        // CHANGED: Unified conflict-free arbiter inside VACUUM_LOOT (zero VACUUM <-> PLANT ping-pong!)
+        boolean clEmergencyNow = (clSec >= 0 && clSec <= CLEARLAG_EMERGENCY_SEC);
         if (emptySlots <= 2 && (emptySlots == 0 || (now - lastVacuumRowScanMs) >= 500L)) {
             lastVacuumRowScanMs = now;
             List<RowProfile> profiles = scanAllRowProfiles(mc);
@@ -6555,30 +6590,55 @@ public class AutoFarmManager {
                 if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmpty += rp.emptyCount();
             }
             int seedsNow = countItemAllSlots(inv, activeCrop.seedItem);
+            int offhandSeeds = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
             List<WorkTask> vacPlantTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), false, this.shiftDirection < 0, false);
 
-            // 1) If we are restocking seeds OR farming crop==seed with empty farmland waiting -> PLANT FIRST (frees slots & plants)!
+            // Always sell non-seed leftover crops first if any exist (never touches active seeds!)
+            String nonSeedOther = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+            if (nonSeedOther != null) {
+                queueSmartSell(mc, nonSeedOther, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                return;
+            }
+
+            // A) CLEARLAG EMERGENCY (<= 22s) WITH FULL BAG (<= 1 slot):
+            //    Sell immediately ONLY if floor loot + offhand or standing mature crops guarantee replanting -> saves all loot before ClearLag wipes it!
+            if (clEmergencyNow && emptySlots <= 1) {
+                LootScan curLootCheck = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
+                boolean safeSell = AutoFarmLogic.isSafeToSellActiveSeed(
+                        remMature, curEmpty, offhandSeeds, getConservativeYieldPerBlock(mc));
+                if (curLootCheck.entityCount() > 0 && AutoFarmLogic.shouldEmergencySellInClearLagVacuum(
+                        true, this.restockingSeedsForPlant, activeCrop.separateSeed,
+                        emptySlots, curEmpty, curLootCheck.seedItems(), offhandSeeds, safeSell)) {
+                    String emCmd = pickBestSellCommandForInventory(mc, cfg, !activeCrop.separateSeed || curEmpty == 0);
+                    if (emCmd != null) {
+                        appendFarmLog("[CLEARLAG_VACUUM_SELL] CL " + clSec + "s & tas penuh (" + emptySlots
+                                + " slot) -> jual cepat utk selamatkan " + curLootCheck.totalItems() + " loot: /" + emCmd, false);
+                        queueSmartSell(mc, emCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                        return;
+                    }
+                }
+            }
+
+            // B) PLANT-FIRST PRIORITY (normal vacuum OR ClearLag emergency where bag holds our only planting seeds):
+            //    Clear clearLagPanicMode & arm 5s plant-override lock so checkAndTriggerClearLagPanic NEVER bounces us back!
             if (!"HARVEST".equals(cfg.presetAutoFarmCycleMode)
                     && AutoFarmLogic.shouldPrioritizePlantOverVacuumSell(
                             this.restockingSeedsForPlant, activeCrop.separateSeed, emptySlots, curEmpty, seedsNow)) {
-                String nonSeedOther = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
-                if (nonSeedOther != null) {
-                    queueSmartSell(mc, nonSeedOther, emptySlots, now, FarmState.VACUUM_LOOT, true);
-                    return;
-                }
                 for (RowProfile rp : profiles) {
                     if (rp.emptyCount() > 0) {
                         exhaustedPlantRows.remove(rp.rowBlk());
                     }
                 }
                 if (tryInterruptForRollingPlant(mc, cfg, profiles, this.shiftDirection < 0, now, false)) {
+                    this.clearLagPanicMode = false;
+                    this.clearLagPlantOverrideUntilMs = now + 5000L;
                     appendFarmLog("[VACUUM_PLANT_FIRST] Tas terisi (" + emptySlots + " slot, bibit=" + seedsNow
-                            + ", curEmpty=" + curEmpty + ") -> PRIORITAS TANAM DULU sebelum jual!", false);
+                            + ", curEmpty=" + curEmpty + ") -> PRIORITAS TANAM DULU (override 5s)!", false);
                     return;
                 }
             }
 
-            // 2) Only sell if active seed selling is allowed (curEmpty == 0, non-seed crop, or no plantable rows & not restocking)!
+            // C) Standard Vacuum Sell (only when allowed by plant-before-sell rules, e.g. curEmpty == 0 or separateSeed)
             String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false, false, !vacPlantTasks.isEmpty());
             if (sellCmd == null && emptySlots == 0) {
                 sellCmd = pickBestSellCommandForInventory(mc, cfg, curEmpty == 0 && !this.restockingSeedsForPlant);
@@ -6589,10 +6649,9 @@ public class AutoFarmManager {
                 return;
             }
 
-            // 3) True 0-slot deadlock fallback ONLY if NOT restocking & no plantable row exists & floor loot + offhand strictly covers curEmpty
+            // D) True 0-slot deadlock fallback ONLY if NOT restocking & no plantable row exists & floor loot + offhand strictly covers curEmpty
             if (emptySlots == 0 && !this.restockingSeedsForPlant && curEmpty > 0 && seedsNow > 0) {
                 LootScan curLootCheck = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
-                int offhandSeeds = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
                 int invCropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
                 if (AutoFarmLogic.shouldAllowEmergencyVacuumSell(emptySlots, curEmpty, curLootCheck.seedItems(), offhandSeeds, invCropCount)) {
                     String emCmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
@@ -6631,6 +6690,7 @@ public class AutoFarmManager {
                         double curSh = sweepAlongX ? mc.player.getZ() : mc.player.getX();
                         WorkTask pTask = pickNearestTask(clPlantTasks, curSw, curSh);
                         this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
                         appendFarmLog("[CLEARLAG_PLANT] Lantai bersih (CL " + clSec + "s) -> sambil tanam rows["
                                 + pTask.rowLowBlk() + ".." + pTask.rowHighBlk() + "]", false);
                         notifyFarm(mc, "§b✦ Lantai bersih (CL " + clSec + "s) — sambil tanam!", 0xFF66EEFF, 3200L);
@@ -6658,6 +6718,7 @@ public class AutoFarmManager {
                 return;
             }
             this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
             this.vacuumTargetEntityId = -1;
             if (this.afkGuardCleanMode) {
                 this.state = FarmState.GUARD_CLEAN_AND_SECURE;
@@ -7828,6 +7889,7 @@ public class AutoFarmManager {
         this.pendingFinalSellBeforeStop = false;
         this.finalSellSucceeded = false;
         this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
         this.vacuumTargetEntityId = -1;
         this.vacuumBestTargetDist = Double.POSITIVE_INFINITY;
         this.vacuumIgnoredEntities.clear();
@@ -8586,6 +8648,7 @@ public class AutoFarmManager {
         this.activeTask = null;
         this.afkGuardCleanMode = true;
         this.clearLagPanicMode = false;
+        this.clearLagPlantOverrideUntilMs = 0L;
         this.state = FarmState.GUARD_CLEAN_AND_SECURE;
         appendFarmLog("[AFK_GUARD_CLEAN] Masuk mode Bereskan & Jual (panen dilarang total!)", false);
         return true;

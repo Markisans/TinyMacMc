@@ -185,8 +185,14 @@ public class AfkGuardManager {
         if (state != GuardState.MONITORING || !isAnyAutomationActive(cfg)) {
             return;
         }
+        // CHANGED: Ignore TinyMacGz's own overlay toasts so mod notifications never self-trigger AFK Guard!
+        String rawMsg = message.getString();
+        String plainMsg = rawMsg.replaceAll("§[0-9a-fk-orxA-FK-ORX]", "");
+        if (overlay && com.tinymacgz.preset.AutoFarmLogic.isInternalModNotification(plainMsg)) {
+            return;
+        }
         String ownName = mc.player.getName().getString();
-        if (AfkGuardLogic.isSuspiciousChat(message.getString(), ownName)) {
+        if (AfkGuardLogic.isSuspiciousChat(rawMsg, ownName)) {
             triggerAlert(mc, cfg, "Chat/Captcha mencurigakan", true, System.currentTimeMillis());
         }
     }
