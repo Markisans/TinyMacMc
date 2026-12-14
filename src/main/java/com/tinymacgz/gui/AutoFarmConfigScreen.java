@@ -34,6 +34,8 @@ public class AutoFarmConfigScreen extends Screen {
     // CHANGED: User-editable Auto-Loop min maturity % (40..100, e.g. 98) & obstacle break exclude list
     private EditBox loopPctBox;
     private EditBox excludeBlocksBox;
+    // CHANGED: Optional Watchdog backup home command EditBox
+    private EditBox backupHomeBox;
 
     private int panelLeft;
     private int panelTop;
@@ -92,6 +94,7 @@ public class AutoFarmConfigScreen extends Screen {
         this.sellCmdBox = null;
         this.loopPctBox = null;
         this.excludeBlocksBox = null;
+        this.backupHomeBox = null;
 
         this.panelWidth = Math.min(458, this.width - 14);
         this.panelHeight = Math.min(282, this.height - 10);
@@ -367,6 +370,12 @@ public class AutoFarmConfigScreen extends Screen {
         this.sellCmdBox.setValue(cfg.presetAutoFarmSellCommand);
         this.addRenderableWidget(this.sellCmdBox);
 
+        // CHANGED: Optional Backup Home input for Watchdog 24/7 self-healing if /back fails
+        this.backupHomeBox = new EditBox(this.font, leftX, panelTop + 216, leftW, 17, Component.literal("BackupHome"));
+        this.backupHomeBox.setMaxLength(64);
+        this.backupHomeBox.setValue(cfg.presetAutoFarmBackupHome);
+        this.addRenderableWidget(this.backupHomeBox);
+
         this.addRenderableWidget(Button.builder(
                 Component.literal("Back"),
                 b -> this.onClose()
@@ -571,6 +580,7 @@ public class AutoFarmConfigScreen extends Screen {
         if (sellCmdBox != null && !sellCmdBox.getValue().isBlank()) cfg.presetAutoFarmSellCommand = sellCmdBox.getValue().trim();
         if (loopPctBox != null) cfg.presetAutoFarmLoopMinMaturePct = parseIntSafe(loopPctBox.getValue(), cfg.presetAutoFarmLoopMinMaturePct);
         if (excludeBlocksBox != null && !excludeBlocksBox.getValue().isBlank()) cfg.presetAutoFarmBreakExcludeBlocks = excludeBlocksBox.getValue().trim();
+        if (backupHomeBox != null) cfg.presetAutoFarmBackupHome = backupHomeBox.getValue().trim();
         ModConfig.save();
     }
 
@@ -707,6 +717,7 @@ public class AutoFarmConfigScreen extends Screen {
         graphics.text(this.font, Component.literal(detSummary), leftX, panelTop + 180,
                 detSummary.contains("✓") ? 0xFF55FF88 : 0xFFFFCC66);
         graphics.text(this.font, Component.literal("Multi-Farm otomatis pilih ladang di posisimu."), leftX, panelTop + 192, 0xFF8899AA);
+        graphics.text(this.font, Component.literal("Home Cadangan (jika /back gagal):"), leftX, panelTop + 205, 0xFF99CCEE);
 
         graphics.text(this.font, Component.literal("Kalibrasi Gerak & Radius CE"), rightX, panelTop + 49, 0xFF66EEFF);
         String calBadge = cfg.presetAutoFarmMotionCalibrated ? "Status: Terkalibrasi ✓" : "Status: Default (Disarankan Kalibrasi)";

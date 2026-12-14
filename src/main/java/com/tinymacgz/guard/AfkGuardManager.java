@@ -149,6 +149,21 @@ public class AfkGuardManager {
         }
     }
 
+    public void grantResumeGrace(long durationMs) {
+        this.resumeGraceUntilMs = Math.max(this.resumeGraceUntilMs, System.currentTimeMillis() + durationMs);
+        this.lastTrackX = Double.NaN;
+    }
+
+    public boolean isCriticalAlertActive() {
+        return isAlertActive() && lastTriggerWasCritical;
+    }
+
+    public boolean hasNearbyStaff(Minecraft mc, ModConfig cfg) {
+        if (mc == null || mc.level == null || mc.player == null) return false;
+        String threat = scanNearbyPlayersAndStaff(mc, cfg);
+        return threat != null && threat.startsWith("STAFF:");
+    }
+
     public void onDisconnected(Minecraft mc) {
         releaseKeys(mc, true);
         this.lastTrackX = Double.NaN;
@@ -248,12 +263,25 @@ public class AfkGuardManager {
             return;
         }
 
-        // 1. Trigger 3 (Instant): Sudden forced teleport (>10 blocks in 1 tick while in same dimension, respecting post-/back grace)
-        if (cfg.afkGuardTriggerAdminAnomaly && now >= resumeGraceUntilMs && !Double.isNaN(lastTrackX) && curDim.equals(lastTrackDim)) {
-            double jumpSq = Math.pow(mc.player.getX() - lastTrackX, 2)
+        // 1. Trigger 3 (Instant): Contextual teleport check — if Staff or Captcha present -> lock critical alert;
+        //    if non-staff/non-captcha teleport during Auto Farm (e.g. server event) -> hand off to Watchdog /back recovery!
+        if (cfg.afkGuardTriggerAdminAnomaly && now >= resumeGraceUntilMs && !Double.isNaN(lastTrackX)) {
+            double jumpSq = !curDim.equals(lastTrackDim)
+                    ? 9999.0
+                    : (Math.pow(mc.player.getX() - lastTrackX, 2)
                     + Math.pow(mc.player.getY() - lastTrackY, 2)
-                    + Math.pow(mc.player.getZ() - lastTrackZ, 2);
+                    + Math.pow(mc.player.getZ() - lastTrackZ, 2));
             if (jumpSq > 100.0) {
+                boolean staffNear = hasNearbyStaff(mc, cfg);
+                boolean foreignGui = (mc.screen != null && !isAllowedScreen(mc.screen));
+                if (!staffNear && !foreignGui && AutoFarmManager.getInstance().isRunning()) {
+                    lastTrackX = mc.player.getX();
+                    lastTrackY = mc.player.getY();
+                    lastTrackZ = mc.player.getZ();
+                    lastTrackDim = curDim;
+                    AutoFarmManager.getInstance().onContextualTeleportDetected(mc, now);
+                    return;
+                }
                 triggerAlert(mc, cfg, "Teleport paksa terdeteksi", true, now);
                 return;
             }
@@ -372,12 +400,12 @@ public class AfkGuardManager {
                 if (AutoFarmManager.getInstance().isRunning() && AutoFarmManager.getInstance().enterAfkGuardCleanAndSecure(mc, now)) {
                     this.state = GuardState.CLEAN_AND_SECURE;
                 } else {
-                    AutoFarmManager.getInstance().stop(mc, "", false);
+                    AutoFarmManager.getInstance().pauseForAfkGuard(mc);
                     this.state = GuardState.HOLDING_IDLE;
                 }
             }
             case "SAFE_AFK_SPOT" -> {
-                AutoFarmManager.getInstance().stop(mc, "", false);
+                AutoFarmManager.getInstance().pauseForAfkGuard(mc);
                 this.evacStartMs = now;
                 this.evacHomeSent = false;
                 if (cfg.afkGuardSafeHome != null && !cfg.afkGuardSafeHome.isBlank()) {
@@ -389,7 +417,7 @@ public class AfkGuardManager {
                 }
             }
             case "DISCONNECT" -> {
-                AutoFarmManager.getInstance().stop(mc, "", false);
+                AutoFarmManager.getInstance().pauseForAfkGuard(mc);
                 this.state = GuardState.HOLDING_IDLE;
                 try {
                     if (mc.player != null && mc.player.connection != null && mc.player.connection.getConnection() != null) {
@@ -402,7 +430,7 @@ public class AfkGuardManager {
             }
             default -> {
                 // HOVER_IDLE
-                AutoFarmManager.getInstance().stop(mc, "", false);
+                AutoFarmManager.getInstance().pauseForAfkGuard(mc);
                 this.state = GuardState.HOLDING_IDLE;
             }
         }

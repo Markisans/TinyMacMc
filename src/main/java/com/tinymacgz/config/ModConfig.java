@@ -133,6 +133,8 @@ public class ModConfig {
     // CHANGED: 24/7 Smart Auto-Loop (bottom-up regrow wait; user-editable 40..100%, e.g. 98%)
     public boolean presetAutoFarmAutoLoop = false;
     public int presetAutoFarmLoopMinMaturePct = 98;
+    // CHANGED: Optional backup home command for 24/7 Watchdog if /back fails after teleport/restart
+    public String presetAutoFarmBackupHome = "";
     // CHANGED: Anti-Stuck Obstacle Recovery (detour first; break non-excluded block only as last resort)
     public boolean presetAutoFarmAllowBreakObstacle = true;
     public String presetAutoFarmBreakExcludeBlocks = "glass,stained_glass,glass_pane,froglight,sea_lantern,glowstone,shroomlight,lantern,farmland,soul_sand,water,slab,stair,trapdoor,door,fence,gate,wall,chest,barrel,shulker_box,spawner,sign,bedrock,obsidian,beacon,hopper,piston,dispenser,dropper";
@@ -403,6 +405,7 @@ public class ModConfig {
         // CHANGED: Sanitize Auto-Loop, Multi-Farm profiles & Auto Gacha Villager config
         if (presetAutoFarmLoopMinMaturePct < 40) presetAutoFarmLoopMinMaturePct = 40;
         if (presetAutoFarmLoopMinMaturePct > 100) presetAutoFarmLoopMinMaturePct = 100;
+        if (presetAutoFarmBackupHome == null) presetAutoFarmBackupHome = "";
         if (presetAutoFarmProfiles == null) {
             presetAutoFarmProfiles = new ArrayList<>();
         }
