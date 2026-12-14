@@ -205,16 +205,58 @@ public final class AutoTradeLogic {
     }
 
     /**
-     * CHANGED (v2.3.5): Strict multi-floor vertical transit triggers.
-     * - Enter transit whenever |targetY - playerY| > 1.5 (catches 2-block, 3-block, & 4-block stacked halls).
-     * - Exit transit ONLY when |targetY - playerY| <= 0.42 and vertical velocity settled (<= 0.22),
-     *   guaranteeing feet clear floor ledges/overhangs before moving horizontally toward upper-floor villagers!
+     * CHANGED (v2.3.7): Precision altitude control for 2-block-tall stacked trading hall floors!
+     * A Minecraft player hitbox is 1.80 blocks tall, so entering a 2.0-block-tall corridor [floorY .. floorY+2.0]
+     * requires feet strictly inside [floorY + 0.01 .. floorY + 0.18] (hover target = floorY + 0.08).
+     * - Below floorY: feet slam into the upper floor's Stone Brick / Froglight ledge!
+     * - Above floorY + 0.20: head (Y + 1.80) slams into the next floor's ceiling!
      */
+    public static final double FLIGHT_CORRIDOR_HOVER_OFFSET = 0.08;
+
     public static boolean needsVerticalFloorTransit(double playerY, double targetY) {
-        return Math.abs(targetY - playerY) > 1.5;
+        return Math.abs(targetY - playerY) > 1.25;
     }
 
     public static boolean hasReachedTransitAltitude(double playerY, double targetY, double velY) {
-        return Math.abs(targetY - playerY) <= 0.42 && Math.abs(velY) <= 0.22;
+        // Must clear the floor ledge (>= targetY - 0.02 when resting on floor, or +0.01..+0.18 when hovering)
+        // and stay strictly under the 2-block ceiling (<= targetY + 0.19) with settled vertical velocity!
+        double rel = playerY - targetY;
+        return rel >= -0.02 && rel <= 0.19 && Math.abs(velY) <= 0.14;
+    }
+
+    /**
+     * Computes tight flight vertical control for a 2-block-tall corridor:
+     * returns +1 (press Jump), -1 (press Shift), or 0 (hold steady).
+     */
+    public static int computeFlightVerticalControl(double playerY, double velY, double floorY) {
+        double targetHoverY = floorY + FLIGHT_CORRIDOR_HOVER_OFFSET;
+        double predY = playerY + velY * 2.0;
+        if (predY < targetHoverY - 0.04) return 1;
+        if (predY > targetHoverY + 0.05) return -1;
+        return 0;
+    }
+
+    /**
+     * CHANGED (v2.3.6): Pure line-of-sight rule for clicking a Villager inside a trading-hall stall.
+     * Partial window blocks (top Trapdoors, Slabs, Stairs, Carpets) and open Doors/Gates leave a clickable gap
+     * to interact with the villager, while full solid blocks (Stone Bricks, Glass, closed Doors) still block!
+     */
+    public static boolean blocksVillagerClickRay(
+            boolean isAir,
+            boolean isTrapdoor,
+            boolean isSlab,
+            boolean isStair,
+            boolean isCarpet,
+            boolean isDoorOrGate,
+            boolean doorOrGateOpen,
+            boolean blocksMotion
+    ) {
+        if (isAir || isTrapdoor || isSlab || isStair || isCarpet) {
+            return false;
+        }
+        if (isDoorOrGate) {
+            return !doorOrGateOpen;
+        }
+        return blocksMotion;
     }
 }

@@ -30,16 +30,22 @@ import net.minecraft.world.item.trading.MerchantOffers;
 import net.minecraft.world.level.block.BarrelBlock;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.CarpetBlock;
 import net.minecraft.world.level.block.ChestBlock;
 import net.minecraft.world.level.block.DoorBlock;
 import net.minecraft.world.level.block.FenceGateBlock;
 import net.minecraft.world.level.block.ShulkerBoxBlock;
+import net.minecraft.world.level.block.SlabBlock;
+import net.minecraft.world.level.block.StairBlock;
+import net.minecraft.world.level.block.TrapDoorBlock;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -120,6 +126,9 @@ public class AutoTradeManager {
     private long lastFlyCmdMs = 0L;
     private int flyLiftoffTicks = 0;
     private boolean transitAlignedToShaft = false;
+    // CHANGED (v2.3.7): Lightweight 2D BFS waypoints so player walks cleanly around Lime Shulker Boxes & corridor obstacles
+    private final List<BlockPos> corridorWaypoints = new ArrayList<>();
+    private int corridorWpIdx = 0;
 
     private final Set<Long> exhaustedContainers = new HashSet<>();
     private final Set<Long> inaccessibleContainers = new HashSet<>();
@@ -600,26 +609,37 @@ public class AutoTradeManager {
         double tx = targetStandPos.getX() + 0.5;
         double ty = targetStandPos.getY();
         double tz = targetStandPos.getZ() + 0.5;
-        double cDistSq = mc.player.distanceToSqr(targetContainerPos.getX() + 0.5, targetContainerPos.getY() + 0.5, targetContainerPos.getZ() + 0.5);
 
-        if (cDistSq <= 3.6 * 3.6 && Math.abs(mc.player.getY() - ty) <= 1.8 && hasClearLineOfSightToBlock(mc, targetContainerPos)) {
+        if (needsVerticalTransit(mc, ty)) {
             releaseKeys(mc, false);
+            AutoState ret = (nextOpenState == AutoState.OPEN_EMERALD_SHULKER)
+                    ? AutoState.MOVE_TO_EMERALD_SHULKER : AutoState.MOVE_TO_CONTAINER;
+            startVerticalTransit(mc, tx, ty, tz, ret, now);
+            return;
+        }
+
+        double cDistSq = mc.player.distanceToSqr(targetContainerPos.getX() + 0.5, targetContainerPos.getY() + 0.5, targetContainerPos.getZ() + 0.5);
+        if (cDistSq <= 3.6 * 3.6 && Math.abs(mc.player.getY() - ty) <= 1.5 && hasClearLineOfSightToBlock(mc, targetContainerPos)) {
+            releaseKeys(mc, false);
+            corridorWaypoints.clear();
             transitionAuto(nextOpenState, now);
             return;
         }
 
         double dist = Math.hypot(tx - mc.player.getX(), tz - mc.player.getZ());
-        if (dist < bestProgressDist - 0.25) {
+        if (dist < bestProgressDist - 0.22) {
             bestProgressDist = dist;
             lastProgressMs = now;
-        } else if ((now - lastProgressMs) > 3500L) {
+        } else if ((now - lastProgressMs) > 4000L) {
             inaccessibleContainers.add(targetContainerPos.asLong());
             releaseKeys(mc, false);
+            corridorWaypoints.clear();
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
 
-        driveFastToward(mc, tx, ty, tz, dist > 2.4);
+        ensureCorridorPathTo(mc, (int) Math.floor(ty), targetStandPos.getX(), targetStandPos.getZ());
+        driveAlongCorridorOrDirect(mc, tx, ty, tz, dist > 2.4);
     }
 
     private void tickAutoOpenContainer(Minecraft mc, ModConfig cfg, long now, AutoState nextMenuState) {
@@ -637,6 +657,11 @@ public class AutoTradeManager {
         if ((now - autoStateStartMs) > 2200L) {
             inaccessibleContainers.add(targetContainerPos.asLong());
             transitionAuto(AutoState.DECIDE, now);
+            return;
+        }
+        // CHANGED (v2.3.7): Never right-click a container while sneaking (Shift would try placing held block instead of opening!)
+        if (mc.player.isShiftKeyDown()) {
+            mc.options.keyShift.setDown(false);
             return;
         }
         double aimYOff = AutoTradeLogic.preferredContainerAimYOffset(targetContainerPos.getY(), mc.player.getBlockY());
@@ -813,16 +838,16 @@ public class AutoTradeManager {
             return;
         }
 
-        // Compute open corridor standing/hover spot in front of the villager stall (never flies into stone brick stall!)
         BlockPos frontSpot = findOpenSpotInFrontOfVillager(mc, v);
         double navX = (frontSpot != null) ? (frontSpot.getX() + 0.5) : v.getX();
-        double navY = v.getY();
+        double navY = Math.floor(v.getY());
         double navZ = (frontSpot != null) ? (frontSpot.getZ() + 0.5) : v.getZ();
 
         double distSq = v.distanceToSqr(mc.player);
         boolean sameFloorClose = Math.abs(v.getY() - mc.player.getY()) <= 1.25;
         if (distSq <= 3.6 * 3.6 && sameFloorClose && hasClearLineOfSightToVillager(mc, v)) {
             releaseKeys(mc, false);
+            corridorWaypoints.clear();
             transitionAuto(AutoState.OPEN_VILLAGER, now);
             return;
         }
@@ -831,16 +856,18 @@ public class AutoTradeManager {
         if (dist < bestProgressDist - 0.22) {
             bestProgressDist = dist;
             lastProgressMs = now;
-        } else if ((now - lastProgressMs) > 4200L) {
-            // CHANGED (v2.3.5): Short cooldown instead of permanently flagging as restock-locked!
+        } else if ((now - lastProgressMs) > 4500L) {
             tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
             releaseKeys(mc, false);
+            corridorWaypoints.clear();
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
 
-        // Keep altitude locked at villager's floor Y when flying so we never clip overhangs or drop down!
-        driveFastToward(mc, navX, navY, navZ, dist > 3.0);
+        if (frontSpot != null) {
+            ensureCorridorPathTo(mc, (int) Math.floor(navY), frontSpot.getX(), frontSpot.getZ());
+        }
+        driveAlongCorridorOrDirect(mc, navX, navY, navZ, dist > 3.0);
     }
 
     private void tickAutoOpenVillager(Minecraft mc, ModConfig cfg, long now) {
@@ -863,11 +890,15 @@ public class AutoTradeManager {
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
-        // Hold steady altitude while flying in front of an upper-floor stall
+        // CHANGED (v2.3.7): Never press Shift during villager click tick (use tight Jump-only hover if slightly low; wait 1 tick if shifting)
+        if (mc.player.isShiftKeyDown()) {
+            mc.options.keyShift.setDown(false);
+            return;
+        }
         if (mc.player.getAbilities().flying) {
-            double errY = v.getY() - mc.player.getY();
-            mc.options.keyJump.setDown(errY > 0.25);
-            mc.options.keyShift.setDown(errY < -0.25);
+            int vCtrl = AutoTradeLogic.computeFlightVerticalControl(mc.player.getY(), mc.player.getDeltaMovement().y, Math.floor(v.getY()));
+            mc.options.keyJump.setDown(vCtrl > 0);
+            mc.options.keyShift.setDown(false);
             keysControlled = true;
         }
         double aimY = v.getY() + 1.25;
@@ -889,12 +920,15 @@ public class AutoTradeManager {
     }
 
     private void startVerticalTransit(Minecraft mc, double tx, double ty, double tz, AutoState returnState, long now) {
-        BlockPos shaft = findClearVerticalShaft(mc, tx, tz, (int) Math.floor(mc.player.getY()), (int) Math.floor(ty));
+        int curFloorY = (int) Math.floor(mc.player.getY());
+        int tgtFloorY = (int) Math.floor(ty);
+        corridorWaypoints.clear();
+        corridorWpIdx = 0;
+
+        BlockPos shaft = findClearVerticalShaftBfs(mc, tx, tz, curFloorY, tgtFloorY);
         if (shaft == null) {
-            // Fallback: try flying up from current spot if overhead is open, else skip temporarily
-            if (isColumnVerticallyClear(mc, mc.player.getBlockX(), mc.player.getBlockZ(),
-                    (int) Math.floor(mc.player.getY()), (int) Math.floor(ty))) {
-                shaft = new BlockPos(mc.player.getBlockX(), (int) Math.floor(mc.player.getY()), mc.player.getBlockZ());
+            if (isColumnVerticallyClear(mc, mc.player.getBlockX(), mc.player.getBlockZ(), curFloorY, tgtFloorY)) {
+                shaft = new BlockPos(mc.player.getBlockX(), curFloorY, mc.player.getBlockZ());
             } else {
                 if (returnState == AutoState.MOVE_TO_VILLAGER && targetVillagerId >= 0) {
                     tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
@@ -904,7 +938,7 @@ public class AutoTradeManager {
             }
         }
         this.transitShaftPos = shaft;
-        this.transitTargetY = ty;
+        this.transitTargetY = tgtFloorY;
         this.transitDestX = tx;
         this.transitDestZ = tz;
         this.transitReturnState = returnState;
@@ -917,11 +951,11 @@ public class AutoTradeManager {
     }
 
     /**
-     * CHANGED (v2.3.5): Rock-solid multi-floor vertical transit for trading halls:
-     * 1. Moves horizontally inside the corridor (never crossing glass walls) to the center of the open vertical shaft.
-     * 2. Automatically engages /fly (sending /fly if !mayfly + double-tap jump liftoff via AutoFarmLogic.shouldPressJumpForFlyLiftoff).
-     * 3. Holds centered in the shaft using velocity-damped 4-way keys while ascending/descending until feet cleanly clear
-     *    the destination floor ledge (|errY| <= 0.42 & |velY| <= 0.22)!
+     * CHANGED (v2.3.7): Precision multi-floor vertical transit for 2-block-tall stacked trading halls:
+     * 1. Follows 2D BFS waypoints around obstacles (Lime Shulker Box, stalls) to the open vertical shaft.
+     * 2. Automatically sends /fly (if !mayfly) + double-tap Jump liftoff inside the open shaft.
+     * 3. Uses tight altitude control (target = floorY + 0.08, exit strictly inside [floorY - 0.02 .. floorY + 0.19])
+     *    so player feet ALWAYS clear the upper-floor ledge AND head NEVER hits the 2-block ceiling!
      */
     private void tickAutoTransitVertical(Minecraft mc, long now) {
         if (transitShaftPos == null) {
@@ -934,14 +968,16 @@ public class AutoTradeManager {
         double errY = transitTargetY - mc.player.getY();
         double velY = mc.player.getDeltaMovement().y;
 
-        if (AutoTradeLogic.hasReachedTransitAltitude(mc.player.getY(), transitTargetY, velY)) {
+        if (transitAlignedToShaft && AutoTradeLogic.hasReachedTransitAltitude(mc.player.getY(), transitTargetY, velY)) {
             releaseKeys(mc, false);
+            corridorWaypoints.clear();
             resetProgress(now);
             transitionAuto(transitReturnState, now);
             return;
         }
         if ((now - autoStateStartMs) > 10_000L) {
             releaseKeys(mc, false);
+            corridorWaypoints.clear();
             if (transitReturnState == AutoState.MOVE_TO_VILLAGER && targetVillagerId >= 0) {
                 tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
             }
@@ -949,15 +985,16 @@ public class AutoTradeManager {
             return;
         }
 
-        // Phase 1: Walk/fly horizontally into the open vertical shaft BEFORE ascending/descending!
-        if (!transitAlignedToShaft && hDist > 0.55) {
-            driveFastToward(mc, sx, mc.player.getY(), sz, hDist > 2.4);
+        // Phase 1: Walk/fly around any corridor obstacles (e.g. Lime Shulker Box) into the vertical shaft
+        if (!transitAlignedToShaft && hDist > 0.52) {
+            driveAlongCorridorOrDirect(mc, sx, Math.floor(mc.player.getY()), sz, hDist > 2.4);
             return;
         }
         transitAlignedToShaft = true;
+        corridorWaypoints.clear();
 
-        // Phase 2: Ensure flight mode is active when going UP (or down smoothly)
-        if (!mc.player.getAbilities().flying && errY > 0.5) {
+        // Phase 2: Ensure flight mode is active when going UP
+        if (!mc.player.getAbilities().flying && errY > 0.45) {
             mc.options.keyUp.setDown(false);
             mc.options.keyDown.setDown(false);
             mc.options.keyLeft.setDown(false);
@@ -976,14 +1013,13 @@ public class AutoTradeManager {
                 keysControlled = true;
                 return;
             }
-            // Double-tap Jump to engage flight cleanly in open vertical shaft!
             mc.options.keyJump.setDown(AutoFarmLogic.shouldPressJumpForFlyLiftoff(flyLiftoffTicks));
             flyLiftoffTicks++;
             keysControlled = true;
             return;
         }
 
-        // Phase 3: Velocity-damped horizontal centering inside shaft + smooth vertical climb/descent!
+        // Phase 3: Velocity-damped horizontal centering inside shaft + tight 2-block-corridor vertical lock!
         double dx = sx - mc.player.getX();
         double dz = sz - mc.player.getZ();
         double yawRad = Math.toRadians(mc.player.getYRot());
@@ -1000,63 +1036,215 @@ public class AutoTradeManager {
         mc.options.keySprint.setDown(false);
         mc.player.setSprinting(false);
 
-        double predY = mc.player.getY() + velY * 2.0;
         if (mc.player.getAbilities().flying) {
-            mc.options.keyJump.setDown(predY < transitTargetY - 0.12);
-            mc.options.keyShift.setDown(predY > transitTargetY + 0.12);
+            int vCtrl = AutoTradeLogic.computeFlightVerticalControl(mc.player.getY(), velY, transitTargetY);
+            mc.options.keyJump.setDown(vCtrl > 0);
+            mc.options.keyShift.setDown(vCtrl < 0);
         } else {
-            // Descending while non-flying: gravity carries player down cleanly inside shaft
             mc.options.keyJump.setDown(false);
             mc.options.keyShift.setDown(false);
         }
         keysControlled = true;
     }
 
-    // ==================== SPATIAL & ACCESSIBILITY HELPERS ====================
+    // ==================== 2D BFS CORRIDOR & VERTICAL SHAFT FINDER (v2.3.7) ====================
 
     private boolean needsVerticalTransit(Minecraft mc, double targetY) {
         return AutoTradeLogic.needsVerticalFloorTransit(mc.player.getY(), targetY);
     }
 
     /**
-     * CHANGED (v2.3.5): Wall-aware vertical shaft finder!
-     * Strictly verifies:
-     * 1. Straight-line horizontal reachability from player on curY (NEVER crosses glass wall into carrot farm!).
-     * 2. Complete vertical clearance from min(curY, tgtY) to max(curY, tgtY) + 1.
-     * 3. Same-side unobstructed corridor at tgtY toward the destination (no glass/solid wall separating shaft from target!).
+     * CHANGED (v2.3.7): True 2D BFS vertical shaft finder!
+     * 1. Runs 2D BFS on curFloorY from player -> discovers EVERY reachable column around Lime Shulker Boxes & dividers
+     *    (NEVER crosses glass/solid walls!).
+     * 2. For each vertically-clear column, verifies target-floor connectivity via a quick 2D BFS on tgtFloorY
+     *    (NEVER defeated by diagonal Fletching Tables or neighbor stalls!).
+     * 3. Populates corridorWaypoints to walk cleanly from player to the chosen shaft!
      */
-    private BlockPos findClearVerticalShaft(Minecraft mc, double tx, double tz, int curY, int tgtY) {
-        int px = mc.player.getBlockX();
-        int pz = mc.player.getBlockZ();
-        BlockPos best = null;
-        double bestScore = Double.POSITIVE_INFINITY;
+    private BlockPos findClearVerticalShaftBfs(Minecraft mc, double tx, double tz, int curY, int tgtY) {
+        int startX = mc.player.getBlockX();
+        int startZ = mc.player.getBlockZ();
+        int range = 20;
+        int minX = startX - range, maxX = startX + range;
+        int minZ = startZ - range, maxZ = startZ + range;
 
-        for (int dx = -16; dx <= 16; dx++) {
-            for (int dz = -16; dz <= 16; dz++) {
-                int cx = px + dx;
-                int cz = pz + dz;
-                if (!isColumnVerticallyClear(mc, cx, cz, curY, tgtY)) {
-                    continue;
-                }
-                // 1. Must be reachable from player's current position on curY without hitting walls/glass!
-                if (!isHorizontalCorridorClear(mc, mc.player.getX(), curY, mc.player.getZ(), cx + 0.5, cz + 0.5)) {
-                    continue;
-                }
-                // 2. Must be on the SAME side of walls/glass as the destination at tgtY!
-                if (!isShaftOnSameSideAsTarget(mc, cx + 0.5, tgtY, cz + 0.5, tx, tz)) {
-                    continue;
-                }
+        Map<Long, Long> parent = new HashMap<>();
+        ArrayDeque<Long> q = new ArrayDeque<>();
+        long startKey = BlockPos.asLong(startX, curY, startZ);
+        parent.put(startKey, Long.MIN_VALUE);
+        q.add(startKey);
+
+        int[] dx4 = {1, -1, 0, 0};
+        int[] dz4 = {0, 0, 1, -1};
+        int visited = 0;
+
+        BlockPos bestShaft = null;
+        long bestShaftKey = Long.MIN_VALUE;
+        double bestScore = Double.POSITIVE_INFINITY;
+        int goalX = (int) Math.floor(tx);
+        int goalZ = (int) Math.floor(tz);
+
+        while (!q.isEmpty() && visited < 1200) {
+            long curKey = q.poll();
+            visited++;
+            int cx = BlockPos.getX(curKey);
+            int cz = BlockPos.getZ(curKey);
+
+            if (isColumnVerticallyClear(mc, cx, cz, curY, tgtY)) {
                 double distFromPlayer = Math.hypot((cx + 0.5) - mc.player.getX(), (cz + 0.5) - mc.player.getZ());
                 double distToTarget = Math.hypot((cx + 0.5) - tx, (cz + 0.5) - tz);
-                // Strongly prefer the closest open shaft right beside the player (e.g. Z=791 corridor strip)
                 double sc = distFromPlayer * 1.4 + distToTarget * 0.45;
-                if (sc < bestScore) {
+                if (sc < bestScore && canReachNearOnFloorBfs(mc, cx, cz, tgtY, goalX, goalZ, 3)) {
                     bestScore = sc;
-                    best = new BlockPos(cx, curY, cz);
+                    bestShaft = new BlockPos(cx, curY, cz);
+                    bestShaftKey = curKey;
                 }
             }
+
+            for (int k = 0; k < 4; k++) {
+                int nx = cx + dx4[k];
+                int nz = cz + dz4[k];
+                if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+                long nKey = BlockPos.asLong(nx, curY, nz);
+                if (parent.containsKey(nKey)) continue;
+                if (!isTwoBlockAirPassable(mc, nx, curY, nz)) continue;
+                parent.put(nKey, curKey);
+                q.add(nKey);
+            }
         }
-        return best;
+
+        if (bestShaft != null && bestShaftKey != Long.MIN_VALUE) {
+            List<BlockPos> path = new ArrayList<>();
+            long trace = bestShaftKey;
+            while (trace != Long.MIN_VALUE) {
+                path.add(BlockPos.of(trace));
+                trace = parent.getOrDefault(trace, Long.MIN_VALUE);
+            }
+            Collections.reverse(path);
+            if (path.size() > 1) path.remove(0);
+            corridorWaypoints.clear();
+            corridorWaypoints.addAll(path);
+            corridorWpIdx = 0;
+        }
+        return bestShaft;
+    }
+
+    /**
+     * Quick 2D BFS on tgtFloorY checking whether (sx, sz) is on the same connected corridor as (goalX, goalZ)
+     * within approachRadius blocks (so stall walls around a villager don't fail the connectivity test).
+     */
+    private boolean canReachNearOnFloorBfs(Minecraft mc, int sx, int sz, int floorY, int goalX, int goalZ, int approachRadius) {
+        if (Math.abs(sx - goalX) <= approachRadius && Math.abs(sz - goalZ) <= approachRadius) {
+            return true;
+        }
+        Set<Long> seen = new HashSet<>();
+        ArrayDeque<Long> q = new ArrayDeque<>();
+        long sk = BlockPos.asLong(sx, floorY, sz);
+        seen.add(sk);
+        q.add(sk);
+
+        int[] dx4 = {1, -1, 0, 0};
+        int[] dz4 = {0, 0, 1, -1};
+        int minX = Math.min(sx, goalX) - 6, maxX = Math.max(sx, goalX) + 6;
+        int minZ = Math.min(sz, goalZ) - 6, maxZ = Math.max(sz, goalZ) + 6;
+        int expanded = 0;
+
+        while (!q.isEmpty() && expanded < 900) {
+            long k = q.poll();
+            expanded++;
+            int cx = BlockPos.getX(k);
+            int cz = BlockPos.getZ(k);
+            if (Math.abs(cx - goalX) <= approachRadius && Math.abs(cz - goalZ) <= approachRadius) {
+                return true;
+            }
+            for (int d = 0; d < 4; d++) {
+                int nx = cx + dx4[d];
+                int nz = cz + dz4[d];
+                if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+                long nk = BlockPos.asLong(nx, floorY, nz);
+                if (seen.contains(nk)) continue;
+                if (!isTwoBlockAirPassable(mc, nx, floorY, nz)) continue;
+                seen.add(nk);
+                q.add(nk);
+            }
+        }
+        return false;
+    }
+
+    private void ensureCorridorPathTo(Minecraft mc, int floorY, int goalX, int goalZ) {
+        if (!corridorWaypoints.isEmpty()) {
+            BlockPos last = corridorWaypoints.get(corridorWaypoints.size() - 1);
+            if (last.getX() == goalX && last.getZ() == goalZ && last.getY() == floorY && corridorWpIdx < corridorWaypoints.size()) {
+                return;
+            }
+        }
+        corridorWaypoints.clear();
+        corridorWpIdx = 0;
+
+        int sx = mc.player.getBlockX();
+        int sz = mc.player.getBlockZ();
+        if (Math.hypot(goalX - sx, goalZ - sz) <= 2.2) {
+            return;
+        }
+        Map<Long, Long> parent = new HashMap<>();
+        ArrayDeque<Long> q = new ArrayDeque<>();
+        long sk = BlockPos.asLong(sx, floorY, sz);
+        parent.put(sk, Long.MIN_VALUE);
+        q.add(sk);
+
+        int[] dx4 = {1, -1, 0, 0};
+        int[] dz4 = {0, 0, 1, -1};
+        int minX = Math.min(sx, goalX) - 6, maxX = Math.max(sx, goalX) + 6;
+        int minZ = Math.min(sz, goalZ) - 6, maxZ = Math.max(sz, goalZ) + 6;
+        int expanded = 0;
+        long foundKey = Long.MIN_VALUE;
+
+        while (!q.isEmpty() && expanded < 900) {
+            long k = q.poll();
+            expanded++;
+            int cx = BlockPos.getX(k);
+            int cz = BlockPos.getZ(k);
+            if (cx == goalX && cz == goalZ) {
+                foundKey = k;
+                break;
+            }
+            for (int d = 0; d < 4; d++) {
+                int nx = cx + dx4[d];
+                int nz = cz + dz4[d];
+                if (nx < minX || nx > maxX || nz < minZ || nz > maxZ) continue;
+                long nk = BlockPos.asLong(nx, floorY, nz);
+                if (parent.containsKey(nk)) continue;
+                if (!isTwoBlockAirPassable(mc, nx, floorY, nz)) continue;
+                parent.put(nk, k);
+                q.add(nk);
+            }
+        }
+        if (foundKey != Long.MIN_VALUE) {
+            List<BlockPos> path = new ArrayList<>();
+            long trace = foundKey;
+            while (trace != Long.MIN_VALUE) {
+                path.add(BlockPos.of(trace));
+                trace = parent.getOrDefault(trace, Long.MIN_VALUE);
+            }
+            Collections.reverse(path);
+            if (path.size() > 1) path.remove(0);
+            corridorWaypoints.addAll(path);
+            corridorWpIdx = 0;
+        }
+    }
+
+    private void driveAlongCorridorOrDirect(Minecraft mc, double destX, double floorY, double destZ, boolean allowSprint) {
+        while (corridorWpIdx < corridorWaypoints.size()) {
+            BlockPos wp = corridorWaypoints.get(corridorWpIdx);
+            double wd = Math.hypot((wp.getX() + 0.5) - mc.player.getX(), (wp.getZ() + 0.5) - mc.player.getZ());
+            if (wd <= 0.72) {
+                corridorWpIdx++;
+            } else {
+                driveFastToward(mc, wp.getX() + 0.5, floorY, wp.getZ() + 0.5, allowSprint && corridorWpIdx + 2 < corridorWaypoints.size());
+                return;
+            }
+        }
+        driveFastToward(mc, destX, floorY, destZ, allowSprint);
     }
 
     private boolean isColumnVerticallyClear(Minecraft mc, int cx, int cz, int curY, int tgtY) {
@@ -1069,33 +1257,6 @@ public class AutoTradeManager {
             if (blocksAccessOrClosedDoor(st)) return false;
         }
         return true;
-    }
-
-    private boolean isHorizontalCorridorClear(Minecraft mc, double x0, int floorY, double z0, double x1, double z1) {
-        double dist = Math.hypot(x1 - x0, z1 - z0);
-        if (dist <= 0.4) return true;
-        int steps = Math.max(3, (int) Math.ceil(dist * 3.0));
-        for (int i = 1; i <= steps; i++) {
-            double t = i / (double) steps;
-            int bx = (int) Math.floor(x0 + (x1 - x0) * t);
-            int bz = (int) Math.floor(z0 + (z1 - z0) * t);
-            if (!isTwoBlockAirPassable(mc, bx, floorY, bz)) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private boolean isShaftOnSameSideAsTarget(Minecraft mc, double sx, int tgtY, double sz, double tx, double tz) {
-        double dx = tx - sx;
-        double dz = tz - sz;
-        double dist = Math.hypot(dx, dz);
-        if (dist <= 2.2) return true;
-        // Stop 1.9 blocks before the villager's center so we check up to the corridor in front of the stall (not inside the stall wall!)
-        double stopRatio = Math.max(0.15, (dist - 1.9) / dist);
-        double endX = sx + dx * stopRatio;
-        double endZ = sz + dz * stopRatio;
-        return isHorizontalCorridorClear(mc, sx, tgtY, sz, endX, endZ);
     }
 
     private BlockPos findOpenSpotInFrontOfVillager(Minecraft mc, Villager v) {
@@ -1111,7 +1272,7 @@ public class AutoTradeManager {
                 int sx = vx + dx;
                 int sz = vz + dz;
                 if (!isTwoBlockAirPassable(mc, sx, vy, sz)) continue;
-                if (!isRayUnblockedBetween(mc, sx + 0.5, vy + 1.45, sz + 0.5, v.getX(), v.getY() + 1.35, v.getZ(),
+                if (!isRayUnblockedForVillager(mc, sx + 0.5, vy + 1.45, sz + 0.5, v.getX(), v.getY() + 1.35, v.getZ(),
                         new BlockPos(vx, vy + 1, vz))) {
                     continue;
                 }
@@ -1126,12 +1287,19 @@ public class AutoTradeManager {
         return best;
     }
 
+    // CHANGED (v2.3.6): Allows clicking villagers through trading-hall window trapdoors/slabs/stairs/carpets
+    // while still blocking full solid walls (Stone Bricks / Glass / closed Doors)!
     private boolean hasClearLineOfSightToVillager(Minecraft mc, Villager v) {
         BlockPos vHeadPos = new BlockPos(v.getBlockX(), (int) Math.floor(v.getY() + 1.35), v.getBlockZ());
-        return isRayUnblockedBetween(
+        return isRayUnblockedForVillager(
                 mc,
                 mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(),
                 v.getX(), v.getY() + 1.35, v.getZ(),
+                vHeadPos
+        ) || isRayUnblockedForVillager(
+                mc,
+                mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(),
+                v.getX(), v.getY() + 1.60, v.getZ(),
                 vHeadPos
         );
     }
@@ -1389,6 +1557,51 @@ public class AutoTradeManager {
         return true;
     }
 
+    private boolean isRayUnblockedForVillager(
+            Minecraft mc,
+            double x0, double y0, double z0,
+            double x1, double y1, double z1,
+            BlockPos targetPos
+    ) {
+        double dist = Math.sqrt((x1 - x0) * (x1 - x0) + (y1 - y0) * (y1 - y0) + (z1 - z0) * (z1 - z0));
+        int steps = Math.max(4, (int) Math.ceil(dist * 4.0));
+        for (int i = 1; i < steps; i++) {
+            double t = i / (double) steps;
+            int bx = (int) Math.floor(x0 + (x1 - x0) * t);
+            int by = (int) Math.floor(y0 + (y1 - y0) * t);
+            int bz = (int) Math.floor(z0 + (z1 - z0) * t);
+            if (bx == targetPos.getX() && by == targetPos.getY() && bz == targetPos.getZ()) {
+                return true;
+            }
+            mutB.set(bx, by, bz);
+            if (!mc.level.hasChunkAt(mutB)) return false;
+            BlockState st = mc.level.getBlockState(mutB);
+            if (blocksVillagerClickRay(st)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean blocksVillagerClickRay(BlockState st) {
+        if (st == null || st.isAir()) return false;
+        Block b = st.getBlock();
+        boolean isDoor = b instanceof DoorBlock;
+        boolean isGate = b instanceof FenceGateBlock;
+        boolean isOpen = (isDoor && st.hasProperty(DoorBlock.OPEN) && st.getValue(DoorBlock.OPEN))
+                || (isGate && st.hasProperty(FenceGateBlock.OPEN) && st.getValue(FenceGateBlock.OPEN));
+        return AutoTradeLogic.blocksVillagerClickRay(
+                false,
+                b instanceof TrapDoorBlock,
+                b instanceof SlabBlock,
+                b instanceof StairBlock,
+                b instanceof CarpetBlock,
+                isDoor || isGate,
+                isOpen,
+                st.blocksMotion()
+        );
+    }
+
     // CHANGED (v2.3.1): Open doors & open fence gates are passable; ONLY closed doors/gates & solid walls block access!
     private boolean blocksAccessOrClosedDoor(BlockState st) {
         if (st == null || st.isAir()) return false;
@@ -1425,9 +1638,10 @@ public class AutoTradeManager {
         mc.options.keySprint.setDown(sprint);
         mc.player.setSprinting(sprint);
         if (mc.player.getAbilities().flying) {
-            double errY = ty - mc.player.getY();
-            mc.options.keyJump.setDown(errY > 0.35);
-            mc.options.keyShift.setDown(errY < -0.35);
+            // CHANGED (v2.3.7): Tight 2-block-corridor altitude lock so player never scrapes floor ledge or upper ceiling!
+            int vCtrl = AutoTradeLogic.computeFlightVerticalControl(mc.player.getY(), mc.player.getDeltaMovement().y, Math.floor(ty));
+            mc.options.keyJump.setDown(vCtrl > 0);
+            mc.options.keyShift.setDown(vCtrl < 0);
         } else {
             mc.options.keyJump.setDown(mc.player.horizontalCollision);
             mc.options.keyShift.setDown(false);
@@ -1488,6 +1702,8 @@ public class AutoTradeManager {
         lastFlyCmdMs = 0L;
         flyLiftoffTicks = 0;
         transitAlignedToShaft = false;
+        corridorWaypoints.clear();
+        corridorWpIdx = 0;
         needRestockBecauseInsufficient = false;
         inventoryTargetCountBeforeRestock = 0;
     }

@@ -136,10 +136,31 @@ public class AutoGachaAndTradeLogicTest {
         assertTrue(AutoTradeLogic.needsVerticalFloorTransit(63.0, 65.0));
         // Same floor slight bobbing MUST NOT trigger vertical transit
         assertFalse(AutoTradeLogic.needsVerticalFloorTransit(63.0, 63.8));
-        // Must NOT exit transit prematurely at Y=64.8 (still under Floor 2 overhang!)
-        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(64.8, 66.0, 0.1));
-        // Must exit cleanly once feet reached Y=65.8..66.2 and vertical velocity settled
-        assertTrue(AutoTradeLogic.hasReachedTransitAltitude(65.9, 66.0, 0.08));
-        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(65.9, 66.0, 0.35));
+        // Must NOT exit transit below floor ledge (Y=65.70 slams feet into Y=65 Stone Brick!)
+        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(65.70, 66.0, 0.02));
+        // Must NOT exit transit too high (Y=66.30 slams head into Y=68 ceiling because 66.30+1.8=68.10!)
+        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(66.30, 66.0, 0.02));
+        // Must exit cleanly inside safe 2-block corridor window [65.98..66.19] with settled velY
+        assertTrue(AutoTradeLogic.hasReachedTransitAltitude(66.08, 66.0, 0.05));
+        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(66.08, 66.0, 0.25));
+        // Tight flight altitude controller keeps hover inside [66.04..66.13]
+        assertEquals(1, AutoTradeLogic.computeFlightVerticalControl(65.85, 0.0, 66.0));
+        assertEquals(-1, AutoTradeLogic.computeFlightVerticalControl(66.22, 0.0, 66.0));
+        assertEquals(0, AutoTradeLogic.computeFlightVerticalControl(66.08, 0.0, 66.0));
+    }
+
+    @Test
+    void testVillagerClickRayAllowsTrapdoorWindowButBlocksSolidWalls() {
+        // Top-mounted Spruce Trapdoor over Fletching Table MUST NOT block clicking the villager!
+        assertFalse(AutoTradeLogic.blocksVillagerClickRay(false, true, false, false, false, false, false, true));
+        // Slab / Stair / Carpet in window MUST NOT block
+        assertFalse(AutoTradeLogic.blocksVillagerClickRay(false, false, true, false, false, false, false, true));
+        assertFalse(AutoTradeLogic.blocksVillagerClickRay(false, false, false, true, false, false, false, true));
+        assertFalse(AutoTradeLogic.blocksVillagerClickRay(false, false, false, false, true, false, false, true));
+        // Full solid wall (Stone Bricks / Glass) MUST still block
+        assertTrue(AutoTradeLogic.blocksVillagerClickRay(false, false, false, false, false, false, false, true));
+        // Closed door MUST block; open door MUST pass
+        assertTrue(AutoTradeLogic.blocksVillagerClickRay(false, false, false, false, false, true, false, true));
+        assertFalse(AutoTradeLogic.blocksVillagerClickRay(false, false, false, false, false, true, true, true));
     }
 }
