@@ -180,4 +180,41 @@ public final class AutoTradeLogic {
     public static double preferredContainerAimYOffset(int containerY, int playerFeetY) {
         return (containerY < playerFeetY) ? 0.92 : 0.50;
     }
+
+    /**
+     * CHANGED (v2.3.4): Determines whether Auto Trade may pull ANOTHER stack from a restock container.
+     * Reserves a 1-slot buffer (or 2 slots if no output/Emerald slot exists yet) once the bag already holds
+     * tradable input items, preventing 36/36 full-bag lockups in Vanilla MerchantMenu.tryMoveItems()!
+     * Always allows topping up an existing partial stack of the item (which consumes 0 empty slots).
+     */
+    public static boolean shouldPullMoreRestockStacks(
+            int emptyBagSlots,
+            boolean hasPartialStackOfItem,
+            boolean alreadyHasOutputSlot,
+            boolean alreadyHasTradableInput
+    ) {
+        if (hasPartialStackOfItem) {
+            return true;
+        }
+        int minReserve = alreadyHasOutputSlot ? 1 : 2;
+        if (!alreadyHasTradableInput) {
+            // Need at least 1 input stack to trade (still need 1 free slot for output if no output slot exists)
+            return emptyBagSlots >= (alreadyHasOutputSlot ? 1 : 2);
+        }
+        return emptyBagSlots > minReserve;
+    }
+
+    /**
+     * CHANGED (v2.3.5): Strict multi-floor vertical transit triggers.
+     * - Enter transit whenever |targetY - playerY| > 1.5 (catches 2-block, 3-block, & 4-block stacked halls).
+     * - Exit transit ONLY when |targetY - playerY| <= 0.42 and vertical velocity settled (<= 0.22),
+     *   guaranteeing feet clear floor ledges/overhangs before moving horizontally toward upper-floor villagers!
+     */
+    public static boolean needsVerticalFloorTransit(double playerY, double targetY) {
+        return Math.abs(targetY - playerY) > 1.5;
+    }
+
+    public static boolean hasReachedTransitAltitude(double playerY, double targetY, double velY) {
+        return Math.abs(targetY - playerY) <= 0.42 && Math.abs(velY) <= 0.22;
+    }
 }

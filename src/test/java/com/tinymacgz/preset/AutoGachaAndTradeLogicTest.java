@@ -113,4 +113,33 @@ public class AutoGachaAndTradeLogicTest {
         assertEquals(0.92, AutoTradeLogic.preferredContainerAimYOffset(62, 63), 1e-6);
         assertEquals(0.50, AutoTradeLogic.preferredContainerAimYOffset(63, 63), 1e-6);
     }
+
+    @Test
+    void testRestockBufferPreventsFullBagMerchantLockup() {
+        // Already have Emerald slot + tradable sticks -> MUST stop pulling full stacks when only 1 empty buffer slot remains!
+        assertTrue(AutoTradeLogic.shouldPullMoreRestockStacks(2, false, true, true));
+        assertFalse(AutoTradeLogic.shouldPullMoreRestockStacks(1, false, true, true));
+        // No Emerald slot yet + tradable sticks -> MUST preserve 2 empty slots (1 Emerald + 1 tryMoveItems buffer)!
+        assertTrue(AutoTradeLogic.shouldPullMoreRestockStacks(3, false, false, true));
+        assertFalse(AutoTradeLogic.shouldPullMoreRestockStacks(2, false, false, true));
+        // Partial stack top-up ALWAYS allowed even at 0 empty slots (consumes 0 slots!)
+        assertTrue(AutoTradeLogic.shouldPullMoreRestockStacks(0, true, true, true));
+        // Starting from 0 sticks with 2 free slots & no Emerald yet -> allowed to pull first stack!
+        assertTrue(AutoTradeLogic.shouldPullMoreRestockStacks(2, false, false, false));
+    }
+
+    @Test
+    void testMultiFloorVerticalTransitThresholds() {
+        // Floor 1 (Y=63) -> Floor 2 (Y=66) MUST require vertical transit
+        assertTrue(AutoTradeLogic.needsVerticalFloorTransit(63.0, 66.0));
+        // Even 2-block mezzanine MUST require vertical transit
+        assertTrue(AutoTradeLogic.needsVerticalFloorTransit(63.0, 65.0));
+        // Same floor slight bobbing MUST NOT trigger vertical transit
+        assertFalse(AutoTradeLogic.needsVerticalFloorTransit(63.0, 63.8));
+        // Must NOT exit transit prematurely at Y=64.8 (still under Floor 2 overhang!)
+        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(64.8, 66.0, 0.1));
+        // Must exit cleanly once feet reached Y=65.8..66.2 and vertical velocity settled
+        assertTrue(AutoTradeLogic.hasReachedTransitAltitude(65.9, 66.0, 0.08));
+        assertFalse(AutoTradeLogic.hasReachedTransitAltitude(65.9, 66.0, 0.35));
+    }
 }

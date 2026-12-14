@@ -93,6 +93,8 @@ public class AutoTradeManager {
     private int sessionTotalTrades = 0;
     private int lastObservedUses = -1;
     private int unchangedAttempts = 0;
+    // CHANGED (v2.3.4): Counts consecutive empty Result-slot ticks to trigger direct Slot-0 top-up & prevent infinite freeze
+    private int emptyResultRetries = 0;
     private final Set<Integer> blockedOffers = new HashSet<>();
     private int manualClickedOfferIndex = -1;
 
@@ -110,7 +112,14 @@ public class AutoTradeManager {
 
     private BlockPos transitShaftPos = null;
     private double transitTargetY = 0.0;
+    private double transitDestX = 0.0;
+    private double transitDestZ = 0.0;
     private AutoState transitReturnState = AutoState.DECIDE;
+    // CHANGED (v2.3.5): Auto /fly activation & liftoff ticks for multi-floor trading halls
+    private int flyCmdAttempts = 0;
+    private long lastFlyCmdMs = 0L;
+    private int flyLiftoffTicks = 0;
+    private boolean transitAlignedToShaft = false;
 
     private final Set<Long> exhaustedContainers = new HashSet<>();
     private final Set<Long> inaccessibleContainers = new HashSet<>();
@@ -118,6 +127,8 @@ public class AutoTradeManager {
     private final Set<Long> fullEmeraldShulkers = new HashSet<>();
     private int depositNoChangeTicks = 0;
     private final Set<Integer> restockLockedVillagers = new HashSet<>();
+    // CHANGED (v2.3.5): Short cooldown for temporarily unreachable villagers (NEVER falsely marks them restock-locked!)
+    private final Map<Integer, Long> tempSkippedVillagersUntil = new HashMap<>();
     private final Map<Integer, Long> skippedLootUntil = new HashMap<>();
     // CHANGED (v2.3.1): Prevents infinite open-close loop when bag only holds a partial stack (e.g. 10 sticks < 32 needed)
     private boolean needRestockBecauseInsufficient = false;
@@ -176,6 +187,7 @@ public class AutoTradeManager {
         this.totalTradesExecuted = 0;
         this.lastObservedUses = -1;
         this.unchangedAttempts = 0;
+        this.emptyResultRetries = 0;
         this.nextActionMs = System.currentTimeMillis() + Math.max(25L, computeTradeDelay(cfg));
     }
 
@@ -283,6 +295,7 @@ public class AutoTradeManager {
             activeOfferIndex = -1;
             awaitingQuickMove = false;
             unchangedAttempts = 0;
+            emptyResultRetries = 0;
             lastObservedUses = -1;
             totalTradesExecuted = 0;
 
@@ -318,6 +331,7 @@ public class AutoTradeManager {
             awaitingQuickMove = false;
             activeOfferIndex = -1;
             unchangedAttempts = 0;
+            emptyResultRetries = 0;
             lastObservedUses = -1;
         }
 
@@ -327,6 +341,7 @@ public class AutoTradeManager {
             awaitingQuickMove = true;
             lastObservedUses = offers.get(nextIdx).getUses();
             unchangedAttempts = 0;
+            emptyResultRetries = 0;
             selectOfferInternal(mc, menu, nextIdx);
             nextActionMs = now + Math.max(25L, computeTradeDelay(cfg) / 2L);
             return;
@@ -426,11 +441,21 @@ public class AutoTradeManager {
 
         List<AutoTradeLogic.HallPoint> vPoints = new ArrayList<>(hallVillagers.size());
         List<Villager> readyVillagers = new ArrayList<>();
+        List<Villager> fallbackReadyVillagers = new ArrayList<>();
         for (Villager v : hallVillagers) {
             vPoints.add(new AutoTradeLogic.HallPoint(v.getX(), v.getY(), v.getZ()));
             if (!restockLockedVillagers.contains(v.getId())) {
-                readyVillagers.add(v);
+                Long skipUntil = tempSkippedVillagersUntil.get(v.getId());
+                if (skipUntil == null || now >= skipUntil) {
+                    readyVillagers.add(v);
+                } else {
+                    fallbackReadyVillagers.add(v);
+                }
             }
+        }
+        if (readyVillagers.isEmpty() && !fallbackReadyVillagers.isEmpty()) {
+            tempSkippedVillagersUntil.clear();
+            readyVillagers.addAll(fallbackReadyVillagers);
         }
         AutoTradeLogic.TradingHallZone zone = AutoTradeLogic.computeTradingHallZone(vPoints);
 
@@ -448,6 +473,8 @@ public class AutoTradeManager {
 
         ItemEntity bestLoot = findNearestHallFloatingLoot(mc, zone, targetInputItems, now);
         boolean canAcceptItem = canAcceptAnyTargetItem(inv, targetInputItems);
+        boolean hasOutSlot = hasAnySlotWithItems(inv, collectTargetOutputItems(allRules));
+        boolean canRestockMore = canAcceptRestockForAny(inv, targetInputItems, hasOutSlot, hasTradableItems);
 
         // CHANGED (v2.3.3): Deposit Emeralds into dynamically-detected Lime Shulker Box when sticks <= 30 (before restocking!)
         // Only deposit Emeralds if Emeralds are NOT an input item of any active trade rule!
@@ -475,7 +502,7 @@ public class AutoTradeManager {
         AutoTradeLogic.AutoTradeTask task = AutoTradeLogic.decideNextAutonomousTask(
                 !readyVillagers.isEmpty(),
                 bestLoot != null,
-                canAcceptItem,
+                (bestLoot != null) ? canAcceptItem : canRestockMore,
                 hasTradableItems,
                 bestContainer != null,
                 hasEmeraldsToDeposit,
@@ -639,7 +666,12 @@ public class AutoTradeManager {
         int containerSlots = Math.max(0, menu.slots.size() - 36);
         Set<Item> wantItems = collectTargetInputItems(allRules);
 
-        if (!canAcceptAnyTargetItem(mc.player.getInventory(), wantItems)) {
+        Inventory inv = mc.player.getInventory();
+        Set<Item> outputItems = collectTargetOutputItems(allRules);
+        boolean hasOutSlot = hasAnySlotWithItems(inv, outputItems);
+        boolean hasTradableNow = hasEnoughInputForRules(inv, allRules, wantItems);
+
+        if (!canAcceptRestockForAny(inv, wantItems, hasOutSlot, hasTradableNow)) {
             mc.player.closeContainer();
             transitionAuto(AutoState.DECIDE, now);
             return;
@@ -657,12 +689,15 @@ public class AutoTradeManager {
             return;
         }
 
+        // CHANGED (v2.3.4): Pull stacks while preserving 1-2 empty buffer slots so MerchantMenu.tryMoveItems() NEVER jams!
         int pulled = 0;
         boolean anyRemainingMatch = false;
         for (int i = 0; i < containerSlots; i++) {
             ItemStack st = menu.getSlot(i).getItem();
             if (st.isEmpty() || !wantItems.contains(st.getItem())) continue;
-            if (pulled < 4 && canAcceptSpecificItem(mc.player.getInventory(), st.getItem())) {
+            boolean canPullThis = canAcceptRestockForItem(inv, st.getItem(), hasOutSlot,
+                    hasEnoughInputForRules(inv, allRules, wantItems));
+            if (pulled < 4 && canPullThis) {
                 try {
                     mc.gameMode.handleContainerInput(menu.containerId, i, 0, ContainerInput.QUICK_MOVE, mc.player);
                     pulled++;
@@ -771,25 +806,41 @@ public class AutoTradeManager {
             return;
         }
 
+        // CHANGED (v2.3.5): If player is on a different floor than target villager, perform clean vertical transit first!
+        if (needsVerticalTransit(mc, v.getY())) {
+            releaseKeys(mc, false);
+            startVerticalTransit(mc, v.getX(), v.getY(), v.getZ(), AutoState.MOVE_TO_VILLAGER, now);
+            return;
+        }
+
+        // Compute open corridor standing/hover spot in front of the villager stall (never flies into stone brick stall!)
+        BlockPos frontSpot = findOpenSpotInFrontOfVillager(mc, v);
+        double navX = (frontSpot != null) ? (frontSpot.getX() + 0.5) : v.getX();
+        double navY = v.getY();
+        double navZ = (frontSpot != null) ? (frontSpot.getZ() + 0.5) : v.getZ();
+
         double distSq = v.distanceToSqr(mc.player);
-        if (distSq <= 3.5 * 3.5 && Math.abs(v.getY() - mc.player.getY()) <= 2.2) {
+        boolean sameFloorClose = Math.abs(v.getY() - mc.player.getY()) <= 1.25;
+        if (distSq <= 3.6 * 3.6 && sameFloorClose && hasClearLineOfSightToVillager(mc, v)) {
             releaseKeys(mc, false);
             transitionAuto(AutoState.OPEN_VILLAGER, now);
             return;
         }
 
-        double dist = Math.hypot(v.getX() - mc.player.getX(), v.getZ() - mc.player.getZ());
-        if (dist < bestProgressDist - 0.25) {
+        double dist = Math.hypot(navX - mc.player.getX(), navZ - mc.player.getZ());
+        if (dist < bestProgressDist - 0.22) {
             bestProgressDist = dist;
             lastProgressMs = now;
-        } else if ((now - lastProgressMs) > 4000L) {
-            restockLockedVillagers.add(targetVillagerId);
+        } else if ((now - lastProgressMs) > 4200L) {
+            // CHANGED (v2.3.5): Short cooldown instead of permanently flagging as restock-locked!
+            tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
             releaseKeys(mc, false);
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
 
-        driveFastToward(mc, v.getX(), v.getY(), v.getZ(), dist > 2.8);
+        // Keep altitude locked at villager's floor Y when flying so we never clip overhangs or drop down!
+        driveFastToward(mc, navX, navY, navZ, dist > 3.0);
     }
 
     private void tickAutoOpenVillager(Minecraft mc, ModConfig cfg, long now) {
@@ -803,12 +854,23 @@ public class AutoTradeManager {
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
+        if (needsVerticalTransit(mc, v.getY())) {
+            startVerticalTransit(mc, v.getX(), v.getY(), v.getZ(), AutoState.MOVE_TO_VILLAGER, now);
+            return;
+        }
         if ((now - autoStateStartMs) > 2600L) {
-            restockLockedVillagers.add(targetVillagerId);
+            tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
-        double aimY = v.getY() + 1.15;
+        // Hold steady altitude while flying in front of an upper-floor stall
+        if (mc.player.getAbilities().flying) {
+            double errY = v.getY() - mc.player.getY();
+            mc.options.keyJump.setDown(errY > 0.25);
+            mc.options.keyShift.setDown(errY < -0.25);
+            keysControlled = true;
+        }
+        double aimY = v.getY() + 1.25;
         aimAtPoint(mc, v.getX(), aimY, v.getZ());
         if (now >= autoActionCooldownMs) {
             Vec3 hitPos = new Vec3(v.getX(), aimY, v.getZ());
@@ -829,16 +891,38 @@ public class AutoTradeManager {
     private void startVerticalTransit(Minecraft mc, double tx, double ty, double tz, AutoState returnState, long now) {
         BlockPos shaft = findClearVerticalShaft(mc, tx, tz, (int) Math.floor(mc.player.getY()), (int) Math.floor(ty));
         if (shaft == null) {
-            transitionAuto(returnState, now);
-            return;
+            // Fallback: try flying up from current spot if overhead is open, else skip temporarily
+            if (isColumnVerticallyClear(mc, mc.player.getBlockX(), mc.player.getBlockZ(),
+                    (int) Math.floor(mc.player.getY()), (int) Math.floor(ty))) {
+                shaft = new BlockPos(mc.player.getBlockX(), (int) Math.floor(mc.player.getY()), mc.player.getBlockZ());
+            } else {
+                if (returnState == AutoState.MOVE_TO_VILLAGER && targetVillagerId >= 0) {
+                    tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
+                }
+                transitionAuto(AutoState.DECIDE, now);
+                return;
+            }
         }
         this.transitShaftPos = shaft;
         this.transitTargetY = ty;
+        this.transitDestX = tx;
+        this.transitDestZ = tz;
         this.transitReturnState = returnState;
+        this.flyCmdAttempts = 0;
+        this.lastFlyCmdMs = 0L;
+        this.flyLiftoffTicks = 0;
+        this.transitAlignedToShaft = false;
         resetProgress(now);
         transitionAuto(AutoState.TRANSIT_VERTICAL, now);
     }
 
+    /**
+     * CHANGED (v2.3.5): Rock-solid multi-floor vertical transit for trading halls:
+     * 1. Moves horizontally inside the corridor (never crossing glass walls) to the center of the open vertical shaft.
+     * 2. Automatically engages /fly (sending /fly if !mayfly + double-tap jump liftoff via AutoFarmLogic.shouldPressJumpForFlyLiftoff).
+     * 3. Holds centered in the shaft using velocity-damped 4-way keys while ascending/descending until feet cleanly clear
+     *    the destination floor ledge (|errY| <= 0.42 & |velY| <= 0.22)!
+     */
     private void tickAutoTransitVertical(Minecraft mc, long now) {
         if (transitShaftPos == null) {
             transitionAuto(transitReturnState, now);
@@ -848,34 +932,82 @@ public class AutoTradeManager {
         double sz = transitShaftPos.getZ() + 0.5;
         double hDist = Math.hypot(sx - mc.player.getX(), sz - mc.player.getZ());
         double errY = transitTargetY - mc.player.getY();
+        double velY = mc.player.getDeltaMovement().y;
 
-        if (Math.abs(errY) <= 1.2) {
+        if (AutoTradeLogic.hasReachedTransitAltitude(mc.player.getY(), transitTargetY, velY)) {
             releaseKeys(mc, false);
+            resetProgress(now);
             transitionAuto(transitReturnState, now);
             return;
         }
-        if ((now - autoStateStartMs) > 7500L) {
+        if ((now - autoStateStartMs) > 10_000L) {
             releaseKeys(mc, false);
+            if (transitReturnState == AutoState.MOVE_TO_VILLAGER && targetVillagerId >= 0) {
+                tempSkippedVillagersUntil.put(targetVillagerId, now + 10_000L);
+            }
             transitionAuto(AutoState.DECIDE, now);
             return;
         }
 
-        if (hDist > 0.65) {
-            driveFastToward(mc, sx, mc.player.getY(), sz, hDist > 2.5);
+        // Phase 1: Walk/fly horizontally into the open vertical shaft BEFORE ascending/descending!
+        if (!transitAlignedToShaft && hDist > 0.55) {
+            driveFastToward(mc, sx, mc.player.getY(), sz, hDist > 2.4);
             return;
         }
-        mc.options.keyUp.setDown(false);
-        mc.options.keyDown.setDown(false);
-        mc.options.keyLeft.setDown(false);
-        mc.options.keyRight.setDown(false);
-        mc.options.keySprint.setDown(false);
-        if (mc.player.getAbilities().flying) {
-            mc.options.keyJump.setDown(errY > 0.25);
-            mc.options.keyShift.setDown(errY < -0.25);
-        } else {
-            mc.options.keyJump.setDown(errY > 0.25);
+        transitAlignedToShaft = true;
+
+        // Phase 2: Ensure flight mode is active when going UP (or down smoothly)
+        if (!mc.player.getAbilities().flying && errY > 0.5) {
+            mc.options.keyUp.setDown(false);
+            mc.options.keyDown.setDown(false);
+            mc.options.keyLeft.setDown(false);
+            mc.options.keyRight.setDown(false);
+            mc.options.keySprint.setDown(false);
             mc.options.keyShift.setDown(false);
-            mc.options.keyUp.setDown(true);
+            if (!mc.player.getAbilities().mayfly) {
+                mc.options.keyJump.setDown(false);
+                if (flyCmdAttempts == 0 || (flyCmdAttempts < 3 && (now - lastFlyCmdMs) >= 1500L)) {
+                    if (mc.player.connection != null) {
+                        mc.player.connection.sendCommand("fly");
+                        lastFlyCmdMs = now;
+                        flyCmdAttempts++;
+                    }
+                }
+                keysControlled = true;
+                return;
+            }
+            // Double-tap Jump to engage flight cleanly in open vertical shaft!
+            mc.options.keyJump.setDown(AutoFarmLogic.shouldPressJumpForFlyLiftoff(flyLiftoffTicks));
+            flyLiftoffTicks++;
+            keysControlled = true;
+            return;
+        }
+
+        // Phase 3: Velocity-damped horizontal centering inside shaft + smooth vertical climb/descent!
+        double dx = sx - mc.player.getX();
+        double dz = sz - mc.player.getZ();
+        double yawRad = Math.toRadians(mc.player.getYRot());
+        double fwdX = -Math.sin(yawRad), fwdZ = Math.cos(yawRad);
+        double rightX = -Math.cos(yawRad), rightZ = -Math.sin(yawRad);
+        Vec3 vel = mc.player.getDeltaMovement();
+        double predFwd = (dx * fwdX + dz * fwdZ) - (vel.x * fwdX + vel.z * fwdZ) * 2.0;
+        double predRight = (dx * rightX + dz * rightZ) - (vel.x * rightX + vel.z * rightZ) * 2.0;
+
+        mc.options.keyUp.setDown(predFwd > 0.10);
+        mc.options.keyDown.setDown(predFwd < -0.10);
+        mc.options.keyRight.setDown(predRight > 0.10);
+        mc.options.keyLeft.setDown(predRight < -0.10);
+        mc.options.keySprint.setDown(false);
+        mc.player.setSprinting(false);
+
+        double predY = mc.player.getY() + velY * 2.0;
+        if (mc.player.getAbilities().flying) {
+            mc.options.keyJump.setDown(predY < transitTargetY - 0.12);
+            mc.options.keyShift.setDown(predY > transitTargetY + 0.12);
+        } else {
+            // Descending while non-flying: gravity carries player down cleanly inside shaft
+            mc.options.keyJump.setDown(false);
+            mc.options.keyShift.setDown(false);
         }
         keysControlled = true;
     }
@@ -883,36 +1015,41 @@ public class AutoTradeManager {
     // ==================== SPATIAL & ACCESSIBILITY HELPERS ====================
 
     private boolean needsVerticalTransit(Minecraft mc, double targetY) {
-        return Math.abs(targetY - mc.player.getY()) > 2.3;
+        return AutoTradeLogic.needsVerticalFloorTransit(mc.player.getY(), targetY);
     }
 
+    /**
+     * CHANGED (v2.3.5): Wall-aware vertical shaft finder!
+     * Strictly verifies:
+     * 1. Straight-line horizontal reachability from player on curY (NEVER crosses glass wall into carrot farm!).
+     * 2. Complete vertical clearance from min(curY, tgtY) to max(curY, tgtY) + 1.
+     * 3. Same-side unobstructed corridor at tgtY toward the destination (no glass/solid wall separating shaft from target!).
+     */
     private BlockPos findClearVerticalShaft(Minecraft mc, double tx, double tz, int curY, int tgtY) {
-        int yLo = Math.min(curY, tgtY);
-        int yHi = Math.max(curY, tgtY) + 1;
         int px = mc.player.getBlockX();
         int pz = mc.player.getBlockZ();
         BlockPos best = null;
         double bestScore = Double.POSITIVE_INFINITY;
 
-        for (int dx = -12; dx <= 12; dx++) {
-            for (int dz = -12; dz <= 12; dz++) {
+        for (int dx = -16; dx <= 16; dx++) {
+            for (int dz = -16; dz <= 16; dz++) {
                 int cx = px + dx;
                 int cz = pz + dz;
-                boolean clear = true;
-                for (int y = yLo; y <= yHi; y++) {
-                    mutA.set(cx, y, cz);
-                    if (!mc.level.hasChunkAt(mutA)) {
-                        clear = false;
-                        break;
-                    }
-                    BlockState st = mc.level.getBlockState(mutA);
-                    if (!st.isAir() && st.blocksMotion()) {
-                        clear = false;
-                        break;
-                    }
+                if (!isColumnVerticallyClear(mc, cx, cz, curY, tgtY)) {
+                    continue;
                 }
-                if (!clear) continue;
-                double sc = Math.hypot(cx - px, cz - pz) + Math.hypot(cx - tx, cz - tz) * 0.6;
+                // 1. Must be reachable from player's current position on curY without hitting walls/glass!
+                if (!isHorizontalCorridorClear(mc, mc.player.getX(), curY, mc.player.getZ(), cx + 0.5, cz + 0.5)) {
+                    continue;
+                }
+                // 2. Must be on the SAME side of walls/glass as the destination at tgtY!
+                if (!isShaftOnSameSideAsTarget(mc, cx + 0.5, tgtY, cz + 0.5, tx, tz)) {
+                    continue;
+                }
+                double distFromPlayer = Math.hypot((cx + 0.5) - mc.player.getX(), (cz + 0.5) - mc.player.getZ());
+                double distToTarget = Math.hypot((cx + 0.5) - tx, (cz + 0.5) - tz);
+                // Strongly prefer the closest open shaft right beside the player (e.g. Z=791 corridor strip)
+                double sc = distFromPlayer * 1.4 + distToTarget * 0.45;
                 if (sc < bestScore) {
                     bestScore = sc;
                     best = new BlockPos(cx, curY, cz);
@@ -920,6 +1057,83 @@ public class AutoTradeManager {
             }
         }
         return best;
+    }
+
+    private boolean isColumnVerticallyClear(Minecraft mc, int cx, int cz, int curY, int tgtY) {
+        int yLo = Math.min(curY, tgtY);
+        int yHi = Math.max(curY, tgtY) + 1;
+        for (int y = yLo; y <= yHi; y++) {
+            mutA.set(cx, y, cz);
+            if (!mc.level.hasChunkAt(mutA)) return false;
+            BlockState st = mc.level.getBlockState(mutA);
+            if (blocksAccessOrClosedDoor(st)) return false;
+        }
+        return true;
+    }
+
+    private boolean isHorizontalCorridorClear(Minecraft mc, double x0, int floorY, double z0, double x1, double z1) {
+        double dist = Math.hypot(x1 - x0, z1 - z0);
+        if (dist <= 0.4) return true;
+        int steps = Math.max(3, (int) Math.ceil(dist * 3.0));
+        for (int i = 1; i <= steps; i++) {
+            double t = i / (double) steps;
+            int bx = (int) Math.floor(x0 + (x1 - x0) * t);
+            int bz = (int) Math.floor(z0 + (z1 - z0) * t);
+            if (!isTwoBlockAirPassable(mc, bx, floorY, bz)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private boolean isShaftOnSameSideAsTarget(Minecraft mc, double sx, int tgtY, double sz, double tx, double tz) {
+        double dx = tx - sx;
+        double dz = tz - sz;
+        double dist = Math.hypot(dx, dz);
+        if (dist <= 2.2) return true;
+        // Stop 1.9 blocks before the villager's center so we check up to the corridor in front of the stall (not inside the stall wall!)
+        double stopRatio = Math.max(0.15, (dist - 1.9) / dist);
+        double endX = sx + dx * stopRatio;
+        double endZ = sz + dz * stopRatio;
+        return isHorizontalCorridorClear(mc, sx, tgtY, sz, endX, endZ);
+    }
+
+    private BlockPos findOpenSpotInFrontOfVillager(Minecraft mc, Villager v) {
+        int vx = v.getBlockX();
+        int vy = (int) Math.floor(v.getY());
+        int vz = v.getBlockZ();
+        BlockPos best = null;
+        double bestScore = Double.POSITIVE_INFINITY;
+        for (int dx = -3; dx <= 3; dx++) {
+            for (int dz = -3; dz <= 3; dz++) {
+                double hDist = Math.hypot(dx, dz);
+                if (hDist < 1.0 || hDist > 3.2) continue;
+                int sx = vx + dx;
+                int sz = vz + dz;
+                if (!isTwoBlockAirPassable(mc, sx, vy, sz)) continue;
+                if (!isRayUnblockedBetween(mc, sx + 0.5, vy + 1.45, sz + 0.5, v.getX(), v.getY() + 1.35, v.getZ(),
+                        new BlockPos(vx, vy + 1, vz))) {
+                    continue;
+                }
+                double dPlayer = Math.hypot(sx + 0.5 - mc.player.getX(), sz + 0.5 - mc.player.getZ());
+                double sc = dPlayer + Math.abs(hDist - 2.0) * 0.8;
+                if (sc < bestScore) {
+                    bestScore = sc;
+                    best = new BlockPos(sx, vy, sz);
+                }
+            }
+        }
+        return best;
+    }
+
+    private boolean hasClearLineOfSightToVillager(Minecraft mc, Villager v) {
+        BlockPos vHeadPos = new BlockPos(v.getBlockX(), (int) Math.floor(v.getY() + 1.35), v.getBlockZ());
+        return isRayUnblockedBetween(
+                mc,
+                mc.player.getX(), mc.player.getEyeY(), mc.player.getZ(),
+                v.getX(), v.getY() + 1.35, v.getZ(),
+                vHeadPos
+        );
     }
 
     private List<Villager> scanHallTargetVillagers(Minecraft mc, Set<String> targetProfs) {
@@ -1268,7 +1482,12 @@ public class AutoTradeManager {
         fullEmeraldShulkers.clear();
         depositNoChangeTicks = 0;
         restockLockedVillagers.clear();
+        tempSkippedVillagersUntil.clear();
         skippedLootUntil.clear();
+        flyCmdAttempts = 0;
+        lastFlyCmdMs = 0L;
+        flyLiftoffTicks = 0;
+        transitAlignedToShaft = false;
         needRestockBecauseInsufficient = false;
         inventoryTargetCountBeforeRestock = 0;
     }
@@ -1306,6 +1525,66 @@ public class AutoTradeManager {
             }
         }
         return out;
+    }
+
+    private Set<Item> collectTargetOutputItems(List<VillagerTradeCatalog.TradeRule> rules) {
+        Set<Item> out = new HashSet<>();
+        for (VillagerTradeCatalog.TradeRule r : rules) {
+            if (r.outputItem() != null) {
+                out.add(r.outputItem());
+            }
+        }
+        return out;
+    }
+
+    private boolean hasAnySlotWithItems(Inventory inv, Set<Item> items) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && items.contains(st.getItem())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean hasEnoughInputForRules(Inventory inv, List<VillagerTradeCatalog.TradeRule> rules, Set<Item> wantItems) {
+        boolean stickActive = wantItems.contains(Items.STICK);
+        int sticks = stickActive ? countSpecificItem(inv, Items.STICK) : 0;
+        int other = countTotalTargetItems(inv, wantItems) - sticks;
+        return AutoTradeLogic.hasEnoughInputItemsToTrade(stickActive, sticks, other, false);
+    }
+
+    private int countEmptySlots(Inventory inv) {
+        int emp = 0;
+        for (int i = 0; i < 36; i++) {
+            if (inv.getItem(i).isEmpty()) emp++;
+        }
+        return emp;
+    }
+
+    private boolean hasPartialStackOf(Inventory inv, Item item) {
+        for (int i = 0; i < 36; i++) {
+            ItemStack st = inv.getItem(i);
+            if (!st.isEmpty() && st.is(item) && st.getCount() < st.getMaxStackSize()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean canAcceptRestockForItem(Inventory inv, Item item, boolean hasOutSlot, boolean hasTradableNow) {
+        return AutoTradeLogic.shouldPullMoreRestockStacks(
+                countEmptySlots(inv), hasPartialStackOf(inv, item), hasOutSlot, hasTradableNow);
+    }
+
+    private boolean canAcceptRestockForAny(Inventory inv, Set<Item> wantItems, boolean hasOutSlot, boolean hasTradableNow) {
+        int emp = countEmptySlots(inv);
+        for (Item it : wantItems) {
+            if (AutoTradeLogic.shouldPullMoreRestockStacks(emp, hasPartialStackOf(inv, it), hasOutSlot, hasTradableNow)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private int countSpecificItem(Inventory inv, Item item) {
@@ -1370,6 +1649,7 @@ public class AutoTradeManager {
             sessionTotalTrades += diff;
             lastObservedUses = currentUses;
             unchangedAttempts = 0;
+            emptyResultRetries = 0;
         }
     }
 
@@ -1383,10 +1663,25 @@ public class AutoTradeManager {
     ) {
         ItemStack resultSlotItem = menu.getSlot(2).getItem();
         if (resultSlotItem.isEmpty()) {
-            selectOfferInternal(mc, menu, offerIndex);
-            nextActionMs = now + Math.max(25L, computeTradeDelay(cfg) / 2L);
+            // CHANGED (v2.3.4): Fix infinite freeze when Slot 0 has leftover items (e.g. 2 Sticks) and player bag has 0 empty slots!
+            // Vanilla MerchantMenu.tryMoveItems() fails because it cannot return Slot 0 to a full bag -> top up Slot 0/1 directly via PICKUP merge!
+            emptyResultRetries++;
+            if (emptyResultRetries == 1) {
+                selectOfferInternal(mc, menu, offerIndex);
+            } else if (emptyResultRetries <= 4) {
+                if (!tryTopUpMerchantInputSlots(mc, menu, offer)) {
+                    selectOfferInternal(mc, menu, offerIndex);
+                }
+            } else {
+                // Hard safety exit so MerchantScreen can NEVER hang indefinitely!
+                unchangedAttempts = 3;
+                emptyResultRetries = 0;
+                return;
+            }
+            nextActionMs = now + Math.max(45L, computeTradeDelay(cfg) / 2L);
             return;
         }
+        emptyResultRetries = 0;
 
         int usesBefore = offer.getUses();
         if (lastObservedUses == usesBefore) {
@@ -1511,6 +1806,89 @@ public class AutoTradeManager {
         return total;
     }
 
+    /**
+     * CHANGED (v2.3.4): Directly tops up Merchant input Slot 0 (and Slot 1 if needed) by PICKUP-merging a matching
+     * stack from player inventory slots (3..38), then returning any cursor remainder to the vacated source slot.
+     * Works seamlessly even when player inventory has 0 empty slots (36/36 full)!
+     */
+    private boolean tryTopUpMerchantInputSlots(Minecraft mc, MerchantMenu menu, MerchantOffer offer) {
+        if (mc == null || mc.player == null || mc.gameMode == null || offer == null) {
+            return false;
+        }
+        if (!menu.getCarried().isEmpty()) {
+            return false;
+        }
+        boolean movedAny = false;
+        ItemStack costA = offer.getCostA();
+        if (!costA.isEmpty()) {
+            movedAny |= topUpSingleMerchantSlot(mc, menu, 0, costA);
+        }
+        ItemStack costB = offer.getCostB();
+        if (!costB.isEmpty()) {
+            movedAny |= topUpSingleMerchantSlot(mc, menu, 1, costB);
+        }
+        return movedAny;
+    }
+
+    private boolean topUpSingleMerchantSlot(Minecraft mc, MerchantMenu menu, int merchantSlotIdx, ItemStack required) {
+        ItemStack cur = menu.getSlot(merchantSlotIdx).getItem();
+        if (!cur.isEmpty() && cur.is(required.getItem()) && cur.getCount() >= required.getCount()) {
+            return false;
+        }
+        // If merchant slot contains a DIFFERENT item, only move it out if there's an empty player slot
+        if (!cur.isEmpty() && !cur.is(required.getItem())) {
+            int emp = findEmptySlotInMerchantMenu(menu);
+            if (emp < 0) return false;
+            try {
+                mc.gameMode.handleContainerInput(menu.containerId, merchantSlotIdx, 0, ContainerInput.PICKUP, mc.player);
+                if (!menu.getCarried().isEmpty()) {
+                    mc.gameMode.handleContainerInput(menu.containerId, emp, 0, ContainerInput.PICKUP, mc.player);
+                }
+            } catch (Exception ignored) {
+                return false;
+            }
+            cur = menu.getSlot(merchantSlotIdx).getItem();
+        }
+
+        // Find the largest matching stack in player slots (3..38) to merge directly into merchantSlotIdx
+        int bestSrc = -1;
+        int bestCount = 0;
+        int totalSlots = menu.slots.size();
+        for (int i = 3; i < totalSlots; i++) {
+            ItemStack st = menu.getSlot(i).getItem();
+            if (!st.isEmpty() && st.is(required.getItem()) && st.getCount() > bestCount) {
+                bestCount = st.getCount();
+                bestSrc = i;
+            }
+        }
+        if (bestSrc < 0) {
+            return false;
+        }
+        try {
+            // 1. Pick up full stack from bestSrc (vacating bestSrc)
+            mc.gameMode.handleContainerInput(menu.containerId, bestSrc, 0, ContainerInput.PICKUP, mc.player);
+            // 2. Click merchantSlotIdx -> merges up to max stack (64) into merchantSlotIdx!
+            mc.gameMode.handleContainerInput(menu.containerId, merchantSlotIdx, 0, ContainerInput.PICKUP, mc.player);
+            // 3. Return any leftover (e.g. 2 Sticks) right back into the now-vacated bestSrc slot!
+            if (!menu.getCarried().isEmpty()) {
+                mc.gameMode.handleContainerInput(menu.containerId, bestSrc, 0, ContainerInput.PICKUP, mc.player);
+            }
+            return true;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
+    private int findEmptySlotInMerchantMenu(MerchantMenu menu) {
+        int total = menu.slots.size();
+        for (int i = 3; i < total; i++) {
+            if (menu.getSlot(i).getItem().isEmpty()) {
+                return i;
+            }
+        }
+        return -1;
+    }
+
     private void selectOfferInternal(Minecraft mc, MerchantMenu menu, int offerIndex) {
         selectingInternally = true;
         try {
@@ -1544,6 +1922,7 @@ public class AutoTradeManager {
         totalTradesExecuted = 0;
         lastObservedUses = -1;
         unchangedAttempts = 0;
+        emptyResultRetries = 0;
         blockedOffers.clear();
         nextActionMs = 0L;
     }
