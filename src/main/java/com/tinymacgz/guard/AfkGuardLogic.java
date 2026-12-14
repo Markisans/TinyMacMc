@@ -184,4 +184,23 @@ public final class AfkGuardLogic {
         // If lots of loot on floor relative to small empty farmland area -> vacuum first before ClearLag
         return floorLootItems >= Math.max(64, emptyFarmland * 2);
     }
+
+    /**
+     * CHANGED: Pure threat priority selector ensuring STAFF detections ALWAYS beat normal Player detections
+     * regardless of entity iteration order in crowded hubs/lobbies.
+     */
+    public static String selectHigherPriorityThreat(String currentThreat, String candidateThreat) {
+        if (candidateThreat == null || candidateThreat.isEmpty()) {
+            return currentThreat;
+        }
+        if (currentThreat == null || currentThreat.isEmpty()) {
+            return candidateThreat;
+        }
+        boolean curStaff = currentThreat.startsWith("STAFF:");
+        boolean candStaff = candidateThreat.startsWith("STAFF:");
+        if (candStaff && !curStaff) {
+            return candidateThreat;
+        }
+        return currentThreat;
+    }
 }

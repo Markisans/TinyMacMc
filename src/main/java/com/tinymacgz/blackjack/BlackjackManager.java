@@ -1,6 +1,8 @@
 package com.tinymacgz.blackjack;
 
+import com.tinymacgz.auth.AutoLoginManager;
 import com.tinymacgz.config.ModConfig;
+import com.tinymacgz.guard.AfkGuardManager;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ServerData;
 import net.minecraft.client.gui.screens.Screen;
@@ -177,6 +179,11 @@ public class BlackjackManager {
     private double loopCumulativeProfit = 0.0;
     private long loopNextSessionStartMs = 0L;
     private String lastLoopSummary = "";
+    // CHANGED: Auto-resume state across disconnect / server restart while bjAutoLoop is enabled
+    private boolean pendingReconnectLoopResume = false;
+    private long reconnectWorldReadyMs = 0L;
+    // CHANGED: Safe pause state when AFK Guard triggers a non-critical alert during Blackjack Auto-Loop
+    private boolean pausedByAfkGuard = false;
     private RoundOutcome lastOutcome = RoundOutcome.NONE;
     private String statusText = "Siap";
 
@@ -311,6 +318,8 @@ public class BlackjackManager {
 
     // ==================== PUBLIC CONTROLS ====================
     public void startAutoSession(Minecraft mc) {
+        // CHANGED: Clear any stale AFK Guard HOLDING_IDLE banner when user manually starts BJ Mode
+        AfkGuardManager.getInstance().clearHoldingIdleOnManualStart(mc);
         startAutoSessionInternal(mc, false);
     }
 
@@ -321,6 +330,9 @@ public class BlackjackManager {
         ModConfig cfg = ModConfig.get();
         cfg.sanitize();
 
+        this.pendingReconnectLoopResume = false;
+        this.reconnectWorldReadyMs = 0L;
+        this.pausedByAfkGuard = false;
         if (!isLoopContinuation) {
             this.loopSessionNumber = 1;
             this.loopCompletedWins = 0;
@@ -363,14 +375,14 @@ public class BlackjackManager {
     }
 
     public void stopSession(Minecraft mc, String reason, int accentColor) {
-        if (mc != null && isBlackjackScreen(mc.screen)) {
+        if (mc != null && isBlackjackOrChipScreen(mc.screen)) {
             this.ignoredClosingScreen = mc.screen;
         }
         this.state = BotState.IDLE;
         this.sessionOpen = false;
-        this.loopSessionNumber = 1;
-        this.loopCompletedWins = 0;
-        this.loopCumulativeProfit = 0.0;
+        this.pendingReconnectLoopResume = false;
+        this.reconnectWorldReadyMs = 0L;
+        this.pausedByAfkGuard = false;
         this.loopSessionNumber = 1;
         this.loopCompletedWins = 0;
         this.loopCumulativeProfit = 0.0;
@@ -396,7 +408,88 @@ public class BlackjackManager {
         }
     }
 
+    /**
+     * CHANGED: Safely pauses Blackjack Auto-Loop when AFK Guard detects a non-critical threat (e.g. nearby player),
+     * exiting the Blackjack GUI cleanly while preserving loopSessionNumber, loopCompletedWins, and loopCumulativeProfit
+     * so AfkGuardManager can resume the loop automatically once the area is clear!
+     */
+    public void pauseForAfkGuard(Minecraft mc) {
+        // CHANGED: Close BOTH the 54-slot Blackjack table AND 27-slot Chip Picker screen cleanly when paused
+        if (mc != null && isBlackjackOrChipScreen(mc.screen)) {
+            this.ignoredClosingScreen = mc.screen;
+            if (mc.player != null) {
+                mc.player.closeContainer();
+            }
+        }
+        this.state = BotState.IDLE;
+        this.sessionOpen = false;
+        this.manualOverride = false;
+        this.exitNextRound = false;
+        this.pendingExitAfterSurrender = false;
+        this.relaunchPending = false;
+        this.switchingBetInGui = false;
+        this.chipClickedAwaitingTable = false;
+        this.scheduledActionMs = 0L;
+        this.lastClickedFingerprint = "";
+        this.lastClickedPlayCardsSig = "";
+        this.lastPlayClickMs = 0L;
+        this.lastSolvedFingerprint = "";
+        this.awaitingNewRound = false;
+        this.pendingReconnectLoopResume = false;
+        this.reconnectWorldReadyMs = 0L;
+        this.pausedByAfkGuard = true;
+        this.statusText = "Dijeda AFK Guard (Loop #" + loopSessionNumber + ")";
+        appendLog("=== BJ LOOP PAUSED BY AFK GUARD (Sesi #" + loopSessionNumber
+                + " | Total Loop=" + formatSignedMoney(loopCumulativeProfit) + ") ===", false);
+    }
+
+    public boolean isPausedByAfkGuard() {
+        return pausedByAfkGuard;
+    }
+
+    /**
+     * CHANGED: Clears pausedByAfkGuard and resets loop counters when user manually clears or disables AFK Guard,
+     * preventing stale HUD banners and stuck isSessionActive() state.
+     */
+    public void clearAfkGuardPause() {
+        if (!pausedByAfkGuard) {
+            return;
+        }
+        this.pausedByAfkGuard = false;
+        this.pendingReconnectLoopResume = false;
+        this.reconnectWorldReadyMs = 0L;
+        this.loopSessionNumber = 1;
+        this.loopCompletedWins = 0;
+        this.loopCumulativeProfit = 0.0;
+        this.statusText = "Siap";
+    }
+
+    public void resumeFromAfkGuard(Minecraft mc) {
+        if (!pausedByAfkGuard) {
+            return;
+        }
+        this.pausedByAfkGuard = false;
+        if (!ModConfig.get().bjAutoLoop) {
+            this.loopSessionNumber = 1;
+            this.loopCompletedWins = 0;
+            this.loopCumulativeProfit = 0.0;
+            return;
+        }
+        startAutoSessionInternal(mc, true);
+    }
+
     public void onDisconnected() {
+        // CHANGED: Idempotent multi-tick reconnect-resume check (preserves Session #1 across 20Hz disconnect ticks; ignores manual play!)
+        boolean wasActiveOrLooping = BlackjackStatsLogic.shouldKeepReconnectLoopArmed(
+                ModConfig.get().bjAutoLoop,
+                this.manualOverride,
+                this.state != BotState.IDLE || this.sessionOpen,
+                this.pausedByAfkGuard,
+                this.pendingReconnectLoopResume,
+                this.loopCompletedWins,
+                this.loopSessionNumber
+        );
+        this.pausedByAfkGuard = false;
         this.state = BotState.IDLE;
         this.sessionOpen = false;
         this.manualOverride = false;
@@ -418,6 +511,16 @@ public class BlackjackManager {
         this.lastClickedPlayCardsSig = "";
         this.lastPlayClickMs = 0L;
         this.lastSolvedFingerprint = "";
+        if (wasActiveOrLooping) {
+            this.pendingReconnectLoopResume = true;
+            this.reconnectWorldReadyMs = 0L;
+        } else {
+            this.pendingReconnectLoopResume = false;
+            this.reconnectWorldReadyMs = 0L;
+            this.loopSessionNumber = 1;
+            this.loopCompletedWins = 0;
+            this.loopCumulativeProfit = 0.0;
+        }
     }
 
     public void toggleManualOverride() {
@@ -500,6 +603,32 @@ public class BlackjackManager {
 
         long now = System.currentTimeMillis();
         ModConfig cfg = ModConfig.get();
+
+        // CHANGED: Auto-resume Blackjack Auto-Loop 3.5s after world is ready & no login/config/foreign screen is open
+        if (pendingReconnectLoopResume) {
+            if (!cfg.bjAutoLoop) {
+                pendingReconnectLoopResume = false;
+                reconnectWorldReadyMs = 0L;
+                loopSessionNumber = 1;
+                loopCompletedWins = 0;
+                loopCumulativeProfit = 0.0;
+            } else {
+                if (mc.screen != null || AutoLoginManager.getInstance().isInjectingInput()) {
+                    reconnectWorldReadyMs = 0L;
+                    return;
+                }
+                if (reconnectWorldReadyMs == 0L) {
+                    reconnectWorldReadyMs = now;
+                }
+                if (BlackjackStatsLogic.shouldResumeLoopAfterDisconnect(true, true, now - reconnectWorldReadyMs)) {
+                    pendingReconnectLoopResume = false;
+                    reconnectWorldReadyMs = 0L;
+                    startAutoSessionInternal(mc, true);
+                    return;
+                }
+                return;
+            }
+        }
 
         // Abaikan layar meja yang baru saja diminta keluar agar ronde terakhir tidak pernah tercatat ganda
         if (ignoredClosingScreen != null) {
@@ -631,6 +760,7 @@ public class BlackjackManager {
         } else {
             // User membuka /blackjack sendiri secara manual -> reset statistik sesi ke 0 & masuk mode manual!
             resetSessionStatistics(cfg.bjBaseBet);
+            this.pausedByAfkGuard = false;
             this.manualOverride = true;
             this.exitNextRound = false;
             this.pendingExitAfterSurrender = false;
@@ -1550,7 +1680,7 @@ public class BlackjackManager {
     }
 
     public boolean isSessionActive() {
-        return state != BotState.IDLE;
+        return state != BotState.IDLE || pendingReconnectLoopResume || pausedByAfkGuard;
     }
 
     public boolean isWaitingGuiOpen() {
@@ -1665,6 +1795,14 @@ public class BlackjackManager {
     }
 
     public String getHudBanner() {
+        if (pausedByAfkGuard && ModConfig.get().bjAutoLoop) {
+            return "⏸ BJ LOOP: Dijeda AFK Guard (Sesi #" + loopSessionNumber + " menunggu area aman)...";
+        }
+        if (pendingReconnectLoopResume && ModConfig.get().bjAutoLoop) {
+            long rem = (reconnectWorldReadyMs == 0L) ? 4L
+                    : Math.max(0L, (3500L - (System.currentTimeMillis() - reconnectWorldReadyMs) + 999L) / 1000L);
+            return "🔄 BJ LOOP: Auto-resume sesi #" + loopSessionNumber + " dalam " + rem + "s...";
+        }
         if (state == BotState.WAITING_LOOP_NEXT_SESSION) {
             long remSec = Math.max(0L, (loopNextSessionStartMs - System.currentTimeMillis() + 999L) / 1000L);
             return "🔄 BJ LOOP: " + lastLoopSummary + " -> Sesi #" + loopSessionNumber

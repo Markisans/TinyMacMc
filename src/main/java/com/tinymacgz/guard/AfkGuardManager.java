@@ -1,6 +1,7 @@
 package com.tinymacgz.guard;
 
 import com.tinymacgz.blackjack.BlackjackManager;
+import com.tinymacgz.blackjack.BlackjackStatsLogic;
 import com.tinymacgz.config.ModConfig;
 import com.tinymacgz.gui.AddTradePickerScreen;
 import com.tinymacgz.gui.AfkGuardConfigScreen;
@@ -64,6 +65,8 @@ public class AfkGuardManager {
     private long triggeredAtMs = 0L;
     private long areaClearSinceMs = 0L;
     private boolean autoFarmWasRunningOnTrigger = false;
+    // CHANGED: Remember whether Blackjack Auto-Loop was paused by a non-critical AFK Guard alert
+    private boolean blackjackLoopPausedOnTrigger = false;
 
     // Periodic check throttles (zero heavy scans per tick)
     private long lastEntityScanMs = 0L;
@@ -124,11 +127,18 @@ public class AfkGuardManager {
     }
 
     public void clearAlert(Minecraft mc) {
+        clearAlertInternal(mc, true);
+    }
+
+    // CHANGED: cancelPausedBlackjack=true on manual clear/disable (prevents stuck BJ paused HUD banner);
+    //          cancelPausedBlackjack=false right before auto-resume so resumeFromAfkGuard() preserves loop progress!
+    private void clearAlertInternal(Minecraft mc, boolean cancelPausedBlackjack) {
         releaseKeys(mc, true);
         this.lastTriggerReason = "";
         this.lastTriggerWasCritical = false;
         this.areaClearSinceMs = 0L;
         this.autoFarmWasRunningOnTrigger = false;
+        this.blackjackLoopPausedOnTrigger = false;
         this.evacuatedViaHome = false;
         this.resumeBackSentMs = 0L;
         this.resumeBackAttempts = 0;
@@ -139,6 +149,9 @@ public class AfkGuardManager {
         this.lastTrackDim = "";
         this.prevSampleFarm = -1;
         this.state = ModConfig.get().afkGuardEnabled ? GuardState.MONITORING : GuardState.OFF;
+        if (cancelPausedBlackjack) {
+            BlackjackManager.getInstance().clearAfkGuardPause();
+        }
     }
 
     // CHANGED: Clears stale HOLDING_IDLE banner when player manually restarts Auto Farm
@@ -166,7 +179,17 @@ public class AfkGuardManager {
 
     public void onDisconnected(Minecraft mc) {
         releaseKeys(mc, true);
+        this.lastTriggerReason = "";
+        this.lastTriggerWasCritical = false;
+        this.areaClearSinceMs = 0L;
+        this.autoFarmWasRunningOnTrigger = false;
+        this.blackjackLoopPausedOnTrigger = false;
+        this.evacuatedViaHome = false;
+        this.resumeBackSentMs = 0L;
+        this.resumeBackAttempts = 0;
         this.lastTrackX = Double.NaN;
+        this.lastTrackY = Double.NaN;
+        this.lastTrackZ = Double.NaN;
         this.lastTrackDim = "";
         this.prevSampleFarm = -1;
         this.evacHomeSent = false;
@@ -298,11 +321,21 @@ public class AfkGuardManager {
         }
 
         // 3. Trigger 1 & 2 (Throttled 400ms): Player / Staff within 3 chunks (48 blocks)
+        //    CHANGED: When Blackjack is the ONLY active automation (and Auto Farm is NOT running), ignore normal non-staff
+        //    passersby in public casino/spawn hubs so AFK Blackjack isn't constantly interrupted by regular players,
+        //    while STILL immediately triggering on Staff, Admin Teleports, or Captcha GUIs!
         if ((cfg.afkGuardTriggerPlayer || cfg.afkGuardTriggerStaff) && (now - lastEntityScanMs) >= 400L) {
             lastEntityScanMs = now;
             String threat = scanNearbyPlayersAndStaff(mc, cfg);
             if (threat != null) {
                 boolean isStaff = threat.startsWith("STAFF:");
+                boolean blackjackOnly = BlackjackManager.getInstance().isSessionActive()
+                        && !AutoFarmManager.getInstance().isRunning()
+                        && !AutoGachaManager.getInstance().isActive()
+                        && !MacroManager.getInstance().isPlaying();
+                if (!isStaff && blackjackOnly) {
+                    return;
+                }
                 triggerAlert(mc, cfg, threat, isStaff, now);
                 return;
             }
@@ -334,9 +367,11 @@ public class AfkGuardManager {
         }
     }
 
+    // CHANGED: Scan ALL nearby players so a normal player earlier in entity iteration NEVER masks a Staff member!
     private String scanNearbyPlayersAndStaff(Minecraft mc, ModConfig cfg) {
         Set<String> ignored = AfkGuardLogic.parseCsvLowerSet(cfg.afkGuardIgnoredPlayers);
         Set<String> extraStaff = AfkGuardLogic.parseCsvLowerSet(cfg.afkGuardExtraStaffNames);
+        String bestThreat = null;
 
         for (Entity e : mc.level.entitiesForRendering()) {
             if (!(e instanceof Player other) || other == mc.player || other.isRemoved() || !other.isAlive()) {
@@ -361,10 +396,10 @@ public class AfkGuardManager {
                 return "STAFF: " + name;
             }
             if (cfg.afkGuardTriggerPlayer) {
-                return "Player: " + name;
+                bestThreat = AfkGuardLogic.selectHigherPriorityThreat(bestThreat, "Player: " + name);
             }
         }
-        return null;
+        return bestThreat;
     }
 
     private void triggerAlert(Minecraft mc, ModConfig cfg, String reason, boolean critical, long now) {
@@ -390,10 +425,17 @@ public class AfkGuardManager {
             mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.BELL_BLOCK, 1.35F, 2.0F));
         }
 
-        // Stop non-farm automations immediately
+        // Stop/pause non-farm automations immediately
         MacroManager.getInstance().emergencyStop(false);
         AutoGachaManager.getInstance().stop(mc, "", false);
-        BlackjackManager.getInstance().stopSession(mc, "", 0xFFFF5555);
+        BlackjackManager bjMgr = BlackjackManager.getInstance();
+        if (bjMgr.isSessionActive() && BlackjackStatsLogic.shouldPauseBlackjackForAfkGuard(cfg.bjAutoLoop, critical, cfg.afkGuardAction)) {
+            this.blackjackLoopPausedOnTrigger = true;
+            bjMgr.pauseForAfkGuard(mc);
+        } else {
+            this.blackjackLoopPausedOnTrigger = false;
+            bjMgr.stopSession(mc, "", 0xFFFF5555);
+        }
 
         switch (cfg.afkGuardAction) {
             case "CLEAN_AND_SECURE" -> {
@@ -527,8 +569,8 @@ public class AfkGuardManager {
     private void tickHoldingIdle(Minecraft mc, ModConfig cfg, long now) {
         releaseKeys(mc, false);
 
-        // Optional safe Auto-Resume ONLY for non-critical triggers (normal player walked past) when afkGuardAutoResumeSec > 0
-        if (!lastTriggerWasCritical && cfg.afkGuardAutoResumeSec > 0 && autoFarmWasRunningOnTrigger) {
+        // CHANGED: Optional safe Auto-Resume for non-critical triggers when either Auto Farm OR Blackjack Auto-Loop was paused
+        if (!lastTriggerWasCritical && cfg.afkGuardAutoResumeSec > 0 && (autoFarmWasRunningOnTrigger || blackjackLoopPausedOnTrigger)) {
             if ((now - lastEntityScanMs) >= 1000L) {
                 lastEntityScanMs = now;
                 String threat = scanNearbyPlayersAndStaff(mc, cfg);
@@ -553,12 +595,23 @@ public class AfkGuardManager {
                             }
                             return;
                         }
-                        debugLog(cfg, "Area clear for " + cfg.afkGuardAutoResumeSec + "s -> auto-resuming Auto Farm!");
-                        clearAlert(mc);
-                        cfg.presetAutoFarmEnabled = true;
-                        ModConfig.save();
+                        boolean resumeFarm = this.autoFarmWasRunningOnTrigger;
+                        boolean resumeBj = this.blackjackLoopPausedOnTrigger;
+                        this.blackjackLoopPausedOnTrigger = false;
+                        debugLog(cfg, "Area clear for " + cfg.afkGuardAutoResumeSec + "s -> auto-resuming (farm=" + resumeFarm + ", bj=" + resumeBj + ")!");
+                        clearAlertInternal(mc, false);
+                        if (resumeFarm) {
+                            cfg.presetAutoFarmEnabled = true;
+                            ModConfig.save();
+                        }
+                        if (resumeBj) {
+                            BlackjackManager.getInstance().resumeFromAfkGuard(mc);
+                        }
                         if (mc.player != null) {
-                            mc.player.sendOverlayMessage(Component.literal("§a✦ AFK Guard: Area aman — melanjutkan Auto Farm!"));
+                            String msg = resumeBj && !resumeFarm
+                                    ? "§a✦ AFK Guard: Area aman — melanjutkan Blackjack Auto-Loop!"
+                                    : "§a✦ AFK Guard: Area aman — melanjutkan otomasi!";
+                            mc.player.sendOverlayMessage(Component.literal(msg));
                         }
                     }
                 }
@@ -586,12 +639,20 @@ public class AfkGuardManager {
 
         long elapsed = now - resumeBackSentMs;
         if ((backNearFarm && elapsed >= 700L) || elapsed >= 3800L) {
-            debugLog(cfg, "Returned via /back (nearFarm=" + backNearFarm + ") -> re-enabling Auto Farm (will auto-engage " + cfg.presetAutoFarmMoveMode + ")!");
-            clearAlert(mc);
+            boolean resumeFarm = this.autoFarmWasRunningOnTrigger;
+            boolean resumeBj = this.blackjackLoopPausedOnTrigger;
+            this.blackjackLoopPausedOnTrigger = false;
+            debugLog(cfg, "Returned via /back (nearFarm=" + backNearFarm + ") -> resuming (farm=" + resumeFarm + ", bj=" + resumeBj + ")!");
+            clearAlertInternal(mc, false);
             this.resumeGraceUntilMs = now + 4500L;
-            cfg.presetAutoFarmEnabled = true;
-            ModConfig.save();
-            mc.player.sendOverlayMessage(Component.literal("§a✦ AFK Guard: Kembali via /back — melanjutkan Auto Farm!"));
+            if (resumeFarm) {
+                cfg.presetAutoFarmEnabled = true;
+                ModConfig.save();
+            }
+            if (resumeBj) {
+                BlackjackManager.getInstance().resumeFromAfkGuard(mc);
+            }
+            mc.player.sendOverlayMessage(Component.literal("§a✦ AFK Guard: Kembali via /back — melanjutkan otomasi!"));
             return;
         }
 

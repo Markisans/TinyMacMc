@@ -86,4 +86,57 @@ public final class BlackjackStatsLogic {
         }
         return stopReason.contains("Target Profit") || stopReason.contains("Trailing Stop");
     }
+
+    /**
+     * CHANGED: Pure decision check for auto-resuming Blackjack Auto-Loop after disconnect / server restart.
+     * Requires bjAutoLoop == true, prior active session or loop state, and elapsed reconnect delay >= 3500ms.
+     */
+    public static boolean shouldResumeLoopAfterDisconnect(
+            boolean autoLoopEnabled,
+            boolean hadActiveSessionOrLoop,
+            long elapsedSinceWorldReadyMs
+    ) {
+        return autoLoopEnabled && hadActiveSessionOrLoop && elapsedSinceWorldReadyMs >= 3500L;
+    }
+
+    /**
+     * CHANGED: Pure policy check deciding whether AFK Guard should pause (and auto-resume once area is clear)
+     * vs permanently stop Blackjack Auto-Loop:
+     * - Non-critical alert (e.g. normal player walking nearby in lobby/spawn) while bjAutoLoop is ON -> PAUSE & AUTO-RESUME!
+     * - Critical alert (Staff, Captcha GUI, forced teleport, DISCONNECT action) -> HARD STOP (never fight admin checks!).
+     */
+    public static boolean shouldPauseBlackjackForAfkGuard(
+            boolean autoLoopEnabled,
+            boolean isCriticalTrigger,
+            String afkGuardAction
+    ) {
+        if (!autoLoopEnabled || isCriticalTrigger) {
+            return false;
+        }
+        return !"DISCONNECT".equals(afkGuardAction);
+    }
+
+    /**
+     * CHANGED: Pure multi-tick idempotent check for arming/preserving Blackjack reconnect auto-resume.
+     * Includes alreadyPendingReconnect so repeated 20Hz onDisconnected() calls while disconnected on Session #1
+     * NEVER clear pendingReconnectLoopResume, while manualOverride sessions NEVER auto-start on rejoin.
+     */
+    public static boolean shouldKeepReconnectLoopArmed(
+            boolean autoLoopEnabled,
+            boolean manualOverride,
+            boolean activeOrOpen,
+            boolean pausedByAfkGuard,
+            boolean alreadyPendingReconnect,
+            int loopCompletedWins,
+            int loopSessionNumber
+    ) {
+        if (!autoLoopEnabled || manualOverride) {
+            return false;
+        }
+        return activeOrOpen
+                || pausedByAfkGuard
+                || alreadyPendingReconnect
+                || loopCompletedWins > 0
+                || loopSessionNumber > 1;
+    }
 }
