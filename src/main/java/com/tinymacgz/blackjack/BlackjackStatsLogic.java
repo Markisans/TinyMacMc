@@ -75,4 +75,15 @@ public final class BlackjackStatsLogic {
         String prefix = amount > 0.0 ? "+" : "-";
         return prefix + formatCompactMoney(Math.abs(amount));
     }
+
+    /**
+     * CHANGED: Pure check deciding whether a Blackjack session stop reason qualifies for Auto-Looping.
+     * ONLY positive win targets (Stop Win or profitable Trailing Stop) may loop — NEVER Stop Loss, Min Balance, or Errors!
+     */
+    public static boolean isLoopableWinStop(boolean autoLoopEnabled, String stopReason, double sessionProfit) {
+        if (!autoLoopEnabled || stopReason == null || sessionProfit <= 0.0) {
+            return false;
+        }
+        return stopReason.contains("Target Profit") || stopReason.contains("Trailing Stop");
+    }
 }

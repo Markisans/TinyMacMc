@@ -198,10 +198,7 @@ public class BlackjackManager {
      * ONLY positive win targets (Stop Win or profitable Trailing Stop) may loop — NEVER Stop Loss, Min Balance, or Errors!
      */
     public static boolean isLoopableWinStop(boolean autoLoopEnabled, String stopReason, double sessionProfit) {
-        if (!autoLoopEnabled || stopReason == null || sessionProfit <= 0.0) {
-            return false;
-        }
-        return stopReason.contains("Target Profit") || stopReason.contains("Trailing Stop");
+        return BlackjackStatsLogic.isLoopableWinStop(autoLoopEnabled, stopReason, sessionProfit);
     }
 
     public int getLoopSessionNumber() {
