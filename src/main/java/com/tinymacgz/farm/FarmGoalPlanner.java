@@ -139,6 +139,20 @@ public final class FarmGoalPlanner {
     }
 
     /**
+     * CHANGED: True ONLY when a floor genuinely has half-harvested work (interrupted mid-floor):
+     * requires BOTH strongly mature untouched rows (>= 85% mature) AND freshly replanted/harvested rows
+     * (empty farmland >= 8 OR rows with >= 75% young crops and <= 15% mature).
+     * Prevents a normally growing floor at ~80% maturity from bypassing the UI Matang% setting!
+     */
+    public static boolean isHalfHarvestedFloorDistribution(
+            int strongMatureRows,
+            int freshlyReplantedRows,
+            int totalEmptyFarmland
+    ) {
+        return strongMatureRows > 0 && (freshlyReplantedRows > 0 || totalEmptyFarmland >= 8);
+    }
+
+    /**
      * Unified floor readiness rule honoring UI Matang% while allowing immediate continuation
      * of any half-harvested floor (e.g. interrupted by AFK Guard or disconnect).
      */
@@ -417,14 +431,21 @@ public final class FarmGoalPlanner {
             }
         }
 
-        // 7. CHANGED: ONLY skip immature floor on clean entry when floor has ZERO floating loot & ZERO empty farmland!
+        // 7. CHANGED: Strictly enforce UI Matang% on clean untouched floors (0 empty, 0 loot, no rows already worked, not half-harvested)!
+        boolean anyRowTouchedOnFloor = false;
+        for (RowSnapshot r : s.rows()) {
+            if (r.cycleState() != FarmWorldSnapshot.RowCycleState.UNTOUCHED) {
+                anyRowTouchedOnFloor = true;
+                break;
+            }
+        }
         int totalUnignoredLootCount = Math.max(floorLootCount, s.rawLoot() != null ? s.rawLoot().entityCount() : 0);
         boolean floorImmatureSkip = !plantOnly && s.floorTotalFarmland() > 0 && curEmpty == 0
                 && (!fullMoney || totalUnignoredLootCount == 0)
-                && s.floorMaturePct() < s.minMaturePct()
+                && !anyRowTouchedOnFloor
                 && !s.floorHasHalfHarvestedCluster()
-                && s.autoLoopEnabled();
-        if (floorImmatureSkip && harvestBands.isEmpty()) {
+                && s.floorMaturePct() < s.minMaturePct();
+        if (floorImmatureSkip) {
             return planFloorCompleteOrTransition(s, false);
         }
 
@@ -544,7 +565,7 @@ public final class FarmGoalPlanner {
                         formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
             }
         }
-        if (curEmpty == 0 && s.activeCropCount() > 0 && (!s.separateSeed() || s.sellCommandItemSafe())) {
+        if (!s.finalSellExhausted() && curEmpty == 0 && s.activeCropCount() > 0 && (!s.separateSeed() || s.sellCommandItemSafe())) {
             return AgentPlan.sell(62.0, "Lantai 100% tertanam -> jual seluruh sisa hasil panen",
                     formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
         }
@@ -655,20 +676,20 @@ public final class FarmGoalPlanner {
                 return AgentPlan.simple(GoalType.STOP_ERROR, 67.0, "Tas penuh oleh item non-farm saat audit loot!");
             }
         }
-        // CHANGED: HARD INVARIANT #2 — Sell remaining harvest before leaving floor in BOTH HARVEST mode (where farmland stays empty) and FULL/FULL_MONEY (once planted)!
+        // CHANGED: HARD INVARIANT #2 — Sell remaining harvest before leaving floor in BOTH HARVEST mode and FULL/FULL_MONEY,
+        //          while respecting finalSellExhausted so unsellable hotbar leftovers NEVER trap the bot in Farm:Jual$!
         boolean harvestModeExit = "HARVEST".equals(s.cycleMode());
-        if ((harvestModeExit || s.floorEmptyCount() == 0) && (!s.separateSeed() || s.sellCommandItemSafe())) {
+        if (!s.finalSellExhausted() && (harvestModeExit || s.floorEmptyCount() == 0) && (!s.separateSeed() || s.sellCommandItemSafe())) {
             if (s.activeCropCount() > 0) {
                 return AgentPlan.sell(62.0, "Jual seluruh sisa panen sebelum pindah lantai",
                         formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
             }
-            // CHANGED: Use WorldSnapshot.seedSellToken() record accessor
             if (harvestModeExit && s.separateSeed() && s.activeSeedCount() > 0) {
                 return AgentPlan.sell(61.0, "Jual sisa bibit mode Panen sebelum pindah lantai",
                         formatSellCommand(s.baseSellCommand(), s.seedSellToken()), false);
             }
         }
-        boolean hasAnySeed = s.activeSeedCount() > 0 || s.offhandSeedCount() > 0;
+        boolean hasAnySeed = s.activeSeedCount() > 0 || s.offhandSeedCount() > 0 || s.totalFarmItems() > 0;
         if (s.multiFloorEnabled()) {
             int nextReadyY = chooseNextReadyFloorY(
                     s.allFloors(), s.currentFloorY(), s.cycleMode(), s.minMaturePct(), hasAnySeed);
@@ -686,8 +707,12 @@ public final class FarmGoalPlanner {
             return AgentPlan.simple(GoalType.STANDBY_REGROW, 40.0,
                     "Menunggu regrow >= " + s.minMaturePct() + "% (pantau semua lantai)");
         }
-        return AgentPlan.simple(GoalType.STOP_COMPLETE, 10.0,
-                floorFinished ? "Semua lantai selesai terverifikasi!" : "Tidak ada pekerjaan tersisa.");
+        String doneMsg = floorFinished
+                ? "Semua lantai selesai terverifikasi!"
+                : (s.floorMaturePct() < s.minMaturePct()
+                        ? ("Lantai belum mencapai Matang% >= " + s.minMaturePct() + "% (saat ini " + s.floorMaturePct() + "%).")
+                        : "Tidak ada pekerjaan tersisa.");
+        return AgentPlan.simple(GoalType.STOP_COMPLETE, 10.0, doneMsg);
     }
 
     // ==================== BAND PACKAGING HELPERS ====================

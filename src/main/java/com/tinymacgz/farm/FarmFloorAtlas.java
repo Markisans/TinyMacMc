@@ -34,9 +34,10 @@ import java.util.Set;
  * Layer 1b (3D Floor Atlas & Perimeter Shaft Finder)
  */
 public final class FarmFloorAtlas {
-    private static final int MULTI_FLOOR_SCAN_RANGE_Y = 64;
+    // CHANGED: Wider vertical scan (96 blocks) and higher BFS budget (40ms) for reliable multi-floor shaft discovery
+    private static final int MULTI_FLOOR_SCAN_RANGE_Y = 96;
     private static final int BFS_MARGIN = 10;
-    private static final long BFS_BUDGET_NS = 12_000_000L;
+    private static final long BFS_BUDGET_NS = 40_000_000L;
 
     public record FloorTransitionPlan(
             int shaftX,
@@ -554,6 +555,7 @@ public final class FarmFloorAtlas {
         return out;
     }
 
+    // CHANGED: Detect true half-harvested contrast (mature rows + freshly replanted/empty rows) so Matang% is strictly respected!
     private boolean hasStrongMatureRowSample(Minecraft mc, int minX, int maxX, int minZ, int maxZ, int floorY) {
         boolean sweepX = (maxX - minX) >= (maxZ - minZ);
         int shMin = sweepX ? minZ : minX;
@@ -563,8 +565,11 @@ public final class FarmFloorAtlas {
         int shStep = Math.max(1, (shMax - shMin + 1) / 10);
         int swStep = Math.max(1, (swMax - swMin + 1) / 12);
 
+        int strongMatureRows = 0;
+        int freshlyReplantedRows = 0;
+        int totalEmpty = 0;
         for (int r = shMin; r <= shMax; r += shStep) {
-            int f = 0, m = 0;
+            int f = 0, m = 0, y = 0, emp = 0;
             for (int s = swMin; s <= swMax; s += swStep) {
                 int bx = sweepX ? s : r;
                 int bz = sweepX ? r : s;
@@ -573,13 +578,23 @@ public final class FarmFloorAtlas {
                 if (!FarmCropTools.isFarmlandBase(mc.level.getBlockState(mutA))) continue;
                 f++;
                 mutB.set(bx, floorY + 1, bz);
-                if (FarmCropTools.isMatureCropState(mc.level.getBlockState(mutB))) m++;
+                BlockState cst = mc.level.getBlockState(mutB);
+                if (FarmCropTools.isCropState(cst)) {
+                    if (FarmCropTools.isMatureCropState(cst)) m++;
+                    else y++;
+                } else if (cst.isAir()) {
+                    emp++;
+                }
             }
-            if (f >= 4 && (m / (double) f) >= 0.85) {
-                return true;
+            totalEmpty += emp;
+            if (f >= 4) {
+                double matRatio = m / (double) f;
+                double youngRatio = y / (double) f;
+                if (matRatio >= 0.85) strongMatureRows++;
+                if (matRatio <= 0.15 && youngRatio >= 0.75) freshlyReplantedRows++;
             }
         }
-        return false;
+        return FarmGoalPlanner.isHalfHarvestedFloorDistribution(strongMatureRows, freshlyReplantedRows, totalEmpty);
     }
 
     public boolean isPassableHorizontal(Minecraft mc, int x, int y, int z) {
@@ -678,7 +693,7 @@ public final class FarmFloorAtlas {
         int visited = 0;
         long t0 = System.nanoTime();
 
-        while (!q.isEmpty() && visited < 10_000) {
+        while (!q.isEmpty() && visited < 24_000) {
             if ((visited & 255) == 0 && (System.nanoTime() - t0) > BFS_BUDGET_NS) break;
             int idx = q.poll();
             int curD = dist[idx];
@@ -767,31 +782,44 @@ public final class FarmFloorAtlas {
                 bestInZ = c[3];
             }
         }
+        // CHANGED: Scan step=1 across perimeter offsets 1, 2, and inside edge 0 so 1-block gaps at odd coords are NEVER missed!
         if (bestSx == Integer.MIN_VALUE) {
-            for (int x = minX; x <= maxX; x += 2) {
-                int[][] pair = {{x, minZ - 1, x, minZ}, {x, maxZ + 1, x, maxZ}};
-                for (int[] c : pair) {
-                    double d = Math.hypot(c[0] - px, c[1] - pz);
-                    if (d < bestDist && isValidPerimeterGap(mc, c[0], c[1], c[2], c[3], curFloorY, tgtFloorY)) {
-                        bestDist = d;
-                        bestSx = c[0];
-                        bestSz = c[1];
-                        bestInX = c[2];
-                        bestInZ = c[3];
+            int[] offsets = {1, 2, 0};
+            for (int off : offsets) {
+                for (int x = minX; x <= maxX; x++) {
+                    int[][] pair = {
+                            {x, minZ - off, x, minZ},
+                            {x, maxZ + off, x, maxZ}
+                    };
+                    for (int[] c : pair) {
+                        double d = Math.hypot(c[0] - px, c[1] - pz);
+                        if (d < bestDist && isValidPerimeterGapWithOffset(mc, c[0], c[1], c[2], c[3], off, curFloorY, tgtFloorY)) {
+                            bestDist = d;
+                            bestSx = c[0];
+                            bestSz = c[1];
+                            bestInX = c[2];
+                            bestInZ = c[3];
+                        }
                     }
                 }
-            }
-            for (int z = minZ; z <= maxZ; z += 2) {
-                int[][] pair = {{minX - 1, z, minX, z}, {maxX + 1, z, maxX, z}};
-                for (int[] c : pair) {
-                    double d = Math.hypot(c[0] - px, c[1] - pz);
-                    if (d < bestDist && isValidPerimeterGap(mc, c[0], c[1], c[2], c[3], curFloorY, tgtFloorY)) {
-                        bestDist = d;
-                        bestSx = c[0];
-                        bestSz = c[1];
-                        bestInX = c[2];
-                        bestInZ = c[3];
+                for (int z = minZ; z <= maxZ; z++) {
+                    int[][] pair = {
+                            {minX - off, z, minX, z},
+                            {maxX + off, z, maxX, z}
+                    };
+                    for (int[] c : pair) {
+                        double d = Math.hypot(c[0] - px, c[1] - pz);
+                        if (d < bestDist && isValidPerimeterGapWithOffset(mc, c[0], c[1], c[2], c[3], off, curFloorY, tgtFloorY)) {
+                            bestDist = d;
+                            bestSx = c[0];
+                            bestSz = c[1];
+                            bestInX = c[2];
+                            bestInZ = c[3];
+                        }
                     }
+                }
+                if (bestSx != Integer.MIN_VALUE) {
+                    break;
                 }
             }
         }
@@ -805,10 +833,14 @@ public final class FarmFloorAtlas {
         if (px != bestInX || pz != bestInZ) {
             toShaft.add(new AutoFarmLogic.FloorWaypoint(bestInX, bestInZ));
         }
-        toShaft.add(new AutoFarmLogic.FloorWaypoint(bestSx, bestSz));
+        if (bestSx != bestInX || bestSz != bestInZ) {
+            toShaft.add(new AutoFarmLogic.FloorWaypoint(bestSx, bestSz));
+        }
 
         List<AutoFarmLogic.FloorWaypoint> enterFarm = new ArrayList<>();
-        enterFarm.add(new AutoFarmLogic.FloorWaypoint(bestInX, bestInZ));
+        if (bestSx != bestInX || bestSz != bestInZ) {
+            enterFarm.add(new AutoFarmLogic.FloorWaypoint(bestInX, bestInZ));
+        }
         return new FloorTransitionPlan(bestSx, bestSz, toShaft, enterFarm);
     }
 
@@ -820,6 +852,24 @@ public final class FarmFloorAtlas {
         return isWalkableOnFloor(mc, inX, inZ, curFloorY)
                 && isWalkableOnFloor(mc, inX, inZ, tgtFloorY)
                 && isVerticalShaftClear(mc, sx, sz, curFloorY, tgtFloorY);
+    }
+
+    private boolean isValidPerimeterGapWithOffset(
+            Minecraft mc,
+            int sx, int sz, int inX, int inZ,
+            int offset,
+            int curFloorY, int tgtFloorY
+    ) {
+        if (!isValidPerimeterGap(mc, sx, sz, inX, inZ, curFloorY, tgtFloorY)) {
+            return false;
+        }
+        if (offset == 2) {
+            int midX = (sx + inX) / 2;
+            int midZ = (sz + inZ) / 2;
+            return isWalkableOnFloor(mc, midX, midZ, curFloorY)
+                    && isWalkableOnFloor(mc, midX, midZ, tgtFloorY);
+        }
+        return true;
     }
 
     private boolean isStraightLineWalkable(Minecraft mc, int x0, int z0, int x1, int z1, int floorY) {

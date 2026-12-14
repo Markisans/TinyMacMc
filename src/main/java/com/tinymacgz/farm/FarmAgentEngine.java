@@ -86,6 +86,8 @@ public final class FarmAgentEngine {
     private boolean preferHighToLow = true;
     private int completedFloorsCount = 0;
     private int currentFloorAuditsDone = 0;
+    // CHANGED: Tracks end-of-floor sell attempts so unsellable hotbar leftovers never trap the bot in Farm:Jual$
+    private int endOfFloorSellAttempts = 0;
     private int lastBestRegrowPct = 0;
 
     private volatile int clearLagLastSec = -1;
@@ -460,6 +462,7 @@ public final class FarmAgentEngine {
         justFinishedPlantBand = false;
         completedFloorsCount = 0;
         currentFloorAuditsDone = 0;
+        endOfFloorSellAttempts = 0;
         sessionHasPlannedOnce = false;
         lastLoggedPlanKey = "";
         lastLoggedPlanMs = 0L;
@@ -469,7 +472,7 @@ public final class FarmAgentEngine {
 
         bindFloorContext(mc, cfg, false, Integer.MIN_VALUE);
         appendLog(String.format(
-                "=== AUTO FARM v2.1.1 START | mode=%s crop=%s Y=%d P1=(%d,%d) P2=(%d,%d) flyY=%.2f ===",
+                "=== AUTO FARM v2.2.6 START | mode=%s crop=%s Y=%d P1=(%d,%d) P2=(%d,%d) flyY=%.2f ===",
                 cfg.presetAutoFarmCycleMode, activeCrop.displayName, lockedFloorBlockY,
                 cfg.presetAutoFarmP1X, cfg.presetAutoFarmP1Z, cfg.presetAutoFarmP2X, cfg.presetAutoFarmP2Z, lockedFlyY
         ), true);
@@ -517,6 +520,7 @@ public final class FarmAgentEngine {
         boolean enchanted = mc.player.getMainHandItem().isEnchanted() || fullMoneyPickaxeSlot >= 0;
         profiler.resetSession(enchanted);
         currentFloorAuditsDone = 0;
+        endOfFloorSellAttempts = 0;
     }
 
     private void onSkillCompleted(Minecraft mc, ModConfig cfg, long now) {
@@ -535,8 +539,20 @@ public final class FarmAgentEngine {
         } else if (done.goal() == GoalType.PLANT_BAND) {
             acquiringSeedsForPlant = false;
             justFinishedPlantBand = true;
+        } else if (done.goal() == GoalType.HARVEST_ROW) {
+            endOfFloorSellAttempts = 0;
         } else if (done.goal() == GoalType.VACUUM_LOOT || done.goal() == GoalType.CLEARLAG_VACUUM) {
             justFinishedPlantBand = false;
+            endOfFloorSellAttempts = 0;
+        } else if (done.goal() == GoalType.SELL_INVENTORY) {
+            // CHANGED: Cap end-of-floor final sell attempts (u <= 63) so unsellable hotbar leftovers NEVER trap Farm:Jual$!
+            if (done.utility() <= 63.0) {
+                if (!runner.didLastSellReduceItems()) {
+                    endOfFloorSellAttempts = 2;
+                } else {
+                    endOfFloorSellAttempts++;
+                }
+            }
         }
     }
 
@@ -637,15 +653,25 @@ public final class FarmAgentEngine {
                 ? atlas.scanAllRows(mc, minX, maxX, minZ, maxZ, lockedFloorBlockY, sweepAlongX)
                 : List.of();
         int totFarm = 0, totMat = 0, totEmp = 0;
-        boolean halfCluster = false;
+        int strongMatureRows = 0;
+        int freshlyReplantedRows = 0;
         for (RowSnapshot r : rows) {
             totFarm += r.farmSpots();
             totMat += r.matureCount();
             totEmp += r.emptyCount();
-            if (!r.isHarvestLocked() && r.farmSpots() >= 10 && r.matureRatio() >= 0.85) {
-                halfCluster = true;
+            if (r.farmSpots() >= 10) {
+                double mRatio = r.matureRatio();
+                double yRatio = r.youngCount() / (double) r.farmSpots();
+                if (!r.isHarvestLocked() && mRatio >= 0.85) {
+                    strongMatureRows++;
+                }
+                if (mRatio <= 0.15 && yRatio >= 0.75) {
+                    freshlyReplantedRows++;
+                }
             }
         }
+        // CHANGED: True half-harvested detection requiring mature + freshly replanted/empty contrast (honors UI Matang%!)
+        boolean halfCluster = FarmGoalPlanner.isHalfHarvestedFloorDistribution(strongMatureRows, freshlyReplantedRows, totEmp);
         int floorPct = AutoFarmLogic.computeMaturityPercent(totMat, totFarm);
 
         LootSnapshot loot = "FULL_MONEY".equals(cfg.presetAutoFarmCycleMode)
@@ -655,7 +681,9 @@ public final class FarmAgentEngine {
                 ? atlas.scanFloorLoot(mc, minX, maxX, minZ, maxZ, lockedFloorY, activeCrop, null, now)
                 : LootSnapshot.EMPTY;
 
-        boolean forceAtlas = (runner.getMode() == SkillMode.STANDBY_REGROW || (totMat == 0 && totEmp == 0));
+        // CHANGED: Refresh multi-floor atlas immediately once current floor finishes planting or is below Matang%
+        boolean forceAtlas = (runner.getMode() == SkillMode.STANDBY_REGROW
+                || (totEmp == 0 && floorPct < cfg.presetAutoFarmLoopMinMaturePct));
         List<FloorSummary> allFloors = cfg.presetAutoFarmMultiFloor
                 ? atlas.getOrScanFloorAtlas(mc, cfg, minX, maxX, minZ, maxZ, lockedFloorBlockY, now, forceAtlas)
                 : List.of();
@@ -698,7 +726,8 @@ public final class FarmAgentEngine {
                 runner.getMode() != SkillMode.NONE,
                 runner.getActivePlan() != null ? runner.getActivePlan().goal().name() : "",
                 currentFloorAuditsDone,
-                justFinishedPlantBand
+                justFinishedPlantBand,
+                endOfFloorSellAttempts >= 2
         );
     }
 

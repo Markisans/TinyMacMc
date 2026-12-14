@@ -111,6 +111,8 @@ public final class FarmSkillRunner {
     private long sellBackoffUntilMs = 0L;
     private int sellEmptyBefore = 0;
     private int sellFarmItemsBefore = 0;
+    // CHANGED: Tracks whether the last SELL_INVENTORY actually reduced farm items in inventory
+    private boolean lastSellReducedItems = false;
     private int consecutiveSellFails = 0;
     private double sellHoldX = Double.NaN;
     private double sellHoldZ = Double.NaN;
@@ -131,6 +133,10 @@ public final class FarmSkillRunner {
 
     public String getFailureReason() {
         return failureReason;
+    }
+
+    public boolean didLastSellReduceItems() {
+        return lastSellReducedItems;
     }
 
     public Map<Integer, Long> getVacuumIgnored() {
@@ -311,6 +317,7 @@ public final class FarmSkillRunner {
                 this.sellHoldZ = mc.player.getZ();
                 this.sellEmptyBefore = FarmCropTools.countEmptySlots(mc.player.getInventory());
                 this.sellFarmItemsBefore = FarmCropTools.countAllFarmItemsInventory(mc.player.getInventory());
+                this.lastSellReducedItems = false;
                 this.sellSentMs = 0L;
                 this.mode = SkillMode.SELL_INVENTORY;
                 return true;
@@ -1165,9 +1172,9 @@ public final class FarmSkillRunner {
         int preFarmNow = FarmCropTools.countAllFarmItemsInventory(invCheck);
         long minCd = profiler.getAdaptiveSellCooldownMs();
         if (sellSentMs == 0L) {
-            // CHANGED: If a recent inline background sell already cleared the inventory while waiting for cooldown, complete immediately!
-            if (preEmpNow > sellEmptyBefore || preFarmNow < sellFarmItemsBefore
-                    || (lastSellCmdMs > 0L && lastShopChatSaleMs >= lastSellCmdMs && preEmpNow >= 6)) {
+            // CHANGED: Only complete before sending if inventory ACTUALLY decreased since startPlan (eliminates 20Hz Farm:Jual$ no-op loop!)
+            if (preEmpNow > sellEmptyBefore || preFarmNow < sellFarmItemsBefore) {
+                lastSellReducedItems = true;
                 consecutiveSellFails = 0;
                 sellBackoffUntilMs = 0L;
                 profiler.recordSellSuccess();
@@ -1189,8 +1196,10 @@ public final class FarmSkillRunner {
         Inventory inv = mc.player.getInventory();
         int empNow = FarmCropTools.countEmptySlots(inv);
         int farmNow = FarmCropTools.countAllFarmItemsInventory(inv);
+        boolean invReduced = (empNow > sellEmptyBefore || farmNow < sellFarmItemsBefore);
         boolean chatOk = (lastShopChatSaleMs >= sellSentMs);
-        if (empNow > sellEmptyBefore || farmNow < sellFarmItemsBefore || chatOk) {
+        if (invReduced || chatOk) {
+            lastSellReducedItems = invReduced;
             consecutiveSellFails = 0;
             sellBackoffUntilMs = 0L;
             profiler.recordSellSuccess();
@@ -1201,6 +1210,15 @@ public final class FarmSkillRunner {
         if ((now - sellSentMs) > 3000L) {
             consecutiveSellFails++;
             profiler.recordSellCooldownMiss();
+            // CHANGED: If bag has plenty of free space (>= 6 slots, i.e. optional end-of-floor cleanup) and 2 real sells
+            //          changed nothing (e.g. server /sellall skips hotbar items), complete cleanly so floor transit can proceed!
+            if (empNow >= 6 && consecutiveSellFails >= 2) {
+                lastSellReducedItems = false;
+                consecutiveSellFails = 0;
+                sellBackoffUntilMs = 0L;
+                mode = SkillMode.NONE;
+                return SkillStatus.COMPLETED;
+            }
             if (consecutiveSellFails >= 6) {
                 failureReason = "Jual gagal 6x berturut-turut (cek command jual / cooldown server)";
                 mode = SkillMode.NONE;

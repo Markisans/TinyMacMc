@@ -20,7 +20,8 @@ import java.util.Locale;
  * - Tombol "Ambil Alih" / "Lanjut Auto", "Exit Ronde Berikutnya", dan "Exit" (auto-detect).
  */
 public final class BlackjackOverlay {
-    private static final int PANEL_W = 152;
+    // CHANGED: Widen panel from 152 -> 176 so Ronde + WR + Loop:xxx never clips on the right
+    private static final int PANEL_W = 176;
     private static final int PANEL_H = 228;
 
     private static boolean panelVisible = false;
@@ -48,7 +49,7 @@ public final class BlackjackOverlay {
         Screen screen = mc.screen;
         int chestRight = (screen.width + 176) / 2;
         int availRight = screen.width - chestRight - 8;
-        int panelW = (availRight >= 118) ? Math.min(PANEL_W, availRight) : PANEL_W;
+        int panelW = (availRight >= 118) ? Math.min(PANEL_W, availRight) : Math.min(PANEL_W, Math.max(118, screen.width - 8));
         int px = Math.min(screen.width - panelW - 4, chestRight + 6);
         int py = Math.max(6, (screen.height - PANEL_H) / 2);
         panelVisible = true;
@@ -143,7 +144,8 @@ public final class BlackjackOverlay {
         int rounds = mgr.getRoundsPlayed();
         int decided = mgr.getWins() + mgr.getLosses() + mgr.getSurrenders();
         double wr = decided > 0 ? (mgr.getWins() * 100.0 / decided) : 0.0;
-        String loopBadge = cfg.bjAutoLoop ? (" | Loop#" + mgr.getLoopSessionNumber()) : "";
+        // CHANGED: Format loop counter cleanly as Loop:xxx
+        String loopBadge = cfg.bjAutoLoop ? (" | Loop:" + mgr.getLoopSessionNumber()) : "";
         graphics.text(mc.font, Component.literal(trimText(mc, String.format(Locale.US, "Ronde: %d | WR: %.0f%%%s", rounds, wr, loopBadge), panelW - 14)), lx, y, 0xFF99EEFF);
         y += 11;
 

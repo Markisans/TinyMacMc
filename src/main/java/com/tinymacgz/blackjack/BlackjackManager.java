@@ -369,7 +369,7 @@ public class BlackjackManager {
                 + " mode=" + cfg.bjBetMode + " base=$" + cfg.bjBaseBet + " max=$" + cfg.bjMaxBet
                 + " dealer=" + cfg.bjDealerRule + " peek=" + cfg.bjDealerPeekRule + " ===", true);
         String startBanner = cfg.bjAutoLoop
-                ? ("✦ BJ Loop #" + loopSessionNumber + " dimulai (/blackjack " + this.pendingBetToSend + ")...")
+                ? ("✦ BJ Loop:" + loopSessionNumber + " dimulai (/blackjack " + this.pendingBetToSend + ")...")
                 : ("✦ BJ Mode dimulai (/blackjack " + this.pendingBetToSend + ") — menunggu GUI...");
         showToast(startBanner, 0xFF55FF88, 5000L);
     }
@@ -438,7 +438,7 @@ public class BlackjackManager {
         this.pendingReconnectLoopResume = false;
         this.reconnectWorldReadyMs = 0L;
         this.pausedByAfkGuard = true;
-        this.statusText = "Dijeda AFK Guard (Loop #" + loopSessionNumber + ")";
+        this.statusText = "Dijeda AFK Guard (Loop:" + loopSessionNumber + ")";
         appendLog("=== BJ LOOP PAUSED BY AFK GUARD (Sesi #" + loopSessionNumber
                 + " | Total Loop=" + formatSignedMoney(loopCumulativeProfit) + ") ===", false);
     }
@@ -1091,7 +1091,7 @@ public class BlackjackManager {
                     this.lastSolvedFingerprint = "";
                     this.state = BotState.WAITING_LOOP_NEXT_SESSION;
                     this.lastLoopSummary = "Sesi #" + finishedNum + " (" + formatSignedMoney(sessionProfit) + ")";
-                    this.statusText = "Loop #" + loopSessionNumber + " dalam " + delaySec + "s";
+                    this.statusText = "Loop:" + loopSessionNumber + " dalam " + delaySec + "s";
                     appendLog("=== BJ LOOP SESI #" + finishedNum + " WIN (" + formatSignedMoney(sessionProfit)
                             + ") | Total Loop=" + formatSignedMoney(loopCumulativeProfit)
                             + " -> Sesi #" + loopSessionNumber + " dalam " + delaySec + "s ===", false);
@@ -1810,7 +1810,7 @@ public class BlackjackManager {
         }
         if (state == BotState.WAITING_GUI_OPEN) {
             long sec = Math.max(0L, (System.currentTimeMillis() - guiWaitStartMs) / 1000L);
-            String loopTag = ModConfig.get().bjAutoLoop ? (" [Loop #" + loopSessionNumber + "]") : "";
+            String loopTag = ModConfig.get().bjAutoLoop ? (" [Loop:" + loopSessionNumber + "]") : "";
             return "⏳ BJ MODE" + loopTag + ": Menunggu Meja Blackjack (" + sec + "s)...";
         }
         if (state == BotState.WAITING_RELAUNCH) {

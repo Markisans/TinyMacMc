@@ -133,7 +133,9 @@ public final class FarmWorldSnapshot {
             String activeGoalName,
             int currentFloorAuditsDone,
             // CHANGED: True right after finishing a PLANT_BAND so FULL_MONEY banks loot via fast Corridor Sprint-Fly!
-            boolean justFinishedPlantBand
+            boolean justFinishedPlantBand,
+            // CHANGED: True after end-of-floor sell already ran/exhausted unsellable leftovers (e.g. hotbar-only crops) so bot transitions floors instead of looping Farm:Jual$!
+            boolean finalSellExhausted
     ) {
         public double playerSweep() {
             return sweepAlongX ? playerX : playerZ;
