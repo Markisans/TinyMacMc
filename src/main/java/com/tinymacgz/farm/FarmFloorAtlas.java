@@ -224,6 +224,11 @@ public final class FarmFloorAtlas {
         return CropKind.CARROT;
     }
 
+    // CHANGED: 3-state obstacle grid (0=UNKNOWN/unloaded, 1=FARMLAND, 2=TRUE_OBSTACLE) — NEVER locks unloaded/EmptyLevelChunk air as obstacle!
+    private static final byte CELL_UNKNOWN = 0;
+    private static final byte CELL_FARMLAND = 1;
+    private static final byte CELL_OBSTACLE = 2;
+
     public void ensureObstacleMap(Minecraft mc, int minX, int maxX, int minZ, int maxZ, int floorBlockY) {
         if (obstacleGrid != null && obstacleMappedFloorY == floorBlockY
                 && gridOriginX == minX && gridOriginZ == minZ
@@ -239,19 +244,41 @@ public final class FarmFloorAtlas {
 
         for (int x = minX; x <= maxX; x++) {
             for (int z = minZ; z <= maxZ; z++) {
-                mutA.set(x, floorBlockY, z);
-                if (!mc.level.hasChunkAt(mutA)) continue;
-                BlockState fst = mc.level.getBlockState(mutA);
-                mutB.set(x, floorBlockY + 1, z);
-                BlockState ast = mc.level.getBlockState(mutB);
-                boolean obs = !FarmCropTools.isFarmlandBase(fst)
-                        || FarmCropTools.isWaterCoverState(fst)
-                        || FarmCropTools.isWaterCoverState(ast)
-                        || (!ast.isAir() && !FarmCropTools.isCropState(ast) && ast.blocksMotion());
-                if (obs) {
-                    obstacleGrid[(x - minX) + (z - minZ) * gridWidthX] = 1;
-                }
+                obstacleGrid[(x - minX) + (z - minZ) * gridWidthX] = classifyCellLive(mc, x, z, floorBlockY);
             }
+        }
+    }
+
+    private byte classifyCellLive(Minecraft mc, int x, int z, int floorBlockY) {
+        mutA.set(x, floorBlockY, z);
+        if (!mc.level.hasChunkAt(mutA)) {
+            return CELL_UNKNOWN;
+        }
+        BlockState fst = mc.level.getBlockState(mutA);
+        mutB.set(x, floorBlockY + 1, z);
+        BlockState ast = mc.level.getBlockState(mutB);
+        // EmptyLevelChunk / unloaded chunk returns AIR for both floor and crop -> keep UNKNOWN, NEVER mark as obstacle!
+        if (fst.isAir() && ast.isAir()) {
+            return CELL_UNKNOWN;
+        }
+        if (FarmCropTools.isCropState(ast)) {
+            return CELL_FARMLAND;
+        }
+        if (FarmCropTools.isWaterCoverState(fst) || FarmCropTools.isWaterCoverState(ast)) {
+            return CELL_OBSTACLE;
+        }
+        if (FarmCropTools.isFarmlandBase(fst)) {
+            return (!ast.isAir() && ast.blocksMotion()) ? CELL_OBSTACLE : CELL_FARMLAND;
+        }
+        return CELL_OBSTACLE;
+    }
+
+    public void markCellFarmland(int bx, int bz) {
+        if (obstacleGrid == null) return;
+        int lx = bx - gridOriginX;
+        int lz = bz - gridOriginZ;
+        if (lx >= 0 && lx < gridWidthX && lz >= 0 && lz < gridLengthZ) {
+            obstacleGrid[lx + lz * gridWidthX] = CELL_FARMLAND;
         }
     }
 
@@ -260,7 +287,7 @@ public final class FarmFloorAtlas {
         int lx = bx - gridOriginX;
         int lz = bz - gridOriginZ;
         if (lx < 0 || lx >= gridWidthX || lz < 0 || lz >= gridLengthZ) return false;
-        return obstacleGrid[lx + lz * gridWidthX] != 0;
+        return obstacleGrid[lx + lz * gridWidthX] == CELL_OBSTACLE;
     }
 
     public boolean isEmptyFarmlandColumn(Minecraft mc, int bx, int bz, int floorBlockY) {
@@ -298,11 +325,20 @@ public final class FarmFloorAtlas {
                     unloaded++;
                     continue;
                 }
+                BlockState fst = mc.level.getBlockState(mutA);
                 mutB.set(bx, cropY, bz);
                 BlockState cst = mc.level.getBlockState(mutB);
+                // CHANGED: Treat EmptyLevelChunk (air floor + air crop) as unloaded so full-row sweep runs all the way to the wall!
+                if (fst.isAir() && cst.isAir()) {
+                    unloaded++;
+                    continue;
+                }
                 boolean liveCrop = FarmCropTools.isCropState(cst);
+                if (liveCrop || FarmCropTools.isFarmlandBase(fst)) {
+                    markCellFarmland(bx, bz);
+                }
                 if (!liveCrop && isObstacleTile(bx, bz)) continue;
-                if (!liveCrop && !FarmCropTools.isFarmlandBase(mc.level.getBlockState(mutA))) continue;
+                if (!liveCrop && !FarmCropTools.isFarmlandBase(fst)) continue;
 
                 farm++;
                 double swC = s + 0.5;

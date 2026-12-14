@@ -96,6 +96,10 @@ public final class FarmAgentEngine {
     private long lastEmergencyRepairMs = 0L;
     private long lastClearLagInterruptCheckMs = 0L;
 
+    private boolean sessionHasPlannedOnce = false;
+    private String lastLoggedPlanKey = "";
+    private long lastLoggedPlanMs = 0L;
+
     private String hudToastText = "";
     private int hudToastAccent = 0xFF66EEFF;
     private long hudToastUntilMs = 0L;
@@ -360,7 +364,8 @@ public final class FarmAgentEngine {
             lastStatsTickMs = now;
         }
 
-        boolean nearFarm = isPlayerWithinFarmMargin(mc, cfg, runner.isInApproachOrMoveMode() ? 26.0 : (runner.isInFloorTransit() ? 16.0 : 6.0));
+        // CHANGED: Align outside-farm margin with APPROACH_FARM_ENTRY (24 blk) & wait until first plan ran (prevents false teleport loop!)
+        boolean nearFarm = isPlayerWithinFarmMargin(mc, cfg, 24.0);
         if (watchdog.checkUnexpectedTeleport(mc, cfg, now, nearFarm)) {
             runner.resetAll(mc, motion);
             running = false;
@@ -369,7 +374,7 @@ public final class FarmAgentEngine {
             notifyFarm(mc, "§b✦ Watchdog AI: Teleport terdeteksi — auto /back dalam 8s...", 0xFF66EEFF, 4500L);
             return;
         }
-        if (!nearFarm && !runner.isInApproachOrMoveMode() && !runner.isInFloorTransit()) {
+        if (sessionHasPlannedOnce && !nearFarm && !runner.isInApproachOrMoveMode() && !runner.isInFloorTransit()) {
             onContextualTeleportDetected(mc, now);
             return;
         }
@@ -440,6 +445,9 @@ public final class FarmAgentEngine {
         acquiringSeedsForPlant = false;
         completedFloorsCount = 0;
         currentFloorAuditsDone = 0;
+        sessionHasPlannedOnce = false;
+        lastLoggedPlanKey = "";
+        lastLoggedPlanMs = 0L;
         atlas.resetAll();
         motion.resetTransientState(mc);
         runner.resetAll(mc, motion);
@@ -556,9 +564,18 @@ public final class FarmAgentEngine {
             atlas.resetForFloor(lockedFloorBlockY);
         }
 
-        appendLog(String.format("[AGENT_PLAN] %s (u=%.0f) | %s | Y=%d crop=%s empSlots=%d seeds=%d empty=%d loot=%d CL=%ds",
-                plan.goal(), plan.utility(), plan.reason(), lockedFloorBlockY, activeCrop.displayName,
-                snap.emptySlots(), snap.activeSeedCount(), snap.floorEmptyCount(), snap.loot().totalItems(), clearLagSec), false);
+        sessionHasPlannedOnce = true;
+        String bandTag = (plan.goal() == GoalType.HARVEST_ROW || plan.goal() == GoalType.PLANT_BAND)
+                ? String.format(" rows[%d..%d] seg=[%.0f..%.0f]", plan.rowLowBlk(), plan.rowHighBlk(), plan.segLow(), plan.segHigh())
+                : "";
+        String planKey = plan.goal().name() + "|" + bandTag + "|" + (plan.goal() == GoalType.CLEARLAG_VACUUM ? "CL_HOLD" : plan.reason());
+        if (!planKey.equals(lastLoggedPlanKey) || (now - lastLoggedPlanMs) >= 5000L) {
+            lastLoggedPlanKey = planKey;
+            lastLoggedPlanMs = now;
+            appendLog(String.format("[AGENT_PLAN] %s (u=%.0f)%s | %s | Y=%d crop=%s empSlots=%d seeds=%d empty=%d loot=%d CL=%ds",
+                    plan.goal(), plan.utility(), bandTag, plan.reason(), lockedFloorBlockY, activeCrop.displayName,
+                    snap.emptySlots(), snap.activeSeedCount(), snap.floorEmptyCount(), snap.loot().totalItems(), clearLagSec), false);
+        }
 
         if (!runner.startPlan(mc, cfg, plan, atlas, motion, activeCrop,
                 lockedFloorBlockY, lockedFloorY, lockedFlyY, lockedMaxFlyY,

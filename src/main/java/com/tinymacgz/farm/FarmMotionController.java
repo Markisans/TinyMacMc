@@ -404,8 +404,9 @@ public final class FarmMotionController {
         if (mc.hitResult instanceof BlockHitResult bhr && bhr.getType() == HitResult.Type.BLOCK) {
             BlockPos hp = bhr.getBlockPos();
             BlockState st = mc.level.getBlockState(hp);
-            if (FarmCropTools.isMatureCropState(st) && !FarmCropTools.isWaterCoverState(st)
-                    && !atlas.isObstacleTile(hp.getX(), hp.getZ())) {
+            // CHANGED: Live mature crop block in world is ALWAYS harvestable (self-heals obstacle cache!)
+            if (FarmCropTools.isMatureCropState(st) && !FarmCropTools.isWaterCoverState(st)) {
+                atlas.markCellFarmland(hp.getX(), hp.getZ());
                 cropPos = hp;
                 face = bhr.getDirection();
             } else if (FarmCropTools.isFarmlandBase(st)) {
@@ -476,10 +477,11 @@ public final class FarmMotionController {
             int s = pSw + d * sweepDir;
             int bx = sweepAlongX ? s : rowBlk;
             int bz = sweepAlongX ? rowBlk : s;
-            if (atlas.isObstacleTile(bx, bz)) continue;
             mutPos.set(bx, cropY, bz);
             if (!mc.level.hasChunkAt(mutPos)) continue;
-            if (!FarmCropTools.isMatureCropState(mc.level.getBlockState(mutPos))) continue;
+            BlockState ast = mc.level.getBlockState(mutPos);
+            if (!FarmCropTools.isMatureCropState(ast) || FarmCropTools.isWaterCoverState(ast)) continue;
+            atlas.markCellFarmland(bx, bz);
             double dx = (bx + 0.5) - px;
             double dy = (cropY + 0.25) - py;
             double dz = (bz + 0.5) - pz;

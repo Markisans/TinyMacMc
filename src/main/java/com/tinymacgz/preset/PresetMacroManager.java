@@ -326,7 +326,8 @@ public class PresetMacroManager {
         ModConfig cfg = ModConfig.get();
         cfg.presetAutoFarmEnabled = false;
         ModConfig.save();
-        AutoFarmManager.getInstance().onDisconnected(mc);
+        // CHANGED: User-triggered disableAll must call stop() so Watchdog stays OFF (never auto-restarts!)
+        AutoFarmManager.getInstance().stop(mc, "", false);
     }
 
     public boolean handleKeybindPress(Minecraft mc, KeyEvent keyEvent) {
@@ -392,7 +393,8 @@ public class PresetMacroManager {
         if (matchesBind(key, mods, cfg.presetAutoFarmKey, cfg.presetAutoFarmMods)) {
             cfg.presetAutoFarmEnabled = !cfg.presetAutoFarmEnabled;
             if (!cfg.presetAutoFarmEnabled) {
-                AutoFarmManager.getInstance().onDisconnected(mc);
+                // CHANGED: Manual keybind OFF must call stop() so Watchdog treats it as USER STOP (never auto-restarts!)
+                AutoFarmManager.getInstance().stop(mc, "", false);
             }
             notifyToggle(mc, "Auto Farm", cfg.presetAutoFarmEnabled);
             matched = true;

@@ -418,8 +418,8 @@ public final class FarmGoalPlanner {
         }
 
         if (!harvestBands.isEmpty()) {
-            // Proactively sell ONLY when bag is genuinely >= 67% full (<= 10 empty slots) AND safeToSellSeeds
-            int preSellCap = Math.max(s.safeEmptySlots() + 1, Math.min(10, s.usableSlots() / 3));
+            // CHANGED: Only pre-sell before a new harvest row when bag is <= 6 empty slots (eliminates back-to-back double-sells!)
+            int preSellCap = Math.max(4, Math.min(6, s.safeEmptySlots()));
             if (s.emptySlots() <= preSellCap && s.activeCropCount() > 0 && (s.separateSeed() || safeToSellSeeds)) {
                 return AgentPlan.sell(84.0, "Pre-sell bersih sebelum baris panen baru",
                         formatSellCommand(s.baseSellCommand(), s.cropSellToken()), false);
@@ -715,11 +715,15 @@ public final class FarmGoalPlanner {
     ) {
         int est = 0;
         boolean anyUnloaded = false;
+        boolean fullFreshHarvest = forHarvest;
         double minSw = Double.POSITIVE_INFINITY;
         double maxSw = Double.NEGATIVE_INFINITY;
         for (int k = lo; k <= hi; k++) {
             RowSnapshot r = rows.get(k);
             if (r.unloadedSpots() > 0) anyUnloaded = true;
+            if (forHarvest && (r.emptyCount() > 0 || r.cycleState() != FarmWorldSnapshot.RowCycleState.UNTOUCHED)) {
+                fullFreshHarvest = false;
+            }
             if (forHarvest) {
                 est += r.matureCount();
                 if (!Double.isNaN(r.minMatureSweep())) {
@@ -736,10 +740,10 @@ public final class FarmGoalPlanner {
         }
         if (est <= 0 && !anyUnloaded) return null;
 
-        double segLow = (anyUnloaded || Double.isInfinite(minSw))
+        double segLow = (anyUnloaded || fullFreshHarvest || Double.isInfinite(minSw))
                 ? (sweepMin + 0.50)
                 : Math.max(sweepMin + 0.50, minSw - 1.5);
-        double segHigh = (anyUnloaded || Double.isInfinite(maxSw))
+        double segHigh = (anyUnloaded || fullFreshHarvest || Double.isInfinite(maxSw))
                 ? (sweepMax - 0.50)
                 : Math.min(sweepMax - 0.50, maxSw + 1.5);
         return new BandCandidate(
