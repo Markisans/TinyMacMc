@@ -536,6 +536,8 @@ public class AutoFarmManager {
     private int seedRescueOriginFloorY = Integer.MIN_VALUE;
     private int seedRescueTargetSeeds = 0;
     private boolean seedRescueHarvestedDonor = false;
+    // CHANGED: Tracks active seed-restock cycle after running out of seeds during PLANT -> FORBIDS selling harvested/vacuumed seeds!
+    private boolean restockingSeedsForPlant = false;
 
     // CHANGED: AFK Guard CLEAN_AND_SECURE flag (harvesting strictly forbidden!) + click counter for anomaly guard
     private boolean afkGuardCleanMode = false;
@@ -1697,6 +1699,7 @@ public class AutoFarmManager {
         this.activeEndSweep = Double.NaN;
         this.exhaustedHarvestRows.clear();
         this.completedHarvestRowsThisFloor.clear();
+        this.restockingSeedsForPlant = false;
         this.exhaustedPlantRows.clear();
         this.completedHarvestTasks = 0;
         this.completedPlantTasks = 0;
@@ -2243,6 +2246,13 @@ public class AutoFarmManager {
         if (forcedNextTask != null) {
             chosen = forcedNextTask;
             forcedNextTask = null;
+        } else if (this.restockingSeedsForPlant && !harvestOnly && !allPTasks.isEmpty() && seedsInAllSlots > 0) {
+            // CHANGED: Seed restock succeeded -> IMMEDIATELY prioritize PLANT before selling anything!
+            chosen = pickEdgeFirstTask(allPTasks, preferHighToLow, curSweep, curShift);
+            this.restockingSeedsForPlant = false;
+            appendFarmLog("[AUTO_RESTOCK_DONE] Bibit terisi (" + seedsInAllSlots
+                    + ") -> langsung prioritas TANAM rows[" + chosen.rowLowBlk() + ".." + chosen.rowHighBlk() + "]!", false);
+            notifyFarm(mc, "§a✦ Bibit terisi (" + seedsInAllSlots + ") — langsung lanjut tanam dulu!", 0xFF55FF88, 3500L);
         } else if (plantOnly) {
             if (allPTasks.isEmpty()) {
                 // CHANGED: If Auto Multi-Floor is ON and starting floor is already planted, jump to next workable floor!
@@ -2294,7 +2304,7 @@ public class AutoFarmManager {
                     } else if (!hTasks.isEmpty()) {
                         // Tidak ada yang perlu ditanam -> manfaatkan waktu tunggu untuk jual proaktif jika tas sudah cukup terisi
                         if (emptySlots <= Math.max(effSafeSlots + 2, usableSlots / 2)) {
-                            String clSell = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, false);
+                            String clSell = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, false, false, !allPTasks.isEmpty());
                             if (clSell != null) {
                                 appendFarmLog("[CLEARLAG_PROACTIVE_SELL] Sisa " + clSec + "s & lantai bersih -> /" + clSell, false);
                                 this.clearLagPanicMode = true;
@@ -2319,7 +2329,7 @@ public class AutoFarmManager {
                     } else if (!hTasks.isEmpty() && AutoFarmLogic.shouldHoldNewHarvestBeforeClearLag(clSec, CLEARLAG_EMERGENCY_SEC, 5)) {
                         // CHANGED: Do not start a new harvest strip at 23..27s right before 22s panic; proactively sell or wait cleanly
                         if (emptySlots <= Math.max(effSafeSlots + 2, usableSlots / 2)) {
-                            String clSell = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, false);
+                            String clSell = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, false, false, !allPTasks.isEmpty());
                             if (clSell != null) {
                                 appendFarmLog("[CLEARLAG_PRE_HOLD_SELL] Sisa " + clSec + "s -> jual proaktif /" + clSell, false);
                                 this.clearLagPanicMode = true;
@@ -2433,10 +2443,11 @@ public class AutoFarmManager {
             }
         }
 
-        // Pre-Sell Antar-Strip yang bersih: bila akan memulai panen, tas sudah >50% terisi (atau <= safeSlots),
-        // dan sisa panen di layer masih cukup menjamin seluruh bibit tanam -> jual dulu SEBELUM terbang!
+        // CHANGED: NEVER pre-sell active seed-crops when launching PLANT or while restocking seeds!
         boolean queuedPreSell = false;
-        if (chosen.phase() == Phase.HARVEST || fullMoney) {
+        boolean hasPlantableNow = !allPTasks.isEmpty();
+        boolean nextIsPlant = (chosen.phase() == Phase.PLANT);
+        if (!this.restockingSeedsForPlant && (!nextIsPlant || activeCrop.separateSeed)) {
             int dynamicExtra = 0;
             if (fullMoney) {
                 LootScan preLoot = scanFarmLootItems(mc, true, 0, 0);
@@ -2446,7 +2457,7 @@ public class AutoFarmManager {
                     ? Math.max(effSafeSlots, effSafeSlots + dynamicExtra / 2)
                     : Math.max(effSafeSlots + 4 + dynamicExtra / 2, usableSlots / 2);
             if (emptySlots <= preSellThreshold) {
-                String preSellCmd = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, harvestOnly);
+                String preSellCmd = pickSafePreSellCommand(mc, cfg, totalMatureReady, totalEmpty, harvestOnly, nextIsPlant, hasPlantableNow);
                 if (preSellCmd != null) {
                     launchWorkTask(mc, cfg, chosen, now, isInitialStart, false);
                     if (this.state == FarmState.IDLE) {
@@ -2486,15 +2497,30 @@ public class AutoFarmManager {
     /**
      * Mengecek apakah aman melakukan Pre-Sell bersih di antara 2 strip tanpa mengorbankan cadangan bibit layer.
      */
-    private String pickSafePreSellCommand(Minecraft mc, ModConfig cfg, int totalMatureReady, int totalEmpty, boolean harvestOnly) {
+    private String pickSafePreSellCommand(
+            Minecraft mc,
+            ModConfig cfg,
+            int totalMatureReady,
+            int totalEmpty,
+            boolean harvestOnly,
+            boolean isPlantTarget,
+            boolean hasPlantableRows
+    ) {
         if (harvestOnly) {
             return pickBestSellCommandForInventory(mc, cfg, true);
         }
         Inventory inv = mc.player.getInventory();
         int offhandBackup = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
-        // CHANGED: Exact seed budget via AutoFarmLogic — NEVER relies on uncollected floor loot that ClearLag could erase!
         boolean safeSeedBudget = AutoFarmLogic.isSafeToSellActiveSeed(
                 totalMatureReady, totalEmpty, offhandBackup, getConservativeYieldPerBlock(mc));
+        // CHANGED: Strictly forbid selling active seed-crops when restocking, planting, or plantable empty rows exist!
+        boolean forbidActiveSeed = AutoFarmLogic.shouldForbidActiveSeedSell(
+                this.restockingSeedsForPlant,
+                isPlantTarget || this.phase == Phase.PLANT,
+                activeCrop.separateSeed,
+                totalEmpty,
+                hasPlantableRows
+        );
 
         if (activeCrop.separateSeed) {
             if (!isSellCommandItemSafe(cfg.presetAutoFarmSellCommand)) {
@@ -2507,16 +2533,19 @@ public class AutoFarmManager {
             if (other != null) {
                 return other;
             }
-            if (safeSeedBudget && countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
+            if (!forbidActiveSeed && safeSeedBudget && countItemInventoryAndHotbar(inv, activeCrop.seedItem) > 0) {
                 return buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
             }
             return null;
         }
 
-        // CHANGED: In multi-floor towers with mixed crop floors, sell leftover crops from previous floors safely
+        // Sell other non-seed leftover crops first (safe)
         String otherCropCmd = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
         if (otherCropCmd != null) {
             return otherCropCmd;
+        }
+        if (forbidActiveSeed) {
+            return null;
         }
         int cropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
         int usableSlots = Math.max(6, countUsableCropSlots(inv, activeCrop));
@@ -2534,6 +2563,10 @@ public class AutoFarmManager {
     private void launchWorkTask(Minecraft mc, ModConfig cfg, WorkTask task, long now, boolean isInitialCorner, boolean slowRevisit) {
         this.activeTask = task;
         this.phase = task.phase();
+        // CHANGED: Clear restock lock once PLANT actually launches
+        if (task.phase() == Phase.PLANT) {
+            this.restockingSeedsForPlant = false;
+        }
         if (isFullMoneyMode(cfg)) {
             if (!ensureFullMoneyToolForPhase(mc, task.phase())) {
                 return;
@@ -3931,6 +3964,16 @@ public class AutoFarmManager {
         this.activeEndSweep = Double.NaN;
         resetStripTelemetry();
 
+        // CHANGED: Right after finishing a seed-restock HARVEST in Full Money, vacuum dropped seeds FIRST (protected from selling) so PLANT has full seeds!
+        if (isFullMoneyMode(cfg) && this.restockingSeedsForPlant && finishedTask != null && finishedTask.phase() == Phase.HARVEST) {
+            LootScan restockLoot = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
+            if (restockLoot.seedItems() > 0) {
+                appendFarmLog("[AUTO_RESTOCK_VACUUM] Sedot " + restockLoot.seedItems() + " bibit hasil panen restock (jual dikunci -> tanam dulu)!", false);
+                enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
+                return;
+            }
+        }
+
         if (isFullMoneyMode(cfg) && finishedTask != null && finishedTask.phase() == Phase.PLANT) {
             // Pindai SELURUH area lahan P1–P2 (ringan <0.05ms) agar item 4–5 blok di kanan/kiri TIDAK pernah terlewat!
             LootScan fieldLeftover = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
@@ -4247,11 +4290,13 @@ public class AutoFarmManager {
             return;
         }
 
-        // Di mode Full Money, cek dulu apakah masih ada bibit/crop jatuh di lantai untuk disedot!
+        // CHANGED: Lock active-seed selling throughout the entire restock harvest + vacuum until PLANT resumes!
         if (isFullMoneyMode(cfg)) {
             LootScan floorSeeds = scanFarmLootItems(mc, true, 0, 0);
             if (floorSeeds.seedItems() > 0) {
+                this.restockingSeedsForPlant = true;
                 this.activeTask = null;
+                appendFarmLog("[AUTO_RESTOCK_FLOOR] Bibit habis saat tanam -> sedot " + floorSeeds.seedItems() + " bibit lantai (jual dikunci -> tanam dulu)!", false);
                 enterVacuumLoot(mc, cfg, true, Integer.MIN_VALUE, Integer.MAX_VALUE, now, false);
                 return;
             }
@@ -4264,9 +4309,10 @@ public class AutoFarmManager {
             double curSweep = sweepAlongX ? mc.player.getX() : mc.player.getZ();
             double curShift = sweepAlongX ? mc.player.getZ() : mc.player.getX();
             WorkTask restockTask = pickNearestTask(hTasks, curSweep, curShift);
+            this.restockingSeedsForPlant = true;
             this.activeTask = null;
             appendFarmLog("[AUTO_RESTOCK] Bibit habis saat tanam -> panen rows["
-                    + restockTask.rowLowBlk() + ".." + restockTask.rowHighBlk() + "] untuk isi bibit", false);
+                    + restockTask.rowLowBlk() + ".." + restockTask.rowHighBlk() + "] untuk isi bibit (jual bibit dikunci)", false);
             notifyFarm(mc, "§e✦ Bibit habis — panen baris matang terdekat dulu untuk isi bibit!", 0xFFFFCC44, 4200L);
             launchWorkTask(mc, cfg, restockTask, now, false, false);
             return;
@@ -4417,7 +4463,9 @@ public class AutoFarmManager {
             }
 
             int seedCount = countItemInventoryAndHotbar(inv, activeCrop.seedItem);
-            if (seedCount > 0 && safeToSellSeeds) {
+            boolean forbidSepSeed = AutoFarmLogic.shouldForbidActiveSeedSell(
+                    this.restockingSeedsForPlant, phase == Phase.PLANT, true, curEmpty, curEmpty > 0);
+            if (!forbidSepSeed && seedCount > 0 && safeToSellSeeds) {
                 String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.seedSellName);
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
@@ -4436,56 +4484,62 @@ public class AutoFarmManager {
             // Carrot / Potato / Nether Wart (crop == seed)
             int cropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
             List<WorkTask> fullPTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), true, preferHighToLow, false);
+            List<WorkTask> anyPTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), false, preferHighToLow, false);
+            boolean forbidSeedSell = AutoFarmLogic.shouldForbidActiveSeedSell(
+                    this.restockingSeedsForPlant, phase == Phase.PLANT, false, curEmpty, !anyPTasks.isEmpty());
 
-            // 1. Jika 1 pita penuh sudah siap & bibit cukup -> Rolling Plant (HANYA saat sedang HARVEST, jangan interupsi saat sudah PLANT!)
+            // 0. CHANGED: During PLANT phase with active seeds in bag, NEVER sell active seeds while curEmpty > 0!
+            if (phase == Phase.PLANT && cropCount > 0) {
+                String otherSafe = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+                if (otherSafe != null) {
+                    return triggerSmartSell(mc, otherSafe, emptySlots, now);
+                }
+                if (!forbidSeedSell && curEmpty == 0) {
+                    String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
+                    return triggerSmartSell(mc, cmd, emptySlots, now);
+                }
+                return false;
+            }
+
+            // 1. CHANGED: If restocking seeds OR empty rows are ready & bag is getting full -> PRIORITIZE PLANT FIRST!
             if (phase != Phase.PLANT && !fullPTasks.isEmpty()) {
                 WorkTask outerBand = pickOutermostPlantTask(fullPTasks, preferHighToLow);
-                if (cropCount >= outerBand.estimatedBlocks() && (curEmpty >= (int) (maxCap * 0.45) || emptySlots <= 2)) {
-                    appendFarmLog("[ROLL_PLANT_MID] Interupsi panen utk tanam 5x5 rows["
+                if (cropCount >= Math.min(64, outerBand.estimatedBlocks())
+                        && (this.restockingSeedsForPlant || curEmpty >= (int) (maxCap * 0.45) || emptySlots <= 2)) {
+                    appendFarmLog("[ROLL_PLANT_MID] Prioritas tanam 5x5 rows["
                             + outerBand.rowLowBlk() + ".." + outerBand.rowHighBlk() + "] inv=" + cropCount, false);
                     releaseKeys(mc, true, false);
                     this.activeTask = null;
-                    notifyFarm(mc, "§b✦ Pita 5×5 siap & tas penuh — tanam dulu lalu lanjut panen!", 0xFF66EEFF, 3800L);
+                    notifyFarm(mc, "§b✦ Prioritas tanam dulu sebelum jual — habiskan farmland kosong!", 0xFF66EEFF, 3800L);
                     launchWorkTask(mc, cfg, outerBand, now, false, false);
                     return true;
                 }
             }
+            if (phase != Phase.PLANT && forbidSeedSell && emptySlots <= 2 && cropCount >= 16) {
+                if (tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, false)) {
+                    return true;
+                }
+            }
 
-            // 2. Aman jual semua (sisa panen di layer masih cukup menjamin seluruh kebutuhan bibit)
-            if (cropCount > 0 && safeToSellSeeds && curEmpty < (int) (maxCap * 0.70)) {
+            // 2. Sell excess crops ONLY when active seed sell is NOT forbidden (curEmpty == 0 or no plantable rows)!
+            if (!forbidSeedSell && cropCount > 0 && safeToSellSeeds && curEmpty < (int) (maxCap * 0.70)) {
                 String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
                 return triggerSmartSell(mc, cmd, emptySlots, now);
             }
 
-            // 3. Tas kritis (<= 1 slot kosong) di fase kunci bibit
+            // 3. Tas kritis (<= 1 slot kosong)
             if (emptySlots <= 1) {
-                // CHANGED: During PLANT phase with active crop/seeds in bag, NEVER stop! Planting consumes seeds & frees slots!
-                if (phase == Phase.PLANT && cropCount > 0) {
-                    String otherSafe = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
-                    if (otherSafe != null) {
-                        return triggerSmartSell(mc, otherSafe, emptySlots, now);
-                    }
-                    if (safeToSellSeeds || curEmpty == 0) {
-                        String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
-                        return triggerSmartSell(mc, cmd, emptySlots, now);
-                    }
-                    return false;
-                }
-
-                // Coba Rolling Plant pita penuh dulu saat HARVEST
                 if (phase != Phase.PLANT && !fullPTasks.isEmpty() && cropCount >= 16) {
                     if (tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, true)) {
                         return true;
                     }
                 }
-                // Jika sisa strip ini <= 18 blok & bibit di tas sudah cukup untuk seluruh sisa layer -> selesaikan strip ini dulu!
                 double curSw = sweepAlongX ? mc.player.getX() : mc.player.getZ();
                 double endSw = !Double.isNaN(activeEndSweep) ? activeEndSweep : getStripEdgeCoord(currentSweepDir, false);
                 double remSw = (endSw - curSw) * currentSweepDir;
                 if (emptySlots >= 1 && remSw <= 18.0 && (cropCount + offhandBackup) >= (curEmpty + remMature)) {
                     return false;
                 }
-                // Tanam pita kosong parsial (termasuk baris campuran) untuk mengosongkan slot tanpa menjual bibit wajib!
                 if (phase != Phase.PLANT && cropCount >= 8 && tryInterruptForRollingPlant(mc, cfg, profiles, preferHighToLow, now, false)) {
                     return true;
                 }
@@ -4493,11 +4547,10 @@ public class AutoFarmManager {
                 if (otherSafe != null) {
                     return triggerSmartSell(mc, otherSafe, emptySlots, now);
                 }
-                if (cropCount > 0 && (safeToSellSeeds || curEmpty == 0)) {
+                if (!forbidSeedSell && cropCount > 0 && (safeToSellSeeds || curEmpty == 0)) {
                     String cmd = buildSpecificSellCommand(cfg.presetAutoFarmSellCommand, activeCrop.cropSellName);
                     return triggerSmartSell(mc, cmd, emptySlots, now);
                 }
-                // CHANGED: If inventory is full of active farm crops (NOT non-farm!) and seed-locked -> keep working (drop to floor, then plant & sell!)
                 if (cropCount > 0) {
                     return false;
                 }
@@ -6491,7 +6544,7 @@ public class AutoFarmManager {
         int emptySlots = countEmptySlots(inv);
         int clSec = getEffectiveClearLagSec(now);
 
-        // CHANGED: Throttle non-zero-slot vacuum sell row scan to avoid 20x/sec full-farm scans when seed-locked
+        // CHANGED: During VACUUM_LOOT, ALWAYS prioritize PLANTING empty farmland FIRST before selling active seed-crops!
         if (emptySlots <= 2 && (emptySlots == 0 || (now - lastVacuumRowScanMs) >= 500L)) {
             lastVacuumRowScanMs = now;
             List<RowProfile> profiles = scanAllRowProfiles(mc);
@@ -6501,27 +6554,43 @@ public class AutoFarmManager {
                 if (rp.isHarvestReady() && !isRowHarvestLocked(rp.rowBlk())) remMature += rp.matureCount();
                 if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmpty += rp.emptyCount();
             }
-            String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false);
-            if (sellCmd == null && emptySlots == 0) {
-                // CHANGED: Only allow selling non-seeds unless curEmpty == 0! If seed-locked & empty farmland exists, plant first!
-                sellCmd = pickBestSellCommandForInventory(mc, cfg, curEmpty == 0);
-            }
-            if (sellCmd != null) {
-                appendFarmLog("[VACUUM_SELL] Tas penuh (" + emptySlots + " slot) saat sedot -> /" + sellCmd, false);
-                queueSmartSell(mc, sellCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
-                return;
-            }
-            if (emptySlots == 0 && curEmpty > 0 && countItemAllSlots(inv, activeCrop.seedItem) > 0) {
-                // CHANGED: Clear exhaustedPlantRows temporarily so 0-slot Rolling Plant can always free inventory!
+            int seedsNow = countItemAllSlots(inv, activeCrop.seedItem);
+            List<WorkTask> vacPlantTasks = buildPlantWorkTasks(profiles, getEffectivePlantStep(cfg), false, this.shiftDirection < 0, false);
+
+            // 1) If we are restocking seeds OR farming crop==seed with empty farmland waiting -> PLANT FIRST (frees slots & plants)!
+            if (!"HARVEST".equals(cfg.presetAutoFarmCycleMode)
+                    && AutoFarmLogic.shouldPrioritizePlantOverVacuumSell(
+                            this.restockingSeedsForPlant, activeCrop.separateSeed, emptySlots, curEmpty, seedsNow)) {
+                String nonSeedOther = pickOtherNonSeedFarmSellCommand(inv, cfg, activeCrop.seedItem);
+                if (nonSeedOther != null) {
+                    queueSmartSell(mc, nonSeedOther, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                    return;
+                }
                 for (RowProfile rp : profiles) {
                     if (rp.emptyCount() > 0) {
                         exhaustedPlantRows.remove(rp.rowBlk());
                     }
                 }
                 if (tryInterruptForRollingPlant(mc, cfg, profiles, this.shiftDirection < 0, now, false)) {
+                    appendFarmLog("[VACUUM_PLANT_FIRST] Tas terisi (" + emptySlots + " slot, bibit=" + seedsNow
+                            + ", curEmpty=" + curEmpty + ") -> PRIORITAS TANAM DULU sebelum jual!", false);
                     return;
                 }
-                // Deadlock fallback: if no plantable row exists & floor loot + offhand strictly covers curEmpty -> sell 1x to unblock vacuum!
+            }
+
+            // 2) Only sell if active seed selling is allowed (curEmpty == 0, non-seed crop, or no plantable rows & not restocking)!
+            String sellCmd = pickSafePreSellCommand(mc, cfg, remMature, curEmpty, false, false, !vacPlantTasks.isEmpty());
+            if (sellCmd == null && emptySlots == 0) {
+                sellCmd = pickBestSellCommandForInventory(mc, cfg, curEmpty == 0 && !this.restockingSeedsForPlant);
+            }
+            if (sellCmd != null) {
+                appendFarmLog("[VACUUM_SELL] Tas penuh (" + emptySlots + " slot) saat sedot -> /" + sellCmd, false);
+                queueSmartSell(mc, sellCmd, emptySlots, now, FarmState.VACUUM_LOOT, true);
+                return;
+            }
+
+            // 3) True 0-slot deadlock fallback ONLY if NOT restocking & no plantable row exists & floor loot + offhand strictly covers curEmpty
+            if (emptySlots == 0 && !this.restockingSeedsForPlant && curEmpty > 0 && seedsNow > 0) {
                 LootScan curLootCheck = scanFarmLootItems(mc, true, Integer.MIN_VALUE, Integer.MAX_VALUE);
                 int offhandSeeds = mc.player.getOffhandItem().is(activeCrop.seedItem) ? mc.player.getOffhandItem().getCount() : 0;
                 int invCropCount = countItemInventoryAndHotbar(inv, activeCrop.cropItem);
@@ -6578,7 +6647,7 @@ public class AutoFarmManager {
                         if (rp.isHarvestReady() && !isRowHarvestLocked(rp.rowBlk())) remMat += rp.matureCount();
                         if (!exhaustedPlantRows.contains(rp.rowBlk())) curEmp += rp.emptyCount();
                     }
-                    String proSell = pickSafePreSellCommand(mc, cfg, remMat, curEmp, false);
+                    String proSell = pickSafePreSellCommand(mc, cfg, remMat, curEmp, false, false, curEmp > 0);
                     if (proSell != null) {
                         appendFarmLog("[CLEARLAG_PROACTIVE_SELL] Tunggu CL " + clSec + "s -> jual dulu /" + proSell, false);
                         queueSmartSell(mc, proSell, emptySlots, now, FarmState.VACUUM_LOOT, true);
@@ -6917,6 +6986,7 @@ public class AutoFarmManager {
         this.seedRescueOriginFloorY = Integer.MIN_VALUE;
         this.seedRescueTargetSeeds = 0;
         this.seedRescueHarvestedDonor = false;
+        this.restockingSeedsForPlant = false;
         this.afkGuardCleanMode = false;
         this.unreachableFloorBackoffUntil.clear();
         this.consecutiveNoShaftFailures = 0;
@@ -7736,6 +7806,7 @@ public class AutoFarmManager {
         this.activeEndSweep = Double.NaN;
         this.exhaustedHarvestRows.clear();
         this.completedHarvestRowsThisFloor.clear();
+        this.restockingSeedsForPlant = false;
         this.exhaustedPlantRows.clear();
         this.completedHarvestTasks = 0;
         this.completedPlantTasks = 0;
@@ -8029,6 +8100,7 @@ public class AutoFarmManager {
         this.visitedFloorYs.clear();
         this.exhaustedHarvestRows.clear();
         this.completedHarvestRowsThisFloor.clear();
+        this.restockingSeedsForPlant = false;
         this.exhaustedPlantRows.clear();
         this.finalAuditRecoveryPasses = 0;
         this.finalAuditPlantPasses = 0;

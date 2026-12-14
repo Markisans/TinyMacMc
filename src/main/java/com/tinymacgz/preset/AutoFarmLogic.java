@@ -704,4 +704,47 @@ public final class AutoFarmLogic {
         return (lowIdx + highIdx) / 2;
     }
 
+
+    // ==================== CHANGED: STRICT PLANT-BEFORE-SELL & SEED RESTOCK PROTECTION ====================
+
+    /**
+     * Forbids selling the active seed item (including Carrot/Potato/Nether Wart where crop == seed)
+     * whenever we are:
+     * 1. Actively restocking seeds after running out during PLANT, OR
+     * 2. Currently in / launching a PLANT phase while empty farmland remains, OR
+     * 3. Farming a crop==seed plant (!separateSeed) while plantable empty rows are waiting to be planted!
+     */
+    public static boolean shouldForbidActiveSeedSell(
+            boolean restockingSeedsForPlant,
+            boolean isPlantPhase,
+            boolean separateSeed,
+            int curEmptyFarmland,
+            boolean hasPlantableRows
+    ) {
+        if (restockingSeedsForPlant) {
+            return true;
+        }
+        if (isPlantPhase && curEmptyFarmland > 0) {
+            return true;
+        }
+        return !separateSeed && curEmptyFarmland > 0 && hasPlantableRows;
+    }
+
+    /**
+     * During VACUUM_LOOT, prioritizes planting empty farmland BEFORE selling active seed-crops
+     * whenever bag slots get low (<= 2) while empty farmland & seeds exist.
+     */
+    public static boolean shouldPrioritizePlantOverVacuumSell(
+            boolean restockingSeedsForPlant,
+            boolean separateSeed,
+            int emptySlots,
+            int curEmptyFarmland,
+            int seedsInInventory
+    ) {
+        return emptySlots <= 2
+                && curEmptyFarmland > 0
+                && seedsInInventory >= 16
+                && (restockingSeedsForPlant || !separateSeed);
+    }
+
 }
