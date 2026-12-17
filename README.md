@@ -15,3 +15,5 @@ Mod client-side universal untuk merekam dan memutar ulang input mouse & keyboard
 1. Push seluruh isi folder `TinyMacGz` ke repository GitHub.
 2. Buka tab **Actions** dan jalankan workflow **Build TinyMacGz (MC 26.1.2)**.
 3. Unduh artifact `TinyMacGz-26.1.2`, ekstrak `.jar`, lalu pindahkan ke folder `.minecraft/mods/`.
+
+[![Architecture diagram of markisans/tinymacmc](https://gitdiagram.com/markisans/tinymacmc/diagram.png)](https://gitdiagram.com/markisans/tinymacmc?utm_source=readme&utm_medium=picture)
